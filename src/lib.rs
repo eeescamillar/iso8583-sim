@@ -1,0 +1,552 @@
+use std::collections::BTreeMap;
+
+/// Tipo de dato de un campo: numérico, alfanumérico o alfanumérico+especiales.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    N,
+    AN,
+    ANS,
+}
+
+/// Longitud de un campo: fija, variable con prefijo de 2 dígitos o de 3.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Length {
+    Fixed(usize),
+    LlVar(usize), // máximo permitido
+    LllVar(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldSpec {
+    pub kind: Kind,
+    pub length: Length,
+}
+
+impl FieldSpec {
+    const fn new(kind: Kind, length: Length) -> Self {
+        Self { kind, length }
+    }
+}
+
+/// Tabla estática del simulador. `None` significa "campo desconocido".
+pub fn spec(field: u8) -> Option<FieldSpec> {
+    use Kind::{AN, ANS, N};
+    use Length::{Fixed, LlVar};
+
+    match field {
+        2 => Some(FieldSpec::new(N, LlVar(19))),    // PAN
+        3 => Some(FieldSpec::new(N, Fixed(6))),     // código de proceso
+        4 => Some(FieldSpec::new(N, Fixed(12))),    // monto
+        7 => Some(FieldSpec::new(N, Fixed(10))),    // fecha/hora
+        11 => Some(FieldSpec::new(N, Fixed(6))),    // STAN
+        12 => Some(FieldSpec::new(N, Fixed(6))),    // hora local
+        13 => Some(FieldSpec::new(N, Fixed(4))),    // fecha local
+        37 => Some(FieldSpec::new(AN, Fixed(12))),  // RRN
+        39 => Some(FieldSpec::new(AN, Fixed(2))),   // respuesta
+        41 => Some(FieldSpec::new(ANS, Fixed(8))),  // terminal
+        42 => Some(FieldSpec::new(ANS, Fixed(15))), // comercio
+        70 => Some(FieldSpec::new(N, Fixed(3))),    // gestión de red
+        _ => None,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EncodeError {
+    #[error("unknown field {0}")]
+    UnknownField(u8),
+
+    #[error("invalid MTI {0:?}: expected 4 ASCII digits")]
+    InvalidMti(String),
+
+    #[error("field {0}: value must not be empty")]
+    EmptyField(u8),
+
+    #[error("field {field}: at most {max} characters allowed, got {actual}")]
+    InvalidLength {
+        field: u8,
+        max: usize,
+        actual: usize,
+    },
+
+    #[error("field {field}: invalid character {character:?} for kind {kind:?}")]
+    InvalidCharacter {
+        field: u8,
+        character: char,
+        kind: Kind,
+    },
+
+    #[error("invalid bitmap field {0}: expected a data field from 2 to 128")]
+    InvalidBitmapField(u8),
+}
+
+/// Check characters first, then length, so a non-ASCII value fails with a
+/// precise `InvalidCharacter` instead of a confusing byte-based length error.
+fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeError> {
+    if value.is_empty() {
+        return Err(EncodeError::EmptyField(field));
+    }
+
+    let invalid = value.chars().find(|character| match spec.kind {
+        Kind::N => !character.is_ascii_digit(),
+        Kind::AN => !character.is_ascii_alphanumeric(),
+        Kind::ANS => !character.is_ascii_graphic() && *character != ' ',
+    });
+
+    if let Some(character) = invalid {
+        return Err(EncodeError::InvalidCharacter {
+            field,
+            character,
+            kind: spec.kind,
+        });
+    }
+
+    let actual = value.chars().count();
+    let max = match spec.length {
+        Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
+    };
+    if actual > max {
+        return Err(EncodeError::InvalidLength { field, max, actual });
+    }
+
+    Ok(())
+}
+
+/// Value as it travels on the wire, without the LL/LLL prefix.
+/// Idempotent: applying it twice produces the same string.
+fn canonical(spec: FieldSpec, value: &str) -> String {
+    match spec.length {
+        Length::Fixed(n) if spec.kind == Kind::N => format!("{value:0>n$}"),
+        Length::Fixed(n) => format!("{value:<n$}"),
+        Length::LlVar(_) | Length::LllVar(_) => value.to_string(),
+    }
+}
+
+/// Build the ASCII bytes of one canonical field. Fixed fields already carry
+/// their padding; variable fields get an LL (2 digits) or LLL (3 digits) prefix.
+fn encode_field(spec: FieldSpec, value: &str) -> Vec<u8> {
+    let body = canonical(spec, value);
+    let prefix = match spec.length {
+        Length::Fixed(_) => String::new(),
+        Length::LlVar(_) => format!("{:02}", body.len()),
+        Length::LllVar(_) => format!("{:03}", body.len()),
+    };
+    [prefix.as_bytes(), body.as_bytes()].concat()
+}
+
+/// Build the bitmap for a set of field numbers.
+/// Returns 8 bytes if all fields fit in the primary bitmap, or 16 when a
+/// secondary bitmap is needed (bit 1 of the primary is then turned on).
+fn encode_bitmap(fields: impl IntoIterator<Item = u8>) -> Result<Vec<u8>, EncodeError> {
+    let mut bitmap = [0u8; 16];
+    let mut has_secondary = false;
+
+    for field in fields {
+        if !(2..=128).contains(&field) {
+            return Err(EncodeError::InvalidBitmapField(field));
+        }
+
+        let bit_index = usize::from(field - 1);
+        let byte_index = bit_index / 8;
+        let bit_mask = 0x80 >> (bit_index % 8);
+        bitmap[byte_index] |= bit_mask;
+        has_secondary |= field > 64;
+    }
+
+    if has_secondary {
+        bitmap[0] |= 0x80;
+        Ok(bitmap.to_vec())
+    } else {
+        Ok(bitmap[..8].to_vec())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    mti: String,
+    // BTreeMap mantiene las claves ordenadas: perfecto para bitmap y para codificar.
+    fields: BTreeMap<u8, String>,
+}
+
+impl Message {
+    /// Constructor: valida el MTI para que el mensaje nunca nazca inválido.
+    pub fn new(mti: &str) -> Result<Self, EncodeError> {
+        if mti.len() != 4 || !mti.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(EncodeError::InvalidMti(mti.to_string()));
+        }
+        Ok(Self {
+            mti: mti.to_string(),
+            fields: BTreeMap::new(),
+        })
+    }
+
+    /// MTI de 4 dígitos del mensaje.
+    pub fn mti(&self) -> &str {
+        &self.mti
+    }
+
+    /// Valor de un campo en su forma canónica (ya rellena), si está presente.
+    pub fn field(&self, field: u8) -> Option<&str> {
+        self.fields.get(&field).map(String::as_str)
+    }
+
+    /// Añade un campo validando especificación, longitud y caracteres.
+    /// `Fixed(n)` es un máximo: se guarda la forma canónica ya rellena.
+    pub fn set_field(&mut self, field: u8, value: &str) -> Result<(), EncodeError> {
+        let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
+        validate_field(field, spec, value)?;
+        self.fields.insert(field, canonical(spec, value));
+        Ok(())
+    }
+
+    /// Encode the whole message: MTI + bitmap + fields in ascending order.
+    ///
+    /// ```
+    /// use iso8583_sim::Message;
+    ///
+    /// let mut msg = Message::new("0200").unwrap();
+    /// msg.set_field(3, "000000").unwrap();
+    /// msg.set_field(11, "000001").unwrap();
+    ///
+    /// let bytes = msg.encode().unwrap();
+    /// assert_eq!(&bytes[..4], b"0200");
+    /// assert_eq!(bytes.len(), 24); // 4 MTI + 8 bitmap + 6 + 6
+    /// ```
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut bytes = self.mti.as_bytes().to_vec();
+
+        let bitmap = encode_bitmap(self.fields.keys().copied())?;
+        bytes.extend(bitmap);
+
+        for (&field, value) in &self.fields {
+            let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
+            bytes.extend(encode_field(spec, value));
+        }
+
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_knows_the_table() {
+        assert_eq!(
+            spec(3),
+            Some(FieldSpec {
+                kind: Kind::N,
+                length: Length::Fixed(6)
+            })
+        );
+        assert_eq!(
+            spec(2),
+            Some(FieldSpec {
+                kind: Kind::N,
+                length: Length::LlVar(19)
+            })
+        );
+        assert_eq!(
+            spec(70),
+            Some(FieldSpec {
+                kind: Kind::N,
+                length: Length::Fixed(3)
+            })
+        );
+        assert_eq!(spec(200), None);
+    }
+
+    #[test]
+    fn table_lengths_fit_their_prefix() {
+        for field in 0..=u8::MAX {
+            if let Some(spec) = spec(field) {
+                match spec.length {
+                    Length::LlVar(max) => assert!(max <= 99, "field {field}: LlVar({max})"),
+                    Length::LllVar(max) => assert!(max <= 999, "field {field}: LllVar({max})"),
+                    Length::Fixed(_) => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constructor_validates_mti() {
+        assert!(Message::new("0200").is_ok());
+        assert!(matches!(
+            Message::new("020"),
+            Err(EncodeError::InvalidMti(_))
+        ));
+        assert!(matches!(
+            Message::new("02A0"),
+            Err(EncodeError::InvalidMti(_))
+        ));
+    }
+
+    #[test]
+    fn exposes_mti_and_fields() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(11, "000001").unwrap();
+
+        assert_eq!(msg.mti(), "0200");
+        assert_eq!(msg.field(11), Some("000001"));
+        assert_eq!(msg.field(3), None);
+    }
+
+    #[test]
+    fn fields_are_stored_in_order() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(11, "000001").unwrap();
+        msg.set_field(3, "000000").unwrap();
+        msg.set_field(4, "000000010000").unwrap();
+
+        let keys: Vec<u8> = msg.fields.keys().copied().collect();
+        assert_eq!(keys, vec![3, 4, 11]); // BTreeMap ordena solo
+        assert_eq!(msg.fields.get(&11).unwrap(), "000001");
+    }
+
+    #[test]
+    fn rejects_unknown_field() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(matches!(
+            msg.set_field(200, "x"),
+            Err(EncodeError::UnknownField(200))
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_length() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(matches!(
+            msg.set_field(4, "0000000100001"), // 13 dígitos, máximo 12
+            Err(EncodeError::InvalidLength {
+                field: 4,
+                max: 12,
+                actual: 13
+            })
+        ));
+        assert!(matches!(
+            msg.set_field(2, &"4".repeat(20)), // PAN: máximo 19
+            Err(EncodeError::InvalidLength {
+                field: 2,
+                max: 19,
+                actual: 20
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_characters() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(matches!(
+            msg.set_field(2, "4111ABCD1111"), // PAN con letras
+            Err(EncodeError::InvalidCharacter { .. })
+        ));
+    }
+
+    #[test]
+    fn non_ascii_is_a_character_error_not_a_length_error() {
+        let mut msg = Message::new("0200").unwrap();
+        // "ñ" ocupa 2 bytes en UTF-8: debe fallar por carácter, no por longitud.
+        assert!(matches!(
+            msg.set_field(37, "PEÑA"),
+            Err(EncodeError::InvalidCharacter { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_values() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(matches!(
+            msg.set_field(2, ""),
+            Err(EncodeError::EmptyField(2))
+        ));
+    }
+
+    #[test]
+    fn accepts_an_with_digits() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(msg.set_field(37, "ABC123DEF456").is_ok()); // AN de 12 con dígitos
+        assert!(msg.set_field(39, "00").is_ok()); // código de respuesta AN2
+    }
+
+    #[test]
+    fn pads_numeric_field_with_leading_zeros() {
+        assert_eq!(
+            encode_field(spec(4).unwrap(), "100"),
+            b"000000000100".to_vec()
+        );
+    }
+
+    #[test]
+    fn pads_alphanumeric_field_with_trailing_spaces() {
+        assert_eq!(encode_field(spec(41).unwrap(), "T1"), b"T1      ".to_vec());
+    }
+
+    #[test]
+    fn llvar_prefix_is_two_ascii_digits() {
+        let bytes = encode_field(spec(2).unwrap(), "4111111111111111");
+        assert_eq!(&bytes[..2], &b"16"[..]);
+        assert_eq!(&bytes[2..], &b"4111111111111111"[..]);
+        assert_eq!(bytes.len(), 18);
+    }
+
+    #[test]
+    fn lllvar_prefix_is_three_ascii_digits() {
+        let custom = FieldSpec {
+            kind: Kind::AN,
+            length: Length::LllVar(999),
+        };
+        assert_eq!(encode_field(custom, "AB"), b"002AB".to_vec());
+    }
+
+    #[test]
+    fn canonical_form_is_idempotent() {
+        let numeric = canonical(spec(4).unwrap(), "100");
+        assert_eq!(numeric, "000000000100");
+        assert_eq!(canonical(spec(4).unwrap(), &numeric), numeric);
+
+        let alpha = canonical(spec(37).unwrap(), "ABC123");
+        assert_eq!(alpha, "ABC123      ");
+        assert_eq!(canonical(spec(37).unwrap(), &alpha), alpha);
+    }
+
+    #[test]
+    fn set_field_stores_the_canonical_form() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(4, "100").unwrap();
+        msg.set_field(37, "ABC123").unwrap();
+
+        assert_eq!(msg.field(4), Some("000000000100"));
+        assert_eq!(msg.field(37), Some("ABC123      "));
+    }
+
+    #[test]
+    fn short_an_field_is_padded_with_spaces_and_encodes() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(37, "ABC123").unwrap();
+
+        // No debe fallar en encode por los espacios del padding de AN.
+        let bytes = msg.encode().unwrap();
+        assert_eq!(&bytes[12..], b"ABC123      ");
+    }
+
+    #[test]
+    fn bitmap_marks_fields_3_4_and_11() {
+        assert_eq!(
+            encode_bitmap([3, 4, 11]).unwrap(),
+            vec![0x30, 0x20, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn bitmap_marks_fields_2_and_3() {
+        assert_eq!(
+            encode_bitmap([2, 3]).unwrap(),
+            vec![0x60, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn bitmap_with_field_70_uses_secondary() {
+        assert_eq!(
+            encode_bitmap([70]).unwrap(),
+            vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn bitmap_handles_primary_and_secondary_boundaries() {
+        assert_eq!(
+            encode_bitmap([64]).unwrap(),
+            vec![0, 0, 0, 0, 0, 0, 0, 0x01]
+        );
+        assert_eq!(
+            encode_bitmap([65]).unwrap(),
+            vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            encode_bitmap([128]).unwrap(),
+            vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
+        );
+    }
+
+    #[test]
+    fn bitmap_rejects_reserved_or_out_of_range_fields() {
+        assert!(matches!(
+            encode_bitmap([1]),
+            Err(EncodeError::InvalidBitmapField(1))
+        ));
+        assert!(matches!(
+            encode_bitmap([129]),
+            Err(EncodeError::InvalidBitmapField(129))
+        ));
+    }
+
+    #[test]
+    fn accepts_short_fixed_values_for_padding() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(msg.set_field(4, "100").is_ok()); // se rellenará a 12 con ceros
+        assert!(msg.set_field(41, "T1").is_ok()); // se rellenará a 8 con espacios
+    }
+
+    #[test]
+    fn accepts_ans_with_spaces() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(msg.set_field(41, "TERM  01").is_ok()); // ans8 con espacios
+    }
+
+    #[test]
+    fn encodes_message_without_fields() {
+        let msg = Message::new("0200").unwrap();
+        let bytes = msg.encode().unwrap();
+
+        assert_eq!(bytes.len(), 12);
+        assert_eq!(bytes, b"0200\0\0\0\0\0\0\0\0".to_vec());
+    }
+
+    #[test]
+    fn encodes_message_with_fields_3_4_11() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(3, "000000").unwrap();
+        msg.set_field(4, "000000010000").unwrap();
+        msg.set_field(11, "000001").unwrap();
+
+        let bytes = msg.encode().unwrap();
+        assert_eq!(bytes.len(), 36);
+        assert_eq!(&bytes[..4], b"0200");
+        assert_eq!(&bytes[4..12], &[0x30, 0x20, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bytes[12..18], b"000000");
+        assert_eq!(&bytes[18..30], b"000000010000");
+        assert_eq!(&bytes[30..], b"000001");
+    }
+
+    #[test]
+    fn encodes_message_with_pan_llvar() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(2, "4111111111111111").unwrap();
+        msg.set_field(3, "000000").unwrap();
+
+        let bytes = msg.encode().unwrap();
+        assert_eq!(bytes.len(), 36);
+        assert_eq!(&bytes[..4], b"0200");
+        assert_eq!(&bytes[4..12], &[0x60, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bytes[12..14], b"16");
+        assert_eq!(&bytes[14..30], b"4111111111111111");
+        assert_eq!(&bytes[30..], b"000000");
+    }
+
+    #[test]
+    fn encodes_message_with_secondary_bitmap() {
+        let mut msg = Message::new("0800").unwrap();
+        msg.set_field(70, "001").unwrap();
+
+        let bytes = msg.encode().unwrap();
+        assert_eq!(bytes.len(), 23);
+        assert_eq!(&bytes[..4], b"0800");
+        assert_eq!(
+            &bytes[4..20],
+            &[0x80, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&bytes[20..], b"001");
+    }
+}

@@ -1,0 +1,129 @@
+//! Error-path tests through the public API.
+
+use iso8583_sim::{EncodeError, Message};
+
+#[test]
+fn rejects_invalid_mti_variants() {
+    for mti in ["", "020", "02000", "02A0", "020 ", "020\n"] {
+        assert!(
+            matches!(Message::new(mti), Err(EncodeError::InvalidMti(_))),
+            "MTI {mti:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn rejects_unknown_field_numbers() {
+    let mut msg = Message::new("0200").unwrap();
+    for field in [0u8, 1, 5, 99, 128, 200, 255] {
+        assert!(
+            matches!(msg.set_field(field, "0"), Err(EncodeError::UnknownField(f)) if f == field),
+            "field {field} should be unknown"
+        );
+    }
+}
+
+#[test]
+fn rejects_values_longer_than_the_spec() {
+    let mut msg = Message::new("0200").unwrap();
+
+    assert!(matches!(
+        msg.set_field(4, "0000000100001"),
+        Err(EncodeError::InvalidLength {
+            field: 4,
+            actual: 13,
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        msg.set_field(41, "123456789"),
+        Err(EncodeError::InvalidLength {
+            field: 41,
+            actual: 9,
+            ..
+        })
+    ));
+
+    let pan = "4".repeat(20);
+    assert!(matches!(
+        msg.set_field(2, &pan),
+        Err(EncodeError::InvalidLength {
+            field: 2,
+            actual: 20,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rejects_invalid_characters_per_field_kind() {
+    let mut msg = Message::new("0200").unwrap();
+
+    // N: solo dígitos
+    assert!(matches!(
+        msg.set_field(3, "00A000"),
+        Err(EncodeError::InvalidCharacter {
+            field: 3,
+            character: 'A',
+            ..
+        })
+    ));
+
+    // AN: letras y dígitos, pero no espacios
+    assert!(matches!(
+        msg.set_field(37, "ABC 12345678"),
+        Err(EncodeError::InvalidCharacter {
+            field: 37,
+            character: ' ',
+            ..
+        })
+    ));
+
+    // ANS: gráficos y espacio, pero no tabuladores
+    assert!(matches!(
+        msg.set_field(41, "TERM\t01"),
+        Err(EncodeError::InvalidCharacter {
+            field: 41,
+            character: '\t',
+            ..
+        })
+    ));
+}
+
+#[test]
+fn failed_set_field_does_not_change_the_message() {
+    let mut msg = Message::new("0200").unwrap();
+    msg.set_field(3, "000000").unwrap();
+
+    assert!(msg.set_field(4, "12A").is_err()); // no debe quedar guardado
+
+    let bytes = msg.encode().unwrap();
+    assert_eq!(&bytes[..4], b"0200");
+    assert_eq!(&bytes[4..12], &[0x20, 0, 0, 0, 0, 0, 0, 0]); // solo el campo 3
+    assert_eq!(&bytes[12..], b"000000");
+}
+
+#[test]
+fn accepts_maximum_lengths() {
+    let mut msg = Message::new("0200").unwrap();
+    let pan = "4".repeat(19);
+    assert!(msg.set_field(2, &pan).is_ok());
+    assert!(msg.set_field(4, "123456789012").is_ok());
+    assert!(msg.set_field(41, "12345678").is_ok());
+}
+
+#[test]
+fn error_messages_include_the_relevant_data() {
+    assert_eq!(
+        EncodeError::UnknownField(200).to_string(),
+        "unknown field 200"
+    );
+
+    let mut msg = Message::new("0200").unwrap();
+    let error = msg.set_field(4, "0000000100001").unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("field 4"));
+    assert!(text.contains("at most 12"));
+    assert!(text.contains("13"));
+}
