@@ -6,10 +6,12 @@
 //! Usage:
 //!   cargo run --quiet --example real_0200 | rhexdump
 //!   cargo run --quiet --example real_0200 | cargo run --quiet --example decode
+//!   cargo run --quiet --example real_0200 -- --framed | nc -N 127.0.0.1 8583
 
 use std::io::{self, Write};
 
 use iso8583_sim::Message;
+use iso8583_sim::framing::write_frame;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut msg = Message::new("0200")?;
@@ -37,6 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bytes = msg.encode()?;
     eprintln!("{} bytes", bytes.len()); // stderr, para no contaminar stdout
-    io::stdout().write_all(&bytes)?;
+
+    let mut stdout = io::stdout().lock();
+    if std::env::args().skip(1).any(|arg| arg == "--framed") {
+        write_frame(&mut stdout, &bytes)?; // para el switch: [len][trama]
+    } else {
+        stdout.write_all(&bytes)?; // para `decode` / `rhexdump`
+    }
     Ok(())
 }
