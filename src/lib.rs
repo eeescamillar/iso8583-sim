@@ -6,6 +6,10 @@ pub enum Kind {
     N,
     AN,
     ANS,
+    /// Track 2: dígitos, `=` y `D`.
+    Z,
+    /// Hexadecimal ASCII (0-9, A-F).
+    Hex,
 }
 
 /// Longitud de un campo: fija, variable con prefijo de 2 dígitos o de 3.
@@ -30,22 +34,40 @@ impl FieldSpec {
 
 /// Tabla estática del simulador. `None` significa "campo desconocido".
 pub fn spec(field: u8) -> Option<FieldSpec> {
-    use Kind::{AN, ANS, N};
-    use Length::{Fixed, LlVar};
+    use Kind::{AN, ANS, Hex, N, Z};
+    use Length::{Fixed, LlVar, LllVar};
 
     match field {
-        2 => Some(FieldSpec::new(N, LlVar(19))),    // PAN
-        3 => Some(FieldSpec::new(N, Fixed(6))),     // código de proceso
-        4 => Some(FieldSpec::new(N, Fixed(12))),    // monto
-        7 => Some(FieldSpec::new(N, Fixed(10))),    // fecha/hora
-        11 => Some(FieldSpec::new(N, Fixed(6))),    // STAN
-        12 => Some(FieldSpec::new(N, Fixed(6))),    // hora local
-        13 => Some(FieldSpec::new(N, Fixed(4))),    // fecha local
-        37 => Some(FieldSpec::new(AN, Fixed(12))),  // RRN
-        39 => Some(FieldSpec::new(AN, Fixed(2))),   // respuesta
-        41 => Some(FieldSpec::new(ANS, Fixed(8))),  // terminal
-        42 => Some(FieldSpec::new(ANS, Fixed(15))), // comercio
-        70 => Some(FieldSpec::new(N, Fixed(3))),    // gestión de red
+        2 => Some(FieldSpec::new(N, LlVar(19))),       // PAN
+        3 => Some(FieldSpec::new(N, Fixed(6))),        // código de proceso
+        4 => Some(FieldSpec::new(N, Fixed(12))),       // monto
+        7 => Some(FieldSpec::new(N, Fixed(10))),       // fecha/hora
+        11 => Some(FieldSpec::new(N, Fixed(6))),       // STAN
+        12 => Some(FieldSpec::new(N, Fixed(6))),       // hora local
+        13 => Some(FieldSpec::new(N, Fixed(4))),       // fecha local
+        17 => Some(FieldSpec::new(N, Fixed(4))),       // fecha de captura
+        22 => Some(FieldSpec::new(N, Fixed(3))),       // modo de entrada
+        25 => Some(FieldSpec::new(N, Fixed(2))),       // condición POS
+        32 => Some(FieldSpec::new(N, LlVar(11))),      // institución adquirente
+        35 => Some(FieldSpec::new(Z, LlVar(37))),      // track 2
+        37 => Some(FieldSpec::new(AN, Fixed(12))),     // RRN
+        38 => Some(FieldSpec::new(AN, Fixed(6))),      // autorización
+        39 => Some(FieldSpec::new(AN, Fixed(2))),      // respuesta
+        41 => Some(FieldSpec::new(ANS, Fixed(16))),    // terminal
+        42 => Some(FieldSpec::new(ANS, Fixed(15))),    // comercio
+        43 => Some(FieldSpec::new(ANS, Fixed(40))),    // nombre/localización
+        49 => Some(FieldSpec::new(N, Fixed(3))),       // moneda
+        60 => Some(FieldSpec::new(ANS, LllVar(16))),   // datos terminal PRUEBA
+        61 => Some(FieldSpec::new(ANS, LllVar(19))),   // emisor/categoría PRUEBA
+        63 => Some(FieldSpec::new(ANS, LllVar(977))),  // datos adicionales/tokens
+        70 => Some(FieldSpec::new(N, Fixed(3))),       // gestión de red
+        90 => Some(FieldSpec::new(N, Fixed(42))),      // datos originales
+        95 => Some(FieldSpec::new(N, Fixed(42))),      // montos de reemplazo
+        100 => Some(FieldSpec::new(N, LlVar(11))),     // institución receptora
+        120 => Some(FieldSpec::new(ANS, LllVar(6))),   // gestión de llaves
+        123 => Some(FieldSpec::new(ANS, LllVar(168))), // invoice/settlement
+        124 => Some(FieldSpec::new(ANS, LllVar(9))),   // batch/shift
+        128 => Some(FieldSpec::new(Hex, Fixed(16))),   // MAC
         _ => None,
     }
 }
@@ -90,6 +112,8 @@ fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeE
         Kind::N => !character.is_ascii_digit(),
         Kind::AN => !character.is_ascii_alphanumeric(),
         Kind::ANS => !character.is_ascii_graphic() && *character != ' ',
+        Kind::Z => !character.is_ascii_digit() && *character != '=' && *character != 'D',
+        Kind::Hex => !character.is_ascii_hexdigit(),
     });
 
     if let Some(character) = invalid {
@@ -113,18 +137,31 @@ fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeE
 
 /// Value as it travels on the wire, without the LL/LLL prefix.
 /// Idempotent: applying it twice produces the same string.
-fn canonical(spec: FieldSpec, value: &str) -> String {
+fn canonical(field: u8, spec: FieldSpec, value: &str) -> String {
     match spec.length {
-        Length::Fixed(n) if spec.kind == Kind::N => format!("{value:0>n$}"),
-        Length::Fixed(n) => format!("{value:<n$}"),
+        Length::Fixed(n) => {
+            // Campo 41: mínimo 8 posiciones con ceros a la izquierda; el resto
+            // se completa con espacios a la derecha hasta la longitud fija.
+            let value = if field == 41 && value.len() < 8 {
+                format!("{value:0>8}")
+            } else {
+                value.to_string()
+            };
+
+            match spec.kind {
+                Kind::N => format!("{value:0>n$}"),
+                Kind::Hex => format!("{value:0<n$}"),
+                _ => format!("{value:<n$}"),
+            }
+        }
         Length::LlVar(_) | Length::LllVar(_) => value.to_string(),
     }
 }
 
 /// Build the ASCII bytes of one canonical field. Fixed fields already carry
 /// their padding; variable fields get an LL (2 digits) or LLL (3 digits) prefix.
-fn encode_field(spec: FieldSpec, value: &str) -> Vec<u8> {
-    let body = canonical(spec, value);
+fn encode_field(field: u8, spec: FieldSpec, value: &str) -> Vec<u8> {
+    let body = canonical(field, spec, value);
     let prefix = match spec.length {
         Length::Fixed(_) => String::new(),
         Length::LlVar(_) => format!("{:02}", body.len()),
@@ -194,7 +231,7 @@ impl Message {
     pub fn set_field(&mut self, field: u8, value: &str) -> Result<(), EncodeError> {
         let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
         validate_field(field, spec, value)?;
-        self.fields.insert(field, canonical(spec, value));
+        self.fields.insert(field, canonical(field, spec, value));
         Ok(())
     }
 
@@ -219,7 +256,7 @@ impl Message {
 
         for (&field, value) in &self.fields {
             let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
-            bytes.extend(encode_field(spec, value));
+            bytes.extend(encode_field(field, spec, value));
         }
 
         Ok(bytes)
@@ -251,6 +288,27 @@ mod tests {
             Some(FieldSpec {
                 kind: Kind::N,
                 length: Length::Fixed(3)
+            })
+        );
+        assert_eq!(
+            spec(35),
+            Some(FieldSpec {
+                kind: Kind::Z,
+                length: Length::LlVar(37)
+            })
+        );
+        assert_eq!(
+            spec(63),
+            Some(FieldSpec {
+                kind: Kind::ANS,
+                length: Length::LllVar(977)
+            })
+        );
+        assert_eq!(
+            spec(128),
+            Some(FieldSpec {
+                kind: Kind::Hex,
+                length: Length::Fixed(16)
             })
         );
         assert_eq!(spec(200), None);
@@ -372,19 +430,46 @@ mod tests {
     #[test]
     fn pads_numeric_field_with_leading_zeros() {
         assert_eq!(
-            encode_field(spec(4).unwrap(), "100"),
+            encode_field(4, spec(4).unwrap(), "100"),
             b"000000000100".to_vec()
         );
     }
 
     #[test]
     fn pads_alphanumeric_field_with_trailing_spaces() {
-        assert_eq!(encode_field(spec(41).unwrap(), "T1"), b"T1      ".to_vec());
+        assert_eq!(
+            encode_field(37, spec(37).unwrap(), "ABC123"),
+            b"ABC123      ".to_vec()
+        );
+    }
+
+    #[test]
+    fn field_41_pads_with_zeros_then_spaces() {
+        assert_eq!(
+            encode_field(41, spec(41).unwrap(), "2519"),
+            b"00002519        ".to_vec()
+        );
+        assert_eq!(
+            encode_field(41, spec(41).unwrap(), "000D2519"),
+            b"000D2519        ".to_vec()
+        );
+        assert_eq!(
+            encode_field(41, spec(41).unwrap(), "006800020537"),
+            b"006800020537    ".to_vec()
+        );
+    }
+
+    #[test]
+    fn field_128_pads_with_trailing_zeros() {
+        assert_eq!(
+            encode_field(128, spec(128).unwrap(), "A1B2"),
+            b"A1B2000000000000".to_vec()
+        );
     }
 
     #[test]
     fn llvar_prefix_is_two_ascii_digits() {
-        let bytes = encode_field(spec(2).unwrap(), "4111111111111111");
+        let bytes = encode_field(2, spec(2).unwrap(), "4111111111111111");
         assert_eq!(&bytes[..2], &b"16"[..]);
         assert_eq!(&bytes[2..], &b"4111111111111111"[..]);
         assert_eq!(bytes.len(), 18);
@@ -396,18 +481,26 @@ mod tests {
             kind: Kind::AN,
             length: Length::LllVar(999),
         };
-        assert_eq!(encode_field(custom, "AB"), b"002AB".to_vec());
+        assert_eq!(encode_field(99, custom, "AB"), b"002AB".to_vec());
     }
 
     #[test]
     fn canonical_form_is_idempotent() {
-        let numeric = canonical(spec(4).unwrap(), "100");
+        let numeric = canonical(4, spec(4).unwrap(), "100");
         assert_eq!(numeric, "000000000100");
-        assert_eq!(canonical(spec(4).unwrap(), &numeric), numeric);
+        assert_eq!(canonical(4, spec(4).unwrap(), &numeric), numeric);
 
-        let alpha = canonical(spec(37).unwrap(), "ABC123");
+        let alpha = canonical(37, spec(37).unwrap(), "ABC123");
         assert_eq!(alpha, "ABC123      ");
-        assert_eq!(canonical(spec(37).unwrap(), &alpha), alpha);
+        assert_eq!(canonical(37, spec(37).unwrap(), &alpha), alpha);
+
+        let terminal = canonical(41, spec(41).unwrap(), "2519");
+        assert_eq!(terminal, "00002519        ");
+        assert_eq!(canonical(41, spec(41).unwrap(), &terminal), terminal);
+
+        let mac = canonical(128, spec(128).unwrap(), "A1B2");
+        assert_eq!(mac, "A1B2000000000000");
+        assert_eq!(canonical(128, spec(128).unwrap(), &mac), mac);
     }
 
     #[test]
@@ -486,13 +579,45 @@ mod tests {
     fn accepts_short_fixed_values_for_padding() {
         let mut msg = Message::new("0200").unwrap();
         assert!(msg.set_field(4, "100").is_ok()); // se rellenará a 12 con ceros
-        assert!(msg.set_field(41, "T1").is_ok()); // se rellenará a 8 con espacios
+        assert!(msg.set_field(41, "T1").is_ok()); // ceros a 8 y luego espacios a 16
     }
 
     #[test]
     fn accepts_ans_with_spaces() {
         let mut msg = Message::new("0200").unwrap();
-        assert!(msg.set_field(41, "TERM  01").is_ok()); // ans8 con espacios
+        assert!(msg.set_field(41, "TERM  01").is_ok()); // ANS 16 con espacios
+    }
+
+    #[test]
+    fn accepts_track_two_with_equals_and_d() {
+        let mut msg = Message::new("0200").unwrap();
+        let track2 = "4111111111111111=25122001123456789000";
+        assert_eq!(track2.len(), 37);
+        assert!(msg.set_field(35, track2).is_ok());
+        assert_eq!(msg.field(35), Some(track2));
+    }
+
+    #[test]
+    fn accepts_hex_mac() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(msg.set_field(128, "A1B2C3D4E5F60718").is_ok());
+        assert_eq!(msg.field(128), Some("A1B2C3D4E5F60718"));
+    }
+
+    #[test]
+    fn rejects_invalid_hex_mac() {
+        let mut msg = Message::new("0200").unwrap();
+        assert!(matches!(
+            msg.set_field(128, "ZZZZ"),
+            Err(EncodeError::InvalidCharacter { .. })
+        ));
+    }
+
+    #[test]
+    fn response_code_stays_two_chars() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(39, "00").unwrap();
+        assert_eq!(msg.field(39), Some("00"));
     }
 
     #[test]

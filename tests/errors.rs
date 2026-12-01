@@ -15,7 +15,7 @@ fn rejects_invalid_mti_variants() {
 #[test]
 fn rejects_unknown_field_numbers() {
     let mut msg = Message::new("0200").unwrap();
-    for field in [0u8, 1, 5, 99, 128, 200, 255] {
+    for field in [0u8, 1, 5, 14, 99, 127, 129, 200, 255] {
         assert!(
             matches!(msg.set_field(field, "0"), Err(EncodeError::UnknownField(f)) if f == field),
             "field {field} should be unknown"
@@ -37,10 +37,10 @@ fn rejects_values_longer_than_the_spec() {
     ));
 
     assert!(matches!(
-        msg.set_field(41, "123456789"),
+        msg.set_field(41, &"1".repeat(17)), // terminal: máximo 16
         Err(EncodeError::InvalidLength {
             field: 41,
-            actual: 9,
+            actual: 17,
             ..
         })
     ));
