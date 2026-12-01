@@ -100,6 +100,49 @@ pub enum EncodeError {
     InvalidBitmapField(u8),
 }
 
+/// Errores al decodificar una trama ISO 8583.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("message too short: need at least {needed} bytes, got {actual}")]
+    TooShort { needed: usize, actual: usize },
+
+    #[error("invalid MTI {0:?}: expected 4 ASCII digits")]
+    InvalidMti(String),
+
+    #[error("bitmap marks field {0}, which is not in the profile")]
+    UnknownField(u8),
+
+    #[error("field {field}: invalid length prefix {prefix:?}")]
+    InvalidLengthPrefix { field: u8, prefix: String },
+
+    #[error("field {field}: declared length {length} exceeds maximum {max}")]
+    LengthTooLarge {
+        field: u8,
+        length: usize,
+        max: usize,
+    },
+
+    #[error("field {field}: truncated value (need {needed} bytes, {remaining} left)")]
+    Truncated {
+        field: u8,
+        needed: usize,
+        remaining: usize,
+    },
+
+    #[error("field {field}: value is not valid ASCII")]
+    InvalidEncoding { field: u8 },
+
+    #[error("field {field}: {source}")]
+    InvalidField {
+        field: u8,
+        #[source]
+        source: EncodeError,
+    },
+
+    #[error("{0} trailing bytes after the last field")]
+    TrailingBytes(usize),
+}
+
 /// Check characters first, then length, so a non-ASCII value fails with a
 /// precise `InvalidCharacter` instead of a confusing byte-based length error.
 fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeError> {
@@ -194,6 +237,43 @@ fn encode_bitmap(fields: impl IntoIterator<Item = u8>) -> Result<Vec<u8>, Encode
     } else {
         Ok(bitmap[..8].to_vec())
     }
+}
+
+/// Read the primary bitmap and, when bit 1 is on, the secondary bitmap.
+/// Returns the present data fields (2..=128) and the bytes consumed (8 or 16).
+#[allow(dead_code)] // lo usará `Message::decode` en el siguiente paso
+fn decode_bitmap(bytes: &[u8]) -> Result<(Vec<u8>, usize), DecodeError> {
+    if bytes.len() < 8 {
+        return Err(DecodeError::TooShort {
+            needed: 8,
+            actual: bytes.len(),
+        });
+    }
+
+    let has_secondary = bytes[0] & 0x80 != 0;
+    let total = if has_secondary { 16 } else { 8 };
+    if bytes.len() < total {
+        return Err(DecodeError::TooShort {
+            needed: total,
+            actual: bytes.len(),
+        });
+    }
+
+    let mut fields = Vec::new();
+    for index in 0..total * 8 {
+        let byte = bytes[index / 8];
+        let mask = 0x80 >> (index % 8);
+        if byte & mask == 0 {
+            continue;
+        }
+
+        let field = (index + 1) as u8;
+        if field != 1 {
+            fields.push(field);
+        }
+    }
+
+    Ok((fields, total))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -673,5 +753,39 @@ mod tests {
             &[0x80, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(&bytes[20..], b"001");
+    }
+
+    #[test]
+    fn decode_bitmap_reads_primary_fields() {
+        let (fields, consumed) = decode_bitmap(&[0x30, 0x20, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(fields, vec![3, 4, 11]);
+        assert_eq!(consumed, 8);
+    }
+
+    #[test]
+    fn decode_bitmap_reads_secondary_fields() {
+        let (fields, consumed) =
+            decode_bitmap(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(fields, vec![70]);
+        assert_eq!(consumed, 16);
+    }
+
+    #[test]
+    fn decode_bitmap_needs_the_secondary_bytes() {
+        assert!(matches!(
+            decode_bitmap(&[0x80, 0, 0, 0, 0, 0, 0, 0]),
+            Err(DecodeError::TooShort { needed: 16, .. })
+        ));
+    }
+
+    #[test]
+    fn decode_bitmap_needs_eight_bytes() {
+        assert!(matches!(
+            decode_bitmap(&[0x30, 0x20]),
+            Err(DecodeError::TooShort {
+                needed: 8,
+                actual: 2
+            })
+        ));
     }
 }
