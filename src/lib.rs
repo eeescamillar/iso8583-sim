@@ -111,6 +111,98 @@ pub fn mask_field(field: u8, value: &str) -> String {
     }
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SemanticError {
+    #[error("field {field}: {reason}")]
+    InvalidField { field: u8, reason: String },
+}
+
+pub mod semantic {
+    use crate::{Message, SemanticError};
+
+    /// Valida reglas de perfil. No reemplaza la validación sintáctica del wire.
+    pub fn validate(msg: &Message) -> Result<(), SemanticError> {
+        if let Some(value) = msg.field(125) {
+            validate_125(value)?;
+        }
+        Ok(())
+    }
+
+    fn invalid(field: u8, reason: impl Into<String>) -> SemanticError {
+        SemanticError::InvalidField {
+            field,
+            reason: reason.into(),
+        }
+    }
+
+    const SETTLEMENT_ORIGINATOR: &str = "SW1 ";
+    const SETTLEMENT_DESTINATION: &str = "SW1 ";
+
+    fn validate_125(value: &str) -> Result<(), SemanticError> {
+        if value.len() != 15 {
+            return Err(invalid(125, "length must be 15"));
+        }
+        if &value[0..3] != "012" {
+            return Err(invalid(125, "inner length must be 012"));
+        }
+        if &value[3..5] != "  " {
+            return Err(invalid(125, "service must be spaces"));
+        }
+        if &value[5..9] != SETTLEMENT_ORIGINATOR {
+            return Err(invalid(125, "unexpected originator"));
+        }
+        if &value[9..13] != SETTLEMENT_DESTINATION {
+            return Err(invalid(125, "unexpected destination"));
+        }
+        if &value[13..14] != "1" {
+            return Err(invalid(125, "capture flag must be '1'"));
+        }
+        if &value[14..15] != " " {
+            return Err(invalid(125, "settlement flag must be space"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::validate;
+        use crate::{Message, SemanticError};
+
+        fn msg_with_125(value: &str) -> Message {
+            let mut msg = Message::new("0210").unwrap();
+            msg.set_field(125, value).unwrap();
+            msg
+        }
+
+        #[test]
+        fn accepts_valid_settlement_data() {
+            let msg = msg_with_125("012  SW1 SW1 1 ");
+            assert_eq!(validate(&msg), Ok(()));
+        }
+
+        #[test]
+        fn rejects_wrong_inner_length() {
+            let msg = msg_with_125("015  SW1 SW1 1 ");
+            assert!(matches!(
+                validate(&msg),
+                Err(SemanticError::InvalidField { field: 125, .. })
+            ));
+        }
+
+        #[test]
+        fn rejects_wrong_capture_flag() {
+            let msg = msg_with_125("012  SW1 SW1 0 ");
+            assert!(validate(&msg).is_err());
+        }
+
+        #[test]
+        fn rejects_wrong_originator() {
+            let msg = msg_with_125("012  XXX SW1 1 ");
+            assert!(validate(&msg).is_err());
+        }
+    }
+}
+
 /// Transporte compartido por el switch y el POS. TCP no tiene límites de
 /// mensaje, así que cada trama viaja precedida por 2 bytes de longitud.
 pub mod framing {
