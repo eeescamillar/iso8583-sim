@@ -91,38 +91,20 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
     }
 }
 
-/// Devuelve un valor seguro para logs: el track 2 conserva sólo los 6 últimos
-/// dígitos del PAN, los 4 últimos del PAN y los 4 primeros del servicio; el PIN
-/// block y el MAC se ocultan por completo.
+/// Campos que pueden mostrarse en claro en un log. Todo lo demás se oculta:
+/// es más seguro mantener una lista de campos seguros que una de campos
+/// sensibles, porque un campo nuevo no se imprime por defecto.
+const SAFE_FIELDS: &[u8] = &[3, 4, 7, 11, 12, 13, 17, 37, 38, 39, 41, 42, 49, 70, 124];
+
+/// Devuelve un valor seguro para logs: los campos de `SAFE_FIELDS` se muestran
+/// tal cual y el resto se sustituye por asteriscos. El campo 35 (track 2), el
+/// PIN block y el MAC quedan ocultos por completo, incluida la parte detrás de `=`.
 pub fn mask_field(field: u8, value: &str) -> String {
-    match field {
-        35 => mask_track2(value),
-        52 | 128 => "*".repeat(value.chars().count()),
-        _ => value.to_string(),
-    }
-}
-
-/// Enmascara `PAN=servicio` como `411111******1111=2512****************`.
-fn mask_track2(value: &str) -> String {
-    let Some((pan, service)) = value.split_once('=') else {
-        return "*".repeat(value.chars().count());
-    };
-
-    let pan: Vec<char> = pan.chars().collect();
-    let masked_pan = if pan.len() > 10 {
-        let head: String = pan[..6].iter().collect();
-        let tail: String = pan[pan.len() - 4..].iter().collect();
-        format!("{head}{}{tail}", "*".repeat(pan.len() - 10))
+    if SAFE_FIELDS.contains(&field) {
+        value.to_string()
     } else {
-        "*".repeat(pan.len())
-    };
-
-    let service: Vec<char> = service.chars().collect();
-    let keep = service.len().min(4);
-    let head: String = service[..keep].iter().collect();
-    let masked_service = format!("{head}{}", "*".repeat(service.len() - keep));
-
-    format!("{masked_pan}={masked_service}")
+        "*".repeat(value.chars().count())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -197,10 +179,18 @@ pub enum DecodeError {
     TrailingBytes(usize),
 }
 
+/// Los campos variables pueden venir vacíos (`00` / `000` en el prefijo) y un
+/// `AN`/`ANS` fijo en blanco es sólo padding. Los numéricos fijos siguen
+/// exigiendo un valor.
+fn allows_empty(spec: FieldSpec) -> bool {
+    matches!(spec.kind, Kind::AN | Kind::ANS)
+        || matches!(spec.length, Length::LlVar(_) | Length::LllVar(_))
+}
+
 /// Check characters first, then length, so a non-ASCII value fails with a
 /// precise `InvalidCharacter` instead of a confusing byte-based length error.
 fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeError> {
-    if value.is_empty() {
+    if value.is_empty() && !allows_empty(spec) {
         return Err(EncodeError::EmptyField(field));
     }
 
@@ -391,11 +381,25 @@ fn decode_field(
     Ok((value, end))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     mti: String,
     // BTreeMap mantiene las claves ordenadas: perfecto para bitmap y para codificar.
     fields: BTreeMap<u8, String>,
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked: BTreeMap<u8, String> = self
+            .fields()
+            .map(|(number, value)| (number, mask_field(number, value)))
+            .collect();
+
+        f.debug_struct("Message")
+            .field("mti", &self.mti)
+            .field("fields", &masked)
+            .finish()
+    }
 }
 
 impl Message {
@@ -442,7 +446,7 @@ impl Message {
             return Err(EncodeError::InvalidLength { field, max, actual });
         }
 
-        if wire.is_empty() && matches!(spec.kind, Kind::N | Kind::Z | Kind::Hex) {
+        if wire.is_empty() && !allows_empty(spec) {
             return Err(EncodeError::EmptyField(field));
         }
 
@@ -592,25 +596,33 @@ mod tests {
     }
 
     #[test]
-    fn masks_track_two_like_a_payment_log() {
+    fn mask_uses_an_allow_list() {
         let track = "4111111111111111=25122001123456789000";
-        assert_eq!(
-            mask_field(35, track),
-            "411111******1111=2512****************"
-        );
-    }
-
-    #[test]
-    fn masks_short_or_malformed_track_two_without_panicking() {
-        assert_eq!(mask_field(35, "12345=123"), "*****=123");
-        assert_eq!(mask_field(35, "sin-igual"), "*********");
-    }
-
-    #[test]
-    fn masks_pin_and_mac_but_keeps_other_fields() {
+        assert_eq!(mask_field(35, track), "*".repeat(track.len()));
         assert_eq!(mask_field(52, "DEADBEEF"), "********");
         assert_eq!(mask_field(128, "A1B2C3D4E5F60718"), "****************");
-        assert_eq!(mask_field(43, "COMERCIO PRUEBA"), "COMERCIO PRUEBA");
+        assert_eq!(mask_field(32, "00000000123"), "***********");
+        assert_eq!(mask_field(43, "COMERCIO PRUEBA"), "***************");
+
+        assert_eq!(mask_field(4, "000000010000"), "000000010000");
+        assert_eq!(mask_field(39, "00"), "00");
+    }
+
+    #[test]
+    fn debug_does_not_leak_sensitive_fields() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(4, "000000010000").unwrap();
+        msg.set_field(35, "4111111111111111=25122001123456789000")
+            .unwrap();
+        msg.set_field(52, "DEADBEEFDEADBEEF").unwrap();
+        msg.set_field(128, "A1B2C3D4E5F60718").unwrap();
+
+        let debug = format!("{msg:?}");
+        assert!(debug.contains("000000010000"));
+        assert!(!debug.contains("4111111111111111"));
+        assert!(!debug.contains("25122001123456789000"));
+        assert!(!debug.contains("DEADBEEF"));
+        assert!(!debug.contains("A1B2C3D4E5F60718"));
     }
 
     #[test]
@@ -723,12 +735,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_values() {
+    fn empty_values_are_consistent_with_decode() {
         let mut msg = Message::new("0200").unwrap();
+
+        // Un LLVAR vacío viaja como "00" y debe poder reconstruirse con set_field.
+        msg.set_field(32, "").unwrap();
+        assert_eq!(msg.field(32), Some(""));
+        let bytes = msg.encode().unwrap();
+        assert_eq!(&bytes[12..14], b"00");
+
+        // Los campos numéricos fijos sí siguen exigiendo un valor.
         assert!(matches!(
-            msg.set_field(32, ""),
-            Err(EncodeError::EmptyField(32))
+            msg.set_field(4, ""),
+            Err(EncodeError::EmptyField(4))
         ));
+    }
+
+    #[test]
+    fn decode_accepts_an_empty_variable_field() {
+        let mut frame = b"0200".to_vec();
+        frame.extend([0, 0, 0, 0x01, 0, 0, 0, 0]); // solo el campo 32
+        frame.extend(b"00");
+
+        let msg = Message::decode(&frame).unwrap();
+        assert_eq!(msg.field(32), Some(""));
+        assert_eq!(msg.encode().unwrap(), frame);
     }
 
     #[test]
