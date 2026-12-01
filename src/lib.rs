@@ -246,7 +246,6 @@ fn encode_bitmap(fields: impl IntoIterator<Item = u8>) -> Result<Vec<u8>, Encode
 
 /// Read the primary bitmap and, when bit 1 is on, the secondary bitmap.
 /// Returns the present data fields (2..=128) and the bytes consumed (8 or 16).
-#[allow(dead_code)] // lo usará `Message::decode` en el siguiente paso
 fn decode_bitmap(bytes: &[u8]) -> Result<(Vec<u8>, usize), DecodeError> {
     if bytes.len() < 8 {
         return Err(DecodeError::TooShort {
@@ -279,6 +278,65 @@ fn decode_bitmap(bytes: &[u8]) -> Result<(Vec<u8>, usize), DecodeError> {
     }
 
     Ok((fields, total))
+}
+
+/// Read an LL (2 digits) or LLL (3 digits) prefix and return its numeric value.
+fn decode_prefix(field: u8, bytes: &[u8], pos: usize, digits: usize) -> Result<usize, DecodeError> {
+    let slice = bytes.get(pos..pos + digits).ok_or(DecodeError::Truncated {
+        field,
+        needed: digits,
+        remaining: bytes.len().saturating_sub(pos),
+    })?;
+
+    let text = std::str::from_utf8(slice).map_err(|_| DecodeError::InvalidLengthPrefix {
+        field,
+        prefix: String::from_utf8_lossy(slice).into_owned(),
+    })?;
+
+    text.parse().map_err(|_| DecodeError::InvalidLengthPrefix {
+        field,
+        prefix: text.to_string(),
+    })
+}
+
+/// Read one field at `pos` (including its prefix) and return the value plus the
+/// position right after it.
+fn decode_field(
+    field: u8,
+    spec: FieldSpec,
+    bytes: &[u8],
+    pos: usize,
+) -> Result<(String, usize), DecodeError> {
+    let (length, body_start) = match spec.length {
+        Length::Fixed(n) => (n, pos),
+        Length::LlVar(max) => {
+            let length = decode_prefix(field, bytes, pos, 2)?;
+            if length > max {
+                return Err(DecodeError::LengthTooLarge { field, length, max });
+            }
+            (length, pos + 2)
+        }
+        Length::LllVar(max) => {
+            let length = decode_prefix(field, bytes, pos, 3)?;
+            if length > max {
+                return Err(DecodeError::LengthTooLarge { field, length, max });
+            }
+            (length, pos + 3)
+        }
+    };
+
+    let end = body_start + length;
+    let slice = bytes.get(body_start..end).ok_or(DecodeError::Truncated {
+        field,
+        needed: length,
+        remaining: bytes.len().saturating_sub(body_start),
+    })?;
+
+    let value = std::str::from_utf8(slice)
+        .map_err(|_| DecodeError::InvalidEncoding { field })?
+        .to_string();
+
+    Ok((value, end))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -344,6 +402,59 @@ impl Message {
         }
 
         Ok(bytes)
+    }
+
+    /// Decode a complete frame: MTI + bitmap + every marked field.
+    ///
+    /// ```
+    /// use iso8583_sim::Message;
+    ///
+    /// let mut msg = Message::new("0200").unwrap();
+    /// msg.set_field(3, "000000").unwrap();
+    /// msg.set_field(11, "000001").unwrap();
+    ///
+    /// let decoded = Message::decode(&msg.encode().unwrap()).unwrap();
+    /// assert_eq!(decoded, msg);
+    /// ```
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.len() < 4 {
+            return Err(DecodeError::TooShort {
+                needed: 4,
+                actual: bytes.len(),
+            });
+        }
+
+        let mti = String::from_utf8_lossy(&bytes[..4]).into_owned();
+        let mut msg = match Message::new(&mti) {
+            Ok(msg) => msg,
+            Err(_) => return Err(DecodeError::InvalidMti(mti)),
+        };
+
+        let (fields, bitmap_len) = decode_bitmap(&bytes[4..])?;
+        let mut pos = 4 + bitmap_len;
+
+        for field in fields {
+            let field_spec = spec(field).ok_or(DecodeError::UnknownField(field))?;
+            let (value, next) = decode_field(field, field_spec, bytes, pos)?;
+
+            // AN fields travel space-padded; spaces are padding, not data, so
+            // trim them before `set_field` re-pads the canonical value.
+            let value = if field_spec.kind == Kind::AN {
+                value.trim_end_matches(' ').to_string()
+            } else {
+                value
+            };
+
+            msg.set_field(field, &value)
+                .map_err(|source| DecodeError::InvalidField { field, source })?;
+            pos = next;
+        }
+
+        if pos != bytes.len() {
+            return Err(DecodeError::TrailingBytes(bytes.len() - pos));
+        }
+
+        Ok(msg)
     }
 }
 
@@ -827,6 +938,138 @@ mod tests {
             Err(DecodeError::TooShort {
                 needed: 8,
                 actual: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn decode_reverses_encode() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(3, "000000").unwrap();
+        msg.set_field(4, "000000010000").unwrap();
+        msg.set_field(11, "000001").unwrap();
+        msg.set_field(35, "4111111111111111=25122001123456789000")
+            .unwrap();
+        msg.set_field(37, "000000000123").unwrap();
+        msg.set_field(41, "TERM0001").unwrap();
+        msg.set_field(42, "COMERCIO PRUEBA").unwrap();
+        msg.set_field(48, "ABC").unwrap();
+        msg.set_field(52, "1234").unwrap(); // AN fijo: se rellena con espacios
+        msg.set_field(58, "ABC").unwrap();
+        msg.set_field(60, "PRUEBA0000000001").unwrap();
+        msg.set_field(125, "SETTLEMENT").unwrap();
+        msg.set_field(126, "X").unwrap();
+        msg.set_field(128, "A1B2C3D4E5F60718").unwrap();
+
+        let bytes = msg.encode().unwrap();
+        assert_eq!(Message::decode(&bytes).unwrap(), msg);
+    }
+
+    #[test]
+    fn decode_rejects_unknown_bitmap_field() {
+        // Bitmap con el bit 2 encendido: ese campo no está en el perfil.
+        let mut frame = b"0200".to_vec();
+        frame.extend([0x40, 0, 0, 0, 0, 0, 0, 0]);
+
+        assert!(matches!(
+            Message::decode(&frame),
+            Err(DecodeError::UnknownField(2))
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(3, "000000").unwrap();
+        let mut frame = msg.encode().unwrap();
+        frame.push(b'X');
+
+        assert!(matches!(
+            Message::decode(&frame),
+            Err(DecodeError::TrailingBytes(1))
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_truncated_fields() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(3, "000000").unwrap();
+        msg.set_field(4, "000000010000").unwrap();
+        let mut frame = msg.encode().unwrap();
+        frame.pop();
+
+        assert!(matches!(
+            Message::decode(&frame),
+            Err(DecodeError::Truncated {
+                field: 4,
+                needed: 12,
+                remaining: 11
+            })
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_bad_length_prefix() {
+        let mut frame = b"0200".to_vec();
+        frame.extend([0, 0, 0, 0x01, 0, 0, 0, 0]); // solo el campo 32
+        frame.extend(b"AA"); // prefijo LL no numérico
+
+        assert!(matches!(
+            Message::decode(&frame),
+            Err(DecodeError::InvalidLengthPrefix { field: 32, .. })
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_too_large_length() {
+        let mut frame = b"0200".to_vec();
+        frame.extend([0, 0, 0, 0x01, 0, 0, 0, 0]); // solo el campo 32
+        frame.extend(b"99"); // el máximo del campo 32 es 11
+
+        assert!(matches!(
+            Message::decode(&frame),
+            Err(DecodeError::LengthTooLarge {
+                field: 32,
+                length: 99,
+                max: 11
+            })
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_invalid_field_value() {
+        let mut frame = b"0200".to_vec();
+        frame.extend([0x20, 0, 0, 0, 0, 0, 0, 0]); // solo el campo 3
+        frame.extend(b"00A000"); // el campo 3 es N
+
+        assert!(matches!(
+            Message::decode(&frame),
+            Err(DecodeError::InvalidField { field: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_invalid_mti() {
+        assert!(matches!(
+            Message::decode(b"02A0\0\0\0\0\0\0\0\0"),
+            Err(DecodeError::InvalidMti(_))
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_short_messages() {
+        assert!(matches!(
+            Message::decode(b"020"),
+            Err(DecodeError::TooShort {
+                needed: 4,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            Message::decode(b"0200"),
+            Err(DecodeError::TooShort {
+                needed: 8,
+                actual: 0
             })
         ));
     }
