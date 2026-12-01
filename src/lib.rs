@@ -24,11 +24,26 @@ pub enum Length {
 pub struct FieldSpec {
     pub kind: Kind,
     pub length: Length,
+    /// Ancho mínimo que se rellena con ceros a la izquierda antes del padding
+    /// normal. `0` significa "sin mínimo".
+    pub min_len: usize,
 }
 
 impl FieldSpec {
     const fn new(kind: Kind, length: Length) -> Self {
-        Self { kind, length }
+        Self {
+            kind,
+            length,
+            min_len: 0,
+        }
+    }
+
+    const fn with_min_len(kind: Kind, length: Length, min_len: usize) -> Self {
+        Self {
+            kind,
+            length,
+            min_len,
+        }
     }
 }
 
@@ -52,15 +67,15 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
         37 => Some(FieldSpec::new(AN, Fixed(12))), // RRN
         38 => Some(FieldSpec::new(AN, Fixed(6))), // autorización
         39 => Some(FieldSpec::new(AN, Fixed(2))), // respuesta
-        41 => Some(FieldSpec::new(ANS, Fixed(16))), // terminal
+        41 => Some(FieldSpec::with_min_len(ANS, Fixed(16), 8)), // terminal
         42 => Some(FieldSpec::new(ANS, Fixed(15))), // comercio
         43 => Some(FieldSpec::new(ANS, Fixed(40))), // nombre/localización
-        48 => Some(FieldSpec::new(ANS, LllVar(47))), // datos privados (variante 30)
+        48 => Some(FieldSpec::new(ANS, LllVar(47))), // datos privados (máximo del perfil)
         49 => Some(FieldSpec::new(N, Fixed(3))),  // moneda
         52 => Some(FieldSpec::new(AN, Fixed(16))), // PIN block
         58 => Some(FieldSpec::new(ANS, Fixed(11))), // datos privados
-        60 => Some(FieldSpec::new(ANS, LllVar(16))), // datos terminal PRUEBA
-        61 => Some(FieldSpec::new(ANS, LllVar(19))), // emisor/categoría PRUEBA
+        60 => Some(FieldSpec::new(ANS, LllVar(16))), // datos terminal
+        61 => Some(FieldSpec::new(ANS, LllVar(19))), // emisor/categoría
         63 => Some(FieldSpec::new(ANS, LllVar(977))), // datos adicionales/tokens
         70 => Some(FieldSpec::new(N, Fixed(3))),  // gestión de red
         90 => Some(FieldSpec::new(N, Fixed(42))), // datos originales
@@ -69,7 +84,7 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
         120 => Some(FieldSpec::new(ANS, LllVar(6))), // gestión de llaves
         123 => Some(FieldSpec::new(ANS, LllVar(168))), // invoice/settlement
         124 => Some(FieldSpec::new(ANS, LllVar(9))), // batch/shift
-        125 => Some(FieldSpec::new(ANS, LllVar(267))), // settlement (variante 15)
+        125 => Some(FieldSpec::new(ANS, LllVar(267))), // settlement
         126 => Some(FieldSpec::new(ANS, LllVar(998))), // datos privados
         128 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC
         _ => None,
@@ -184,13 +199,14 @@ fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeE
 
 /// Value as it travels on the wire, without the LL/LLL prefix.
 /// Idempotent: applying it twice produces the same string.
-fn canonical(field: u8, spec: FieldSpec, value: &str) -> String {
+fn canonical(spec: FieldSpec, value: &str) -> String {
     match spec.length {
         Length::Fixed(n) => {
-            // Campo 41: mínimo 8 posiciones con ceros a la izquierda; el resto
-            // se completa con espacios a la derecha hasta la longitud fija.
-            let value = if field == 41 && value.len() < 8 {
-                format!("{value:0>8}")
+            // Algunos campos ANS tienen un ancho mínimo que se rellena con
+            // ceros a la izquierda antes del padding normal (p. ej. el 41).
+            // La regla vive en la spec, no en esta función.
+            let value = if spec.min_len > value.len() {
+                format!("{value:0>min$}", min = spec.min_len)
             } else {
                 value.to_string()
             };
@@ -207,8 +223,8 @@ fn canonical(field: u8, spec: FieldSpec, value: &str) -> String {
 
 /// Build the ASCII bytes of one canonical field. Fixed fields already carry
 /// their padding; variable fields get an LL (2 digits) or LLL (3 digits) prefix.
-fn encode_field(field: u8, spec: FieldSpec, value: &str) -> Vec<u8> {
-    let body = canonical(field, spec, value);
+fn encode_field(spec: FieldSpec, value: &str) -> Vec<u8> {
+    let body = canonical(spec, value);
     let prefix = match spec.length {
         Length::Fixed(_) => String::new(),
         Length::LlVar(_) => format!("{:02}", body.len()),
@@ -288,15 +304,17 @@ fn decode_prefix(field: u8, bytes: &[u8], pos: usize, digits: usize) -> Result<u
         remaining: bytes.len().saturating_sub(pos),
     })?;
 
-    let text = std::str::from_utf8(slice).map_err(|_| DecodeError::InvalidLengthPrefix {
-        field,
-        prefix: String::from_utf8_lossy(slice).into_owned(),
-    })?;
+    // `str::parse::<usize>()` acepta un `+` inicial; aquí solo queremos dígitos.
+    if !slice.iter().all(u8::is_ascii_digit) {
+        return Err(DecodeError::InvalidLengthPrefix {
+            field,
+            prefix: String::from_utf8_lossy(slice).into_owned(),
+        });
+    }
 
-    text.parse().map_err(|_| DecodeError::InvalidLengthPrefix {
-        field,
-        prefix: text.to_string(),
-    })
+    Ok(slice
+        .iter()
+        .fold(0usize, |acc, &byte| acc * 10 + usize::from(byte - b'0')))
 }
 
 /// Read one field at `pos` (including its prefix) and return the value plus the
@@ -373,8 +391,52 @@ impl Message {
     pub fn set_field(&mut self, field: u8, value: &str) -> Result<(), EncodeError> {
         let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
         validate_field(field, spec, value)?;
-        self.fields.insert(field, canonical(field, spec, value));
+        self.fields.insert(field, canonical(spec, value));
         Ok(())
+    }
+
+    /// Inserta un valor tal como viene en la trama (ya con su padding).
+    /// Aquí los espacios de un `AN` fijo son relleno, no datos: se permiten,
+    /// incluido el caso de un campo completamente en blanco. `canonical` es
+    /// idempotente, así que guardar la forma de cable no rompe el round-trip.
+    fn insert_wire(&mut self, field: u8, spec: FieldSpec, wire: &str) -> Result<(), EncodeError> {
+        let max = match spec.length {
+            Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
+        };
+        let actual = wire.chars().count();
+        if actual > max {
+            return Err(EncodeError::InvalidLength { field, max, actual });
+        }
+
+        if wire.is_empty() && matches!(spec.kind, Kind::N | Kind::Z | Kind::Hex) {
+            return Err(EncodeError::EmptyField(field));
+        }
+
+        let invalid = wire.chars().find(|character| match spec.kind {
+            Kind::N => !character.is_ascii_digit(),
+            // En la trama un AN puede traer espacios de padding (o estar vacío).
+            Kind::AN => !character.is_ascii_alphanumeric() && *character != ' ',
+            Kind::ANS => !character.is_ascii_graphic() && *character != ' ',
+            Kind::Z => !character.is_ascii_digit() && *character != '=' && *character != 'D',
+            Kind::Hex => !character.is_ascii_hexdigit(),
+        });
+        if let Some(character) = invalid {
+            return Err(EncodeError::InvalidCharacter {
+                field,
+                character,
+                kind: spec.kind,
+            });
+        }
+
+        self.fields.insert(field, canonical(spec, wire));
+        Ok(())
+    }
+
+    /// Los campos presentes, en orden ascendente, con su forma canónica.
+    pub fn fields(&self) -> impl Iterator<Item = (u8, &str)> {
+        self.fields
+            .iter()
+            .map(|(&number, value)| (number, value.as_str()))
     }
 
     /// Encode the whole message: MTI + bitmap + fields in ascending order.
@@ -398,7 +460,7 @@ impl Message {
 
         for (&field, value) in &self.fields {
             let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
-            bytes.extend(encode_field(field, spec, value));
+            bytes.extend(encode_field(spec, value));
         }
 
         Ok(bytes)
@@ -437,15 +499,7 @@ impl Message {
             let field_spec = spec(field).ok_or(DecodeError::UnknownField(field))?;
             let (value, next) = decode_field(field, field_spec, bytes, pos)?;
 
-            // AN fields travel space-padded; spaces are padding, not data, so
-            // trim them before `set_field` re-pads the canonical value.
-            let value = if field_spec.kind == Kind::AN {
-                value.trim_end_matches(' ').to_string()
-            } else {
-                value
-            };
-
-            msg.set_field(field, &value)
+            msg.insert_wire(field, field_spec, &value)
                 .map_err(|source| DecodeError::InvalidField { field, source })?;
             pos = next;
         }
@@ -464,48 +518,18 @@ mod tests {
 
     #[test]
     fn spec_knows_the_table() {
-        assert_eq!(
-            spec(3),
-            Some(FieldSpec {
-                kind: Kind::N,
-                length: Length::Fixed(6)
-            })
-        );
-        assert_eq!(
-            spec(32),
-            Some(FieldSpec {
-                kind: Kind::N,
-                length: Length::LlVar(11)
-            })
-        );
+        assert_eq!(spec(3), Some(FieldSpec::new(Kind::N, Length::Fixed(6))));
+        assert_eq!(spec(32), Some(FieldSpec::new(Kind::N, Length::LlVar(11))));
         assert_eq!(spec(2), None); // sin información de ese campo
-        assert_eq!(
-            spec(70),
-            Some(FieldSpec {
-                kind: Kind::N,
-                length: Length::Fixed(3)
-            })
-        );
-        assert_eq!(
-            spec(35),
-            Some(FieldSpec {
-                kind: Kind::Z,
-                length: Length::LlVar(37)
-            })
-        );
+        assert_eq!(spec(70), Some(FieldSpec::new(Kind::N, Length::Fixed(3))));
+        assert_eq!(spec(35), Some(FieldSpec::new(Kind::Z, Length::LlVar(37))));
         assert_eq!(
             spec(63),
-            Some(FieldSpec {
-                kind: Kind::ANS,
-                length: Length::LllVar(977)
-            })
+            Some(FieldSpec::new(Kind::ANS, Length::LllVar(977)))
         );
         assert_eq!(
             spec(128),
-            Some(FieldSpec {
-                kind: Kind::Hex,
-                length: Length::Fixed(16)
-            })
+            Some(FieldSpec::new(Kind::Hex, Length::Fixed(16)))
         );
         assert_eq!(spec(200), None);
     }
@@ -521,10 +545,16 @@ mod tests {
         ] {
             assert_eq!(
                 spec(field),
-                Some(FieldSpec { kind, length }),
+                Some(FieldSpec::new(kind, length)),
                 "field {field}"
             );
         }
+    }
+
+    #[test]
+    fn field_41_minimum_width_lives_in_the_spec() {
+        assert_eq!(spec(41).unwrap().min_len, 8);
+        assert_eq!(spec(42).unwrap().min_len, 0);
     }
 
     #[test]
@@ -561,6 +591,18 @@ mod tests {
         assert_eq!(msg.mti(), "0200");
         assert_eq!(msg.field(11), Some("000001"));
         assert_eq!(msg.field(3), None);
+    }
+
+    #[test]
+    fn fields_iterator_is_sorted() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(11, "000001").unwrap();
+        msg.set_field(3, "000000").unwrap();
+
+        assert_eq!(
+            msg.fields().collect::<Vec<_>>(),
+            vec![(3, "000000"), (11, "000001")]
+        );
     }
 
     #[test]
@@ -643,7 +685,7 @@ mod tests {
     #[test]
     fn pads_numeric_field_with_leading_zeros() {
         assert_eq!(
-            encode_field(4, spec(4).unwrap(), "100"),
+            encode_field(spec(4).unwrap(), "100"),
             b"000000000100".to_vec()
         );
     }
@@ -651,7 +693,7 @@ mod tests {
     #[test]
     fn pads_alphanumeric_field_with_trailing_spaces() {
         assert_eq!(
-            encode_field(37, spec(37).unwrap(), "ABC123"),
+            encode_field(spec(37).unwrap(), "ABC123"),
             b"ABC123      ".to_vec()
         );
     }
@@ -659,15 +701,15 @@ mod tests {
     #[test]
     fn field_41_pads_with_zeros_then_spaces() {
         assert_eq!(
-            encode_field(41, spec(41).unwrap(), "2519"),
+            encode_field(spec(41).unwrap(), "2519"),
             b"00002519        ".to_vec()
         );
         assert_eq!(
-            encode_field(41, spec(41).unwrap(), "000D2519"),
+            encode_field(spec(41).unwrap(), "000D2519"),
             b"000D2519        ".to_vec()
         );
         assert_eq!(
-            encode_field(41, spec(41).unwrap(), "006800020537"),
+            encode_field(spec(41).unwrap(), "006800020537"),
             b"006800020537    ".to_vec()
         );
     }
@@ -675,34 +717,31 @@ mod tests {
     #[test]
     fn field_128_pads_with_trailing_zeros() {
         assert_eq!(
-            encode_field(128, spec(128).unwrap(), "A1B2"),
+            encode_field(spec(128).unwrap(), "A1B2"),
             b"A1B2000000000000".to_vec()
         );
     }
 
     #[test]
     fn private_fields_use_their_prefix_and_padding() {
+        assert_eq!(encode_field(spec(48).unwrap(), "ABC"), b"003ABC".to_vec());
         assert_eq!(
-            encode_field(48, spec(48).unwrap(), "ABC"),
-            b"003ABC".to_vec()
-        );
-        assert_eq!(
-            encode_field(125, spec(125).unwrap(), "SETTLEMENT"),
+            encode_field(spec(125).unwrap(), "SETTLEMENT"),
             b"010SETTLEMENT".to_vec()
         );
-        assert_eq!(encode_field(126, spec(126).unwrap(), "X"), b"001X".to_vec());
+        assert_eq!(encode_field(spec(126).unwrap(), "X"), b"001X".to_vec());
 
         let pin = "DEADBEEFDEADBEEF";
-        assert_eq!(encode_field(52, spec(52).unwrap(), pin), pin.as_bytes());
+        assert_eq!(encode_field(spec(52).unwrap(), pin), pin.as_bytes());
         assert_eq!(
-            encode_field(58, spec(58).unwrap(), "ABC"),
+            encode_field(spec(58).unwrap(), "ABC"),
             b"ABC        ".to_vec()
         );
     }
 
     #[test]
     fn llvar_prefix_is_two_ascii_digits() {
-        let bytes = encode_field(32, spec(32).unwrap(), "00000000123");
+        let bytes = encode_field(spec(32).unwrap(), "00000000123");
         assert_eq!(&bytes[..2], &b"11"[..]);
         assert_eq!(&bytes[2..], &b"00000000123"[..]);
         assert_eq!(bytes.len(), 13);
@@ -710,30 +749,27 @@ mod tests {
 
     #[test]
     fn lllvar_prefix_is_three_ascii_digits() {
-        let custom = FieldSpec {
-            kind: Kind::AN,
-            length: Length::LllVar(999),
-        };
-        assert_eq!(encode_field(99, custom, "AB"), b"002AB".to_vec());
+        let custom = FieldSpec::new(Kind::AN, Length::LllVar(999));
+        assert_eq!(encode_field(custom, "AB"), b"002AB".to_vec());
     }
 
     #[test]
     fn canonical_form_is_idempotent() {
-        let numeric = canonical(4, spec(4).unwrap(), "100");
+        let numeric = canonical(spec(4).unwrap(), "100");
         assert_eq!(numeric, "000000000100");
-        assert_eq!(canonical(4, spec(4).unwrap(), &numeric), numeric);
+        assert_eq!(canonical(spec(4).unwrap(), &numeric), numeric);
 
-        let alpha = canonical(37, spec(37).unwrap(), "ABC123");
+        let alpha = canonical(spec(37).unwrap(), "ABC123");
         assert_eq!(alpha, "ABC123      ");
-        assert_eq!(canonical(37, spec(37).unwrap(), &alpha), alpha);
+        assert_eq!(canonical(spec(37).unwrap(), &alpha), alpha);
 
-        let terminal = canonical(41, spec(41).unwrap(), "2519");
+        let terminal = canonical(spec(41).unwrap(), "2519");
         assert_eq!(terminal, "00002519        ");
-        assert_eq!(canonical(41, spec(41).unwrap(), &terminal), terminal);
+        assert_eq!(canonical(spec(41).unwrap(), &terminal), terminal);
 
-        let mac = canonical(128, spec(128).unwrap(), "A1B2");
+        let mac = canonical(spec(128).unwrap(), "A1B2");
         assert_eq!(mac, "A1B2000000000000");
-        assert_eq!(canonical(128, spec(128).unwrap(), &mac), mac);
+        assert_eq!(canonical(spec(128).unwrap(), &mac), mac);
     }
 
     #[test]
@@ -1034,6 +1070,38 @@ mod tests {
                 max: 11
             })
         ));
+    }
+
+    #[test]
+    fn decode_rejects_signed_length_prefix() {
+        let mut frame = b"0200".to_vec();
+        frame.extend([0, 0, 0, 0x01, 0, 0, 0, 0]); // solo el campo 32
+        frame.extend(b"+512345"); // `parse::<usize>()` aceptaría el '+'
+
+        assert!(matches!(
+            Message::decode(&frame),
+            Err(DecodeError::InvalidLengthPrefix { field: 32, .. })
+        ));
+    }
+
+    #[test]
+    fn decode_accepts_blank_an_field() {
+        let mut frame = b"0200".to_vec();
+        frame.extend([0, 0, 0, 0, 0x04, 0, 0, 0]); // solo el campo 38
+        frame.extend(b"      "); // AN fijo en blanco
+
+        let msg = Message::decode(&frame).unwrap();
+        assert_eq!(msg.field(38), Some("      "));
+    }
+
+    #[test]
+    fn decode_accepts_an_field_with_internal_spaces() {
+        let mut frame = b"0200".to_vec();
+        frame.extend([0, 0, 0, 0, 0x04, 0, 0, 0]); // solo el campo 38
+        frame.extend(b"AB CD "); // AN fijo con espacio interior y padding
+
+        let msg = Message::decode(&frame).unwrap();
+        assert_eq!(msg.field(38), Some("AB CD "));
     }
 
     #[test]
