@@ -55,7 +55,10 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
         41 => Some(FieldSpec::new(ANS, Fixed(16))), // terminal
         42 => Some(FieldSpec::new(ANS, Fixed(15))), // comercio
         43 => Some(FieldSpec::new(ANS, Fixed(40))), // nombre/localización
+        48 => Some(FieldSpec::new(ANS, LllVar(47))), // datos privados (variante 30)
         49 => Some(FieldSpec::new(N, Fixed(3))),  // moneda
+        52 => Some(FieldSpec::new(AN, Fixed(16))), // PIN block
+        58 => Some(FieldSpec::new(ANS, Fixed(11))), // datos privados
         60 => Some(FieldSpec::new(ANS, LllVar(16))), // datos terminal PRUEBA
         61 => Some(FieldSpec::new(ANS, LllVar(19))), // emisor/categoría PRUEBA
         63 => Some(FieldSpec::new(ANS, LllVar(977))), // datos adicionales/tokens
@@ -66,6 +69,8 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
         120 => Some(FieldSpec::new(ANS, LllVar(6))), // gestión de llaves
         123 => Some(FieldSpec::new(ANS, LllVar(168))), // invoice/settlement
         124 => Some(FieldSpec::new(ANS, LllVar(9))), // batch/shift
+        125 => Some(FieldSpec::new(ANS, LllVar(267))), // settlement (variante 15)
+        126 => Some(FieldSpec::new(ANS, LllVar(998))), // datos privados
         128 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC
         _ => None,
     }
@@ -395,6 +400,23 @@ mod tests {
     }
 
     #[test]
+    fn spec_knows_the_private_fields() {
+        for (field, kind, length) in [
+            (48, Kind::ANS, Length::LllVar(47)),
+            (52, Kind::AN, Length::Fixed(16)),
+            (58, Kind::ANS, Length::Fixed(11)),
+            (125, Kind::ANS, Length::LllVar(267)),
+            (126, Kind::ANS, Length::LllVar(998)),
+        ] {
+            assert_eq!(
+                spec(field),
+                Some(FieldSpec { kind, length }),
+                "field {field}"
+            );
+        }
+    }
+
+    #[test]
     fn table_lengths_fit_their_prefix() {
         for field in 0..=u8::MAX {
             if let Some(spec) = spec(field) {
@@ -544,6 +566,26 @@ mod tests {
         assert_eq!(
             encode_field(128, spec(128).unwrap(), "A1B2"),
             b"A1B2000000000000".to_vec()
+        );
+    }
+
+    #[test]
+    fn private_fields_use_their_prefix_and_padding() {
+        assert_eq!(
+            encode_field(48, spec(48).unwrap(), "ABC"),
+            b"003ABC".to_vec()
+        );
+        assert_eq!(
+            encode_field(125, spec(125).unwrap(), "SETTLEMENT"),
+            b"010SETTLEMENT".to_vec()
+        );
+        assert_eq!(encode_field(126, spec(126).unwrap(), "X"), b"001X".to_vec());
+
+        let pin = "DEADBEEFDEADBEEF";
+        assert_eq!(encode_field(52, spec(52).unwrap(), pin), pin.as_bytes());
+        assert_eq!(
+            encode_field(58, spec(58).unwrap(), "ABC"),
+            b"ABC        ".to_vec()
         );
     }
 
