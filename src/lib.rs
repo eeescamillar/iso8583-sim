@@ -91,6 +91,40 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
     }
 }
 
+/// Devuelve un valor seguro para logs: el track 2 conserva sólo los 6 últimos
+/// dígitos del PAN, los 4 últimos del PAN y los 4 primeros del servicio; el PIN
+/// block y el MAC se ocultan por completo.
+pub fn mask_field(field: u8, value: &str) -> String {
+    match field {
+        35 => mask_track2(value),
+        52 | 128 => "*".repeat(value.chars().count()),
+        _ => value.to_string(),
+    }
+}
+
+/// Enmascara `PAN=servicio` como `411111******1111=2512****************`.
+fn mask_track2(value: &str) -> String {
+    let Some((pan, service)) = value.split_once('=') else {
+        return "*".repeat(value.chars().count());
+    };
+
+    let pan: Vec<char> = pan.chars().collect();
+    let masked_pan = if pan.len() > 10 {
+        let head: String = pan[..6].iter().collect();
+        let tail: String = pan[pan.len() - 4..].iter().collect();
+        format!("{head}{}{tail}", "*".repeat(pan.len() - 10))
+    } else {
+        "*".repeat(pan.len())
+    };
+
+    let service: Vec<char> = service.chars().collect();
+    let keep = service.len().min(4);
+    let head: String = service[..keep].iter().collect();
+    let masked_service = format!("{head}{}", "*".repeat(service.len() - keep));
+
+    format!("{masked_pan}={masked_service}")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
     #[error("unknown field {0}")]
@@ -555,6 +589,28 @@ mod tests {
     fn field_41_minimum_width_lives_in_the_spec() {
         assert_eq!(spec(41).unwrap().min_len, 8);
         assert_eq!(spec(42).unwrap().min_len, 0);
+    }
+
+    #[test]
+    fn masks_track_two_like_a_payment_log() {
+        let track = "4111111111111111=25122001123456789000";
+        assert_eq!(
+            mask_field(35, track),
+            "411111******1111=2512****************"
+        );
+    }
+
+    #[test]
+    fn masks_short_or_malformed_track_two_without_panicking() {
+        assert_eq!(mask_field(35, "12345=123"), "*****=123");
+        assert_eq!(mask_field(35, "sin-igual"), "*********");
+    }
+
+    #[test]
+    fn masks_pin_and_mac_but_keeps_other_fields() {
+        assert_eq!(mask_field(52, "DEADBEEF"), "********");
+        assert_eq!(mask_field(128, "A1B2C3D4E5F60718"), "****************");
+        assert_eq!(mask_field(43, "COMERCIO PRUEBA"), "COMERCIO PRUEBA");
     }
 
     #[test]

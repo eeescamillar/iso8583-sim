@@ -11,15 +11,7 @@
 
 use std::io::{self, Read};
 
-use iso8583_sim::Message;
-
-/// Hide values that would be cardholder data or a cryptographic result.
-fn mask(field: u8, value: &str) -> String {
-    match field {
-        35 | 52 | 128 => "*".repeat(value.len()),
-        _ => value.to_string(),
-    }
-}
+use iso8583_sim::{Message, mask_field};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
@@ -31,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("MTI: {}", msg.mti());
 
     for (field, value) in msg.fields() {
-        println!("campo {field:3}: {:?}", mask(field, value));
+        println!("campo {field:3}: {:?}", mask_field(field, value));
     }
 
     Ok(())
