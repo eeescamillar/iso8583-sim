@@ -1,0 +1,47 @@
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+
+use iso8583_sim::Message;
+use iso8583_sim::framing::{read_frame, write_frame};
+use iso8583_sim::switch::serve;
+
+fn purchase(amount: &str, stan: &str) -> Message {
+    let mut request = Message::new("0200").unwrap();
+    request.set_field(3, "000000").unwrap();
+    request.set_field(4, amount).unwrap();
+    request.set_field(11, stan).unwrap();
+    request.set_field(41, "TERM0001").unwrap();
+    request.set_field(42, "MERCHANT0001").unwrap();
+    request
+}
+
+fn roundtrip(amount: &str, stan: &str) -> Message {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let _ = thread::spawn(move || {
+        let _ = serve(listener);
+    });
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+
+    let request = purchase(amount, stan);
+    write_frame(&mut stream, &request.encode().unwrap()).unwrap();
+
+    let response_bytes = read_frame(&mut stream).unwrap().unwrap();
+    Message::decode(&response_bytes).unwrap()
+}
+
+#[test]
+fn approves_a_purchase_end_to_end() {
+    let response = roundtrip("000000010000", "000001");
+    assert_eq!(response.mti(), "0210");
+    assert_eq!(response.field(39), Some("00"));
+    assert_eq!(response.field(11), Some("000001"));
+}
+
+#[test]
+fn declines_over_the_limit_end_to_end() {
+    let response = roundtrip("000000060000", "000002");
+    assert_eq!(response.field(39), Some("51"));
+}
