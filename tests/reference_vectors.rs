@@ -21,19 +21,19 @@ fn encodes_reference_message_with_fields_3_4_11() {
 }
 
 #[test]
-fn encodes_reference_message_with_pan_llvar() {
+fn encodes_reference_message_with_llvar_issuer() {
     let mut msg = Message::new("0200").unwrap();
-    msg.set_field(2, "4111111111111111").unwrap();
+    msg.set_field(32, "00000000123").unwrap();
     msg.set_field(3, "000000").unwrap();
 
     let bytes = msg.encode().unwrap();
 
-    assert_eq!(bytes.len(), 36);
+    assert_eq!(bytes.len(), 31);
     assert_eq!(&bytes[..4], b"0200");
-    assert_eq!(&bytes[4..12], &[0x60, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(&bytes[12..14], b"16");
-    assert_eq!(&bytes[14..30], b"4111111111111111");
-    assert_eq!(&bytes[30..], b"000000");
+    assert_eq!(&bytes[4..12], &[0x20, 0, 0, 0x01, 0, 0, 0, 0]);
+    assert_eq!(&bytes[12..18], b"000000");
+    assert_eq!(&bytes[18..20], b"11");
+    assert_eq!(&bytes[20..31], b"00000000123");
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn public_api_reports_validation_errors() {
         Err(EncodeError::InvalidLength { .. })
     ));
     assert!(matches!(
-        msg.set_field(2, "4111ABCD1111"),
+        msg.set_field(32, "0000000012A"),
         Err(EncodeError::InvalidCharacter { .. })
     ));
 }

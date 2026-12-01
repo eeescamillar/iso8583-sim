@@ -15,7 +15,7 @@ fn rejects_invalid_mti_variants() {
 #[test]
 fn rejects_unknown_field_numbers() {
     let mut msg = Message::new("0200").unwrap();
-    for field in [0u8, 1, 5, 14, 99, 127, 129, 200, 255] {
+    for field in [0u8, 1, 2, 5, 14, 99, 127, 129, 200, 255] {
         assert!(
             matches!(msg.set_field(field, "0"), Err(EncodeError::UnknownField(f)) if f == field),
             "field {field} should be unknown"
@@ -45,12 +45,12 @@ fn rejects_values_longer_than_the_spec() {
         })
     ));
 
-    let pan = "4".repeat(20);
+    let issuer = "1".repeat(12);
     assert!(matches!(
-        msg.set_field(2, &pan),
+        msg.set_field(32, &issuer),
         Err(EncodeError::InvalidLength {
-            field: 2,
-            actual: 20,
+            field: 32,
+            actual: 12,
             ..
         })
     ));
@@ -107,8 +107,8 @@ fn failed_set_field_does_not_change_the_message() {
 #[test]
 fn accepts_maximum_lengths() {
     let mut msg = Message::new("0200").unwrap();
-    let pan = "4".repeat(19);
-    assert!(msg.set_field(2, &pan).is_ok());
+    let issuer = "1".repeat(11);
+    assert!(msg.set_field(32, &issuer).is_ok());
     assert!(msg.set_field(4, "123456789012").is_ok());
     assert!(msg.set_field(41, "12345678").is_ok());
 }

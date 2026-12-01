@@ -38,36 +38,35 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
     use Length::{Fixed, LlVar, LllVar};
 
     match field {
-        2 => Some(FieldSpec::new(N, LlVar(19))),       // PAN
-        3 => Some(FieldSpec::new(N, Fixed(6))),        // código de proceso
-        4 => Some(FieldSpec::new(N, Fixed(12))),       // monto
-        7 => Some(FieldSpec::new(N, Fixed(10))),       // fecha/hora
-        11 => Some(FieldSpec::new(N, Fixed(6))),       // STAN
-        12 => Some(FieldSpec::new(N, Fixed(6))),       // hora local
-        13 => Some(FieldSpec::new(N, Fixed(4))),       // fecha local
-        17 => Some(FieldSpec::new(N, Fixed(4))),       // fecha de captura
-        22 => Some(FieldSpec::new(N, Fixed(3))),       // modo de entrada
-        25 => Some(FieldSpec::new(N, Fixed(2))),       // condición POS
-        32 => Some(FieldSpec::new(N, LlVar(11))),      // institución adquirente
-        35 => Some(FieldSpec::new(Z, LlVar(37))),      // track 2
-        37 => Some(FieldSpec::new(AN, Fixed(12))),     // RRN
-        38 => Some(FieldSpec::new(AN, Fixed(6))),      // autorización
-        39 => Some(FieldSpec::new(AN, Fixed(2))),      // respuesta
-        41 => Some(FieldSpec::new(ANS, Fixed(16))),    // terminal
-        42 => Some(FieldSpec::new(ANS, Fixed(15))),    // comercio
-        43 => Some(FieldSpec::new(ANS, Fixed(40))),    // nombre/localización
-        49 => Some(FieldSpec::new(N, Fixed(3))),       // moneda
-        60 => Some(FieldSpec::new(ANS, LllVar(16))),   // datos terminal PRUEBA
-        61 => Some(FieldSpec::new(ANS, LllVar(19))),   // emisor/categoría PRUEBA
-        63 => Some(FieldSpec::new(ANS, LllVar(977))),  // datos adicionales/tokens
-        70 => Some(FieldSpec::new(N, Fixed(3))),       // gestión de red
-        90 => Some(FieldSpec::new(N, Fixed(42))),      // datos originales
-        95 => Some(FieldSpec::new(N, Fixed(42))),      // montos de reemplazo
-        100 => Some(FieldSpec::new(N, LlVar(11))),     // institución receptora
-        120 => Some(FieldSpec::new(ANS, LllVar(6))),   // gestión de llaves
+        3 => Some(FieldSpec::new(N, Fixed(6))),   // código de proceso
+        4 => Some(FieldSpec::new(N, Fixed(12))),  // monto
+        7 => Some(FieldSpec::new(N, Fixed(10))),  // fecha/hora
+        11 => Some(FieldSpec::new(N, Fixed(6))),  // STAN
+        12 => Some(FieldSpec::new(N, Fixed(6))),  // hora local
+        13 => Some(FieldSpec::new(N, Fixed(4))),  // fecha local
+        17 => Some(FieldSpec::new(N, Fixed(4))),  // fecha de captura
+        22 => Some(FieldSpec::new(N, Fixed(3))),  // modo de entrada
+        25 => Some(FieldSpec::new(N, Fixed(2))),  // condición POS
+        32 => Some(FieldSpec::new(N, LlVar(11))), // institución adquirente
+        35 => Some(FieldSpec::new(Z, LlVar(37))), // track 2
+        37 => Some(FieldSpec::new(AN, Fixed(12))), // RRN
+        38 => Some(FieldSpec::new(AN, Fixed(6))), // autorización
+        39 => Some(FieldSpec::new(AN, Fixed(2))), // respuesta
+        41 => Some(FieldSpec::new(ANS, Fixed(16))), // terminal
+        42 => Some(FieldSpec::new(ANS, Fixed(15))), // comercio
+        43 => Some(FieldSpec::new(ANS, Fixed(40))), // nombre/localización
+        49 => Some(FieldSpec::new(N, Fixed(3))),  // moneda
+        60 => Some(FieldSpec::new(ANS, LllVar(16))), // datos terminal PRUEBA
+        61 => Some(FieldSpec::new(ANS, LllVar(19))), // emisor/categoría PRUEBA
+        63 => Some(FieldSpec::new(ANS, LllVar(977))), // datos adicionales/tokens
+        70 => Some(FieldSpec::new(N, Fixed(3))),  // gestión de red
+        90 => Some(FieldSpec::new(N, Fixed(42))), // datos originales
+        95 => Some(FieldSpec::new(N, Fixed(42))), // montos de reemplazo
+        100 => Some(FieldSpec::new(N, LlVar(11))), // institución receptora
+        120 => Some(FieldSpec::new(ANS, LllVar(6))), // gestión de llaves
         123 => Some(FieldSpec::new(ANS, LllVar(168))), // invoice/settlement
-        124 => Some(FieldSpec::new(ANS, LllVar(9))),   // batch/shift
-        128 => Some(FieldSpec::new(Hex, Fixed(16))),   // MAC
+        124 => Some(FieldSpec::new(ANS, LllVar(9))), // batch/shift
+        128 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC
         _ => None,
     }
 }
@@ -277,12 +276,13 @@ mod tests {
             })
         );
         assert_eq!(
-            spec(2),
+            spec(32),
             Some(FieldSpec {
                 kind: Kind::N,
-                length: Length::LlVar(19)
+                length: Length::LlVar(11)
             })
         );
+        assert_eq!(spec(2), None); // sin información de ese campo
         assert_eq!(
             spec(70),
             Some(FieldSpec {
@@ -383,11 +383,11 @@ mod tests {
             })
         ));
         assert!(matches!(
-            msg.set_field(2, &"4".repeat(20)), // PAN: máximo 19
+            msg.set_field(32, &"1".repeat(12)), // institución adquirente: máximo 11
             Err(EncodeError::InvalidLength {
-                field: 2,
-                max: 19,
-                actual: 20
+                field: 32,
+                max: 11,
+                actual: 12
             })
         ));
     }
@@ -396,7 +396,7 @@ mod tests {
     fn rejects_invalid_characters() {
         let mut msg = Message::new("0200").unwrap();
         assert!(matches!(
-            msg.set_field(2, "4111ABCD1111"), // PAN con letras
+            msg.set_field(32, "0000000012A"), // N con letra
             Err(EncodeError::InvalidCharacter { .. })
         ));
     }
@@ -415,8 +415,8 @@ mod tests {
     fn rejects_empty_values() {
         let mut msg = Message::new("0200").unwrap();
         assert!(matches!(
-            msg.set_field(2, ""),
-            Err(EncodeError::EmptyField(2))
+            msg.set_field(32, ""),
+            Err(EncodeError::EmptyField(32))
         ));
     }
 
@@ -469,10 +469,10 @@ mod tests {
 
     #[test]
     fn llvar_prefix_is_two_ascii_digits() {
-        let bytes = encode_field(2, spec(2).unwrap(), "4111111111111111");
-        assert_eq!(&bytes[..2], &b"16"[..]);
-        assert_eq!(&bytes[2..], &b"4111111111111111"[..]);
-        assert_eq!(bytes.len(), 18);
+        let bytes = encode_field(32, spec(32).unwrap(), "00000000123");
+        assert_eq!(&bytes[..2], &b"11"[..]);
+        assert_eq!(&bytes[2..], &b"00000000123"[..]);
+        assert_eq!(bytes.len(), 13);
     }
 
     #[test]
@@ -646,18 +646,18 @@ mod tests {
     }
 
     #[test]
-    fn encodes_message_with_pan_llvar() {
+    fn encodes_message_with_llvar_issuer() {
         let mut msg = Message::new("0200").unwrap();
-        msg.set_field(2, "4111111111111111").unwrap();
+        msg.set_field(32, "00000000123").unwrap();
         msg.set_field(3, "000000").unwrap();
 
         let bytes = msg.encode().unwrap();
-        assert_eq!(bytes.len(), 36);
+        assert_eq!(bytes.len(), 31);
         assert_eq!(&bytes[..4], b"0200");
-        assert_eq!(&bytes[4..12], &[0x60, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&bytes[12..14], b"16");
-        assert_eq!(&bytes[14..30], b"4111111111111111");
-        assert_eq!(&bytes[30..], b"000000");
+        assert_eq!(&bytes[4..12], &[0x20, 0, 0, 0x01, 0, 0, 0, 0]);
+        assert_eq!(&bytes[12..18], b"000000");
+        assert_eq!(&bytes[18..20], b"11");
+        assert_eq!(&bytes[20..31], b"00000000123");
     }
 
     #[test]

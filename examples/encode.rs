@@ -10,7 +10,6 @@ use iso8583_sim::Message;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut msg = Message::new("0200")?;
-    msg.set_field(2, "4111111111111111")?;
     msg.set_field(3, "000000")?;
     msg.set_field(4, "000000010000")?;
     msg.set_field(7, "1130183000")?;
