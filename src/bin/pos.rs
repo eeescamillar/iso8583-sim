@@ -3,20 +3,21 @@
 //! Uso:
 //!   cargo run --quiet --bin switch                              # terminal 1
 //!   cargo run --quiet --bin pos -- --amount 10000 --stan 1      # terminal 2
+//!
+//! El switch escucha en `127.0.0.1:8583` por defecto; ambos binarios aceptan
+//! `--addr 127.0.0.1:9000` para cambiarlo.
 
 use std::error::Error;
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
 
+use iso8583_sim::DEFAULT_ADDR;
 use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
 
-const ADDR: &str = "127.0.0.1:8583";
+mod common;
 
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    let pos = args.iter().position(|arg| arg == name)?;
-    args.get(pos + 1).cloned()
-}
+use common::flag_value;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,6 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta --amount"))?;
     let stan = flag_value(&args, "--stan")
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta --stan"))?;
+    let addr = flag_value(&args, "--addr").unwrap_or_else(|| DEFAULT_ADDR.to_string());
 
     let mut request = Message::new("0200")?;
     request.set_field(3, "000000")?;
@@ -33,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     request.set_field(41, "TERM0001")?;
     request.set_field(42, "MERCHANT0001")?;
 
-    let mut stream = TcpStream::connect(ADDR)?;
+    let mut stream = TcpStream::connect(&addr)?;
     let bytes = request.encode()?;
     write_frame(&mut stream, &bytes)?;
 

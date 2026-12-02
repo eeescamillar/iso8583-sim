@@ -16,7 +16,7 @@ pub use error::{DecodeError, MessageError, SemanticError};
 pub use field::{FieldSpec, Kind, Length, spec};
 pub use message::{Message, Mti, ResponseCode};
 pub use security::mask_field;
-pub use transport::framing;
+pub use transport::{DEFAULT_ADDR, framing};
 
 pub mod semantic;
 pub mod switch;
