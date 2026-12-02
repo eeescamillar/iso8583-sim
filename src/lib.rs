@@ -128,6 +128,9 @@ pub mod semantic {
         if let Some(value) = msg.field(48) {
             validate_48(value)?;
         }
+        if let Some(value) = msg.field(123) {
+            validate_123(msg, value)?;
+        }
         Ok(())
     }
 
@@ -196,6 +199,34 @@ pub mod semantic {
         Ok(())
     }
 
+    const INVOICE_INNER_LENGTH: &str = "020";
+
+    /// El perfil usa un único formato de 23 posiciones para el 123:
+    /// 3 de longitud interna y 20 de contenido. En 0800/0810 el contenido
+    /// se interpreta como un CSM simulado; en el resto, como número de factura.
+    fn validate_123(msg: &Message, value: &str) -> Result<(), SemanticError> {
+        if value.len() != 23 {
+            return Err(invalid(123, "length must be 23"));
+        }
+        if &value[0..3] != INVOICE_INNER_LENGTH {
+            return Err(invalid(123, "inner length must be 020"));
+        }
+
+        let payload = &value[3..23];
+        if !left_justified_non_blank(payload) {
+            return Err(invalid(123, "payload must be left-justified and non-empty"));
+        }
+
+        if msg.mti() == "0800" || msg.mti() == "0810" {
+            let csm = payload.trim_end();
+            if !csm.starts_with("CSM(") || !csm.ends_with(')') {
+                return Err(invalid(123, "CSM must look like CSM(...)"));
+            }
+        }
+
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::validate;
@@ -261,6 +292,42 @@ pub mod semantic {
         #[test]
         fn rejects_blank_group() {
             let msg = msg_with_48("027MERCH001               R1  ");
+            assert!(validate(&msg).is_err());
+        }
+
+        fn msg_with_123(mti: &str, value: &str) -> Message {
+            let mut msg = Message::new(mti).unwrap();
+            msg.set_field(123, value).unwrap();
+            msg
+        }
+
+        #[test]
+        fn accepts_valid_invoice_data() {
+            let msg = msg_with_123("0200", "02000000033140000003314");
+            assert_eq!(validate(&msg), Ok(()));
+        }
+
+        #[test]
+        fn accepts_valid_csm_data() {
+            let msg = msg_with_123("0800", "020CSM(SIM/OK)         ");
+            assert_eq!(validate(&msg), Ok(()));
+        }
+
+        #[test]
+        fn rejects_invoice_with_wrong_inner_length() {
+            let msg = msg_with_123("0200", "02100000033140000003314");
+            assert!(validate(&msg).is_err());
+        }
+
+        #[test]
+        fn rejects_csm_without_csm_prefix() {
+            let msg = msg_with_123("0800", "020NOTACSMMESSAGE      ");
+            assert!(validate(&msg).is_err());
+        }
+
+        #[test]
+        fn rejects_123_with_wrong_total_length() {
+            let msg = msg_with_123("0200", "020123");
             assert!(validate(&msg).is_err());
         }
     }
