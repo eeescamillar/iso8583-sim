@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::codec::{canonical, decode_bitmap, decode_field, encode_bitmap, encode_field};
 use crate::error::{DecodeError, MessageError};
-use crate::field::{FieldSpec, Kind, Length, allows_empty, spec, validate_field};
+use crate::field::{FieldSpec, Kind, Length, Profile, allows_empty, spec, validate_field};
 use crate::mask_field;
 
 use super::Mti;
@@ -66,6 +66,8 @@ impl Message {
     /// Añade un campo validando especificación, longitud y caracteres.
     /// `Fixed(n)` es un máximo: se guarda la forma canónica ya rellena.
     ///
+    /// Usa el perfil por defecto; para uno propio, [`Message::set_field_with`].
+    ///
     /// # Errors
     ///
     /// - [`MessageError::UnknownField`] si el campo no está en el perfil.
@@ -73,7 +75,32 @@ impl Message {
     /// - [`MessageError::InvalidLength`] si supera el máximo del perfil.
     /// - [`MessageError::InvalidCharacter`] si no encaja con su tipo.
     pub fn set_field(&mut self, field: u8, value: &str) -> Result<(), MessageError> {
-        let spec = spec(field).ok_or(MessageError::UnknownField(field))?;
+        self.insert_field(field, value, spec)
+    }
+
+    /// Como [`Message::set_field`], pero consultando `profile` en vez de la
+    /// tabla por defecto.
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`Message::set_field`], con `UnknownField` referido al
+    /// perfil recibido.
+    pub fn set_field_with(
+        &mut self,
+        profile: &Profile,
+        field: u8,
+        value: &str,
+    ) -> Result<(), MessageError> {
+        self.insert_field(field, value, |number| profile.spec(number))
+    }
+
+    fn insert_field(
+        &mut self,
+        field: u8,
+        value: &str,
+        lookup: impl Fn(u8) -> Option<FieldSpec>,
+    ) -> Result<(), MessageError> {
+        let spec = lookup(field).ok_or(MessageError::UnknownField(field))?;
         validate_field(field, spec, value)?;
         self.fields.insert(field, canonical(spec, value));
         Ok(())
@@ -141,14 +168,33 @@ impl Message {
     ///
     /// Devuelve [`MessageError::UnknownField`] si algún campo guardado no está
     /// en el perfil; `set_field` ya lo impide, así que en la práctica no falla.
+    /// También falla con [`MessageError::InvalidBitmapField`] si un campo no
+    /// cabe en el bitmap (fuera de `2..=128`).
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode_with_lookup(spec)
+    }
+
+    /// Como [`Message::encode`], pero con las especificaciones de `profile`.
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`Message::encode`], con `UnknownField` referido al
+    /// perfil recibido.
+    pub fn encode_with(&self, profile: &Profile) -> Result<Vec<u8>, MessageError> {
+        self.encode_with_lookup(|field| profile.spec(field))
+    }
+
+    fn encode_with_lookup(
+        &self,
+        lookup: impl Fn(u8) -> Option<FieldSpec>,
+    ) -> Result<Vec<u8>, MessageError> {
         let mut bytes = self.mti.as_bytes().to_vec();
 
         let bitmap = encode_bitmap(self.fields.keys().copied())?;
         bytes.extend(bitmap);
 
         for (&field, value) in &self.fields {
-            let spec = spec(field).ok_or(MessageError::UnknownField(field))?;
+            let spec = lookup(field).ok_or(MessageError::UnknownField(field))?;
             bytes.extend(encode_field(spec, value));
         }
 
@@ -174,6 +220,23 @@ impl Message {
     /// dígitos, el bitmap marca un campo desconocido, un prefijo de longitud
     /// es inválido, un campo no es ASCII o sobran bytes al final.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_with_lookup(bytes, spec)
+    }
+
+    /// Como [`Message::decode`], pero con las especificaciones de `profile`.
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`Message::decode`], con `UnknownField` referido al
+    /// perfil recibido.
+    pub fn decode_with(bytes: &[u8], profile: &Profile) -> Result<Self, DecodeError> {
+        Self::decode_with_lookup(bytes, |field| profile.spec(field))
+    }
+
+    fn decode_with_lookup(
+        bytes: &[u8],
+        lookup: impl Fn(u8) -> Option<FieldSpec>,
+    ) -> Result<Self, DecodeError> {
         if bytes.len() < 4 {
             return Err(DecodeError::TooShort {
                 needed: 4,
@@ -191,7 +254,7 @@ impl Message {
         let mut pos = 4 + bitmap_len;
 
         for field in fields {
-            let field_spec = spec(field).ok_or(DecodeError::UnknownField(field))?;
+            let field_spec = lookup(field).ok_or(DecodeError::UnknownField(field))?;
             let (value, next) = decode_field(field, field_spec, bytes, pos)?;
 
             msg.insert_wire(field, field_spec, &value)

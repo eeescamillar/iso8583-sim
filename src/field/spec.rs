@@ -2,50 +2,59 @@
 
 use super::types::{FieldSpec, Kind, Length};
 
-/// Tabla estática del simulador. `None` significa "campo desconocido".
-pub fn spec(field: u8) -> Option<FieldSpec> {
-    use Kind::{AN, ANS, Hex, N, Z};
-    use Length::{Fixed, LlVar, LllVar};
+/// Campos del perfil por defecto del simulador.
+///
+/// Una tabla `const` evita construirla en cada arranque; `Profile::simulator`
+/// la copia a su mapa cuando alguien pide un perfil propio.
+pub(crate) const SIMULATOR_FIELDS: &[(u8, FieldSpec)] = &[
+    (3, FieldSpec::new(Kind::N, Length::Fixed(6))), // código de proceso
+    (4, FieldSpec::new(Kind::N, Length::Fixed(12))), // monto
+    (7, FieldSpec::new(Kind::N, Length::Fixed(10))), // fecha/hora
+    (11, FieldSpec::new(Kind::N, Length::Fixed(6))), // STAN
+    (12, FieldSpec::new(Kind::N, Length::Fixed(6))), // hora local
+    (13, FieldSpec::new(Kind::N, Length::Fixed(4))), // fecha local
+    (17, FieldSpec::new(Kind::N, Length::Fixed(4))), // fecha de captura
+    (22, FieldSpec::new(Kind::N, Length::Fixed(3))), // modo de entrada
+    (25, FieldSpec::new(Kind::N, Length::Fixed(2))), // condición POS
+    (32, FieldSpec::new(Kind::N, Length::LlVar(11))), // institución adquirente
+    (35, FieldSpec::new(Kind::Z, Length::LlVar(37))), // track 2
+    (37, FieldSpec::new(Kind::AN, Length::Fixed(12))), // RRN
+    (38, FieldSpec::new(Kind::AN, Length::Fixed(6))), // autorización
+    (39, FieldSpec::new(Kind::AN, Length::Fixed(2))), // respuesta
+    (41, FieldSpec::with_min_len(Kind::ANS, Length::Fixed(16), 8)), // terminal
+    (42, FieldSpec::new(Kind::ANS, Length::Fixed(15))), // comercio
+    (43, FieldSpec::new(Kind::ANS, Length::Fixed(40))), // nombre/localización
+    (48, FieldSpec::new(Kind::ANS, Length::LllVar(47))), // datos privados
+    (49, FieldSpec::new(Kind::N, Length::Fixed(3))), // moneda
+    (52, FieldSpec::new(Kind::AN, Length::Fixed(16))), // PIN block
+    (53, FieldSpec::new(Kind::N, Length::Fixed(16))), // control de seguridad
+    (58, FieldSpec::new(Kind::ANS, Length::Fixed(11))), // datos privados
+    (60, FieldSpec::new(Kind::ANS, Length::LllVar(16))), // datos terminal
+    (61, FieldSpec::new(Kind::ANS, Length::LllVar(19))), // emisor/categoría
+    (63, FieldSpec::new(Kind::ANS, Length::LllVar(977))), // adicionales/tokens
+    (64, FieldSpec::new(Kind::Hex, Length::Fixed(16))), // MAC primario
+    (70, FieldSpec::new(Kind::N, Length::Fixed(3))), // gestión de red
+    (90, FieldSpec::new(Kind::N, Length::Fixed(42))), // datos originales
+    (95, FieldSpec::new(Kind::N, Length::Fixed(42))), // montos de reemplazo
+    (100, FieldSpec::new(Kind::N, Length::LlVar(11))), // institución receptora
+    (120, FieldSpec::new(Kind::ANS, Length::LllVar(6))), // gestión de llaves
+    (123, FieldSpec::new(Kind::ANS, Length::LllVar(168))), // invoice/settlement
+    (124, FieldSpec::new(Kind::ANS, Length::LllVar(9))), // batch/shift
+    (125, FieldSpec::new(Kind::ANS, Length::LllVar(267))), // settlement
+    (126, FieldSpec::new(Kind::ANS, Length::LllVar(998))), // datos privados
+    (128, FieldSpec::new(Kind::Hex, Length::Fixed(16))), // MAC
+];
 
-    match field {
-        3 => Some(FieldSpec::new(N, Fixed(6))),   // código de proceso
-        4 => Some(FieldSpec::new(N, Fixed(12))),  // monto
-        7 => Some(FieldSpec::new(N, Fixed(10))),  // fecha/hora
-        11 => Some(FieldSpec::new(N, Fixed(6))),  // STAN
-        12 => Some(FieldSpec::new(N, Fixed(6))),  // hora local
-        13 => Some(FieldSpec::new(N, Fixed(4))),  // fecha local
-        17 => Some(FieldSpec::new(N, Fixed(4))),  // fecha de captura
-        22 => Some(FieldSpec::new(N, Fixed(3))),  // modo de entrada
-        25 => Some(FieldSpec::new(N, Fixed(2))),  // condición POS
-        32 => Some(FieldSpec::new(N, LlVar(11))), // institución adquirente
-        35 => Some(FieldSpec::new(Z, LlVar(37))), // track 2
-        37 => Some(FieldSpec::new(AN, Fixed(12))), // RRN
-        38 => Some(FieldSpec::new(AN, Fixed(6))), // autorización
-        39 => Some(FieldSpec::new(AN, Fixed(2))), // respuesta
-        41 => Some(FieldSpec::with_min_len(ANS, Fixed(16), 8)), // terminal
-        42 => Some(FieldSpec::new(ANS, Fixed(15))), // comercio
-        43 => Some(FieldSpec::new(ANS, Fixed(40))), // nombre/localización
-        48 => Some(FieldSpec::new(ANS, LllVar(47))), // datos privados (máximo del perfil)
-        49 => Some(FieldSpec::new(N, Fixed(3))),  // moneda
-        52 => Some(FieldSpec::new(AN, Fixed(16))), // PIN block
-        53 => Some(FieldSpec::new(N, Fixed(16))), // control de seguridad
-        58 => Some(FieldSpec::new(ANS, Fixed(11))), // datos privados
-        60 => Some(FieldSpec::new(ANS, LllVar(16))), // datos terminal
-        61 => Some(FieldSpec::new(ANS, LllVar(19))), // emisor/categoría
-        63 => Some(FieldSpec::new(ANS, LllVar(977))), // datos adicionales/tokens
-        64 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC primario
-        70 => Some(FieldSpec::new(N, Fixed(3))),  // gestión de red
-        90 => Some(FieldSpec::new(N, Fixed(42))), // datos originales
-        95 => Some(FieldSpec::new(N, Fixed(42))), // montos de reemplazo
-        100 => Some(FieldSpec::new(N, LlVar(11))), // institución receptora
-        120 => Some(FieldSpec::new(ANS, LllVar(6))), // gestión de llaves
-        123 => Some(FieldSpec::new(ANS, LllVar(168))), // invoice/settlement
-        124 => Some(FieldSpec::new(ANS, LllVar(9))), // batch/shift
-        125 => Some(FieldSpec::new(ANS, LllVar(267))), // settlement
-        126 => Some(FieldSpec::new(ANS, LllVar(998))), // datos privados
-        128 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC
-        _ => None,
-    }
+/// Especificación de un campo del perfil por defecto. `None` significa
+/// "campo desconocido".
+///
+/// Recorre la tabla `const`, sin asignar memoria; para un perfil propio usa
+/// [`Profile::spec`](super::Profile::spec).
+pub fn spec(field: u8) -> Option<FieldSpec> {
+    SIMULATOR_FIELDS
+        .iter()
+        .find(|(number, _)| *number == field)
+        .map(|(_, spec)| *spec)
 }
 
 #[cfg(test)]

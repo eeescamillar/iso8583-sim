@@ -1,7 +1,7 @@
 //! Tipos del perfil: clase de dato, longitud y especificación.
 
 /// Tipo de dato de un campo: numérico, alfanumérico o alfanumérico+especiales.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     N,
     AN,
@@ -13,14 +13,14 @@ pub enum Kind {
 }
 
 /// Longitud de un campo: fija, variable con prefijo de 2 dígitos o de 3.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Length {
     Fixed(usize),
     LlVar(usize), // máximo permitido
     LllVar(usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldSpec {
     pub kind: Kind,
     pub length: Length,
@@ -30,7 +30,8 @@ pub struct FieldSpec {
 }
 
 impl FieldSpec {
-    pub(crate) const fn new(kind: Kind, length: Length) -> Self {
+    /// Especificación sin ancho mínimo: el padding normal de su tipo.
+    pub const fn new(kind: Kind, length: Length) -> Self {
         Self {
             kind,
             length,
@@ -38,7 +39,9 @@ impl FieldSpec {
         }
     }
 
-    pub(crate) const fn with_min_len(kind: Kind, length: Length, min_len: usize) -> Self {
+    /// Especificación con un ancho mínimo que se rellena con ceros antes del
+    /// padding normal (el campo 41 lo usa para llegar a 8).
+    pub const fn with_min_len(kind: Kind, length: Length, min_len: usize) -> Self {
         Self {
             kind,
             length,
