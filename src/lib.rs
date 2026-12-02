@@ -125,6 +125,9 @@ pub mod semantic {
         if let Some(value) = msg.field(125) {
             validate_125(value)?;
         }
+        if let Some(value) = msg.field(48) {
+            validate_48(value)?;
+        }
         Ok(())
     }
 
@@ -159,6 +162,36 @@ pub mod semantic {
         }
         if &value[14..15] != " " {
             return Err(invalid(125, "settlement flag must be space"));
+        }
+        Ok(())
+    }
+
+    const RETAILER_INNER_LENGTH: &str = "027";
+
+    /// Un trozo ANS debe empezar por su dato (ajustado a la izquierda)
+    /// y tener al menos un carácter que no sea espacio.
+    fn left_justified_non_blank(part: &str) -> bool {
+        !part.starts_with(' ') && !part.trim().is_empty()
+    }
+
+    fn validate_48(value: &str) -> Result<(), SemanticError> {
+        if value.len() != 30 {
+            return Err(invalid(48, "length must be 30"));
+        }
+        if &value[0..3] != RETAILER_INNER_LENGTH {
+            return Err(invalid(48, "inner length must be 027"));
+        }
+        if !left_justified_non_blank(&value[3..22]) {
+            return Err(invalid(
+                48,
+                "identificación must be left-justified and non-empty",
+            ));
+        }
+        if !left_justified_non_blank(&value[22..26]) {
+            return Err(invalid(48, "grupo must be left-justified and non-empty"));
+        }
+        if !left_justified_non_blank(&value[26..30]) {
+            return Err(invalid(48, "región must be left-justified and non-empty"));
         }
         Ok(())
     }
@@ -198,6 +231,36 @@ pub mod semantic {
         #[test]
         fn rejects_wrong_originator() {
             let msg = msg_with_125("012  XXX SW1 1 ");
+            assert!(validate(&msg).is_err());
+        }
+
+        fn msg_with_48(value: &str) -> Message {
+            let mut msg = Message::new("0200").unwrap();
+            msg.set_field(48, value).unwrap();
+            msg
+        }
+
+        #[test]
+        fn accepts_valid_retailer_data() {
+            let msg = msg_with_48("027MERCH001           GR1 R1  ");
+            assert_eq!(validate(&msg), Ok(()));
+        }
+
+        #[test]
+        fn rejects_wrong_retailer_inner_length() {
+            let msg = msg_with_48("030MERCH001           GR1 R1  ");
+            assert!(validate(&msg).is_err());
+        }
+
+        #[test]
+        fn rejects_right_justified_merchant() {
+            let msg = msg_with_48("027   MERCH001        GR1 R1  ");
+            assert!(validate(&msg).is_err());
+        }
+
+        #[test]
+        fn rejects_blank_group() {
+            let msg = msg_with_48("027MERCH001               R1  ");
             assert!(validate(&msg).is_err());
         }
     }
