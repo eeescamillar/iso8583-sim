@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
+mod codec;
 mod error;
 mod field;
 mod security;
 mod transport;
 
+use codec::{canonical, decode_bitmap, decode_field, encode_bitmap, encode_field};
 use field::{allows_empty, validate_field};
 
 pub use error::{DecodeError, EncodeError, SemanticError};
@@ -166,166 +168,6 @@ pub mod switch {
             assert_eq!(response.field(39), Some("00"));
         }
     }
-}
-
-/// Value as it travels on the wire, without the LL/LLL prefix.
-/// Idempotent: applying it twice produces the same string.
-fn canonical(spec: FieldSpec, value: &str) -> String {
-    match spec.length {
-        Length::Fixed(n) => {
-            // Algunos campos ANS tienen un ancho mínimo que se rellena con
-            // ceros a la izquierda antes del padding normal (p. ej. el 41).
-            // La regla vive en la spec, no en esta función.
-            let value = if spec.min_len > value.len() {
-                format!("{value:0>min$}", min = spec.min_len)
-            } else {
-                value.to_string()
-            };
-
-            match spec.kind {
-                Kind::N => format!("{value:0>n$}"),
-                Kind::Hex => format!("{value:0<n$}"),
-                _ => format!("{value:<n$}"),
-            }
-        }
-        Length::LlVar(_) | Length::LllVar(_) => value.to_string(),
-    }
-}
-
-/// Build the ASCII bytes of one canonical field. Fixed fields already carry
-/// their padding; variable fields get an LL (2 digits) or LLL (3 digits) prefix.
-fn encode_field(spec: FieldSpec, value: &str) -> Vec<u8> {
-    let body = canonical(spec, value);
-    let prefix = match spec.length {
-        Length::Fixed(_) => String::new(),
-        Length::LlVar(_) => format!("{:02}", body.len()),
-        Length::LllVar(_) => format!("{:03}", body.len()),
-    };
-    [prefix.as_bytes(), body.as_bytes()].concat()
-}
-
-/// Build the bitmap for a set of field numbers.
-/// Returns 8 bytes if all fields fit in the primary bitmap, or 16 when a
-/// secondary bitmap is needed (bit 1 of the primary is then turned on).
-fn encode_bitmap(fields: impl IntoIterator<Item = u8>) -> Result<Vec<u8>, EncodeError> {
-    let mut bitmap = [0u8; 16];
-    let mut has_secondary = false;
-
-    for field in fields {
-        if !(2..=128).contains(&field) {
-            return Err(EncodeError::InvalidBitmapField(field));
-        }
-
-        let bit_index = usize::from(field - 1);
-        let byte_index = bit_index / 8;
-        let bit_mask = 0x80 >> (bit_index % 8);
-        bitmap[byte_index] |= bit_mask;
-        has_secondary |= field > 64;
-    }
-
-    if has_secondary {
-        bitmap[0] |= 0x80;
-        Ok(bitmap.to_vec())
-    } else {
-        Ok(bitmap[..8].to_vec())
-    }
-}
-
-/// Read the primary bitmap and, when bit 1 is on, the secondary bitmap.
-/// Returns the present data fields (2..=128) and the bytes consumed (8 or 16).
-fn decode_bitmap(bytes: &[u8]) -> Result<(Vec<u8>, usize), DecodeError> {
-    if bytes.len() < 8 {
-        return Err(DecodeError::TooShort {
-            needed: 8,
-            actual: bytes.len(),
-        });
-    }
-
-    let has_secondary = bytes[0] & 0x80 != 0;
-    let total = if has_secondary { 16 } else { 8 };
-    if bytes.len() < total {
-        return Err(DecodeError::TooShort {
-            needed: total,
-            actual: bytes.len(),
-        });
-    }
-
-    let mut fields = Vec::new();
-    for index in 0..total * 8 {
-        let byte = bytes[index / 8];
-        let mask = 0x80 >> (index % 8);
-        if byte & mask == 0 {
-            continue;
-        }
-
-        let field = (index + 1) as u8;
-        if field != 1 {
-            fields.push(field);
-        }
-    }
-
-    Ok((fields, total))
-}
-
-/// Read an LL (2 digits) or LLL (3 digits) prefix and return its numeric value.
-fn decode_prefix(field: u8, bytes: &[u8], pos: usize, digits: usize) -> Result<usize, DecodeError> {
-    let slice = bytes.get(pos..pos + digits).ok_or(DecodeError::Truncated {
-        field,
-        needed: digits,
-        remaining: bytes.len().saturating_sub(pos),
-    })?;
-
-    // `str::parse::<usize>()` acepta un `+` inicial; aquí solo queremos dígitos.
-    if !slice.iter().all(u8::is_ascii_digit) {
-        return Err(DecodeError::InvalidLengthPrefix {
-            field,
-            prefix: String::from_utf8_lossy(slice).into_owned(),
-        });
-    }
-
-    Ok(slice
-        .iter()
-        .fold(0usize, |acc, &byte| acc * 10 + usize::from(byte - b'0')))
-}
-
-/// Read one field at `pos` (including its prefix) and return the value plus the
-/// position right after it.
-fn decode_field(
-    field: u8,
-    spec: FieldSpec,
-    bytes: &[u8],
-    pos: usize,
-) -> Result<(String, usize), DecodeError> {
-    let (length, body_start) = match spec.length {
-        Length::Fixed(n) => (n, pos),
-        Length::LlVar(max) => {
-            let length = decode_prefix(field, bytes, pos, 2)?;
-            if length > max {
-                return Err(DecodeError::LengthTooLarge { field, length, max });
-            }
-            (length, pos + 2)
-        }
-        Length::LllVar(max) => {
-            let length = decode_prefix(field, bytes, pos, 3)?;
-            if length > max {
-                return Err(DecodeError::LengthTooLarge { field, length, max });
-            }
-            (length, pos + 3)
-        }
-    };
-
-    let end = body_start + length;
-    let slice = bytes.get(body_start..end).ok_or(DecodeError::Truncated {
-        field,
-        needed: length,
-        remaining: bytes.len().saturating_sub(body_start),
-    })?;
-
-    let value = std::str::from_utf8(slice)
-        .map_err(|_| DecodeError::InvalidEncoding { field })?
-        .to_string();
-
-    Ok((value, end))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -692,96 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn pads_numeric_field_with_leading_zeros() {
-        assert_eq!(
-            encode_field(spec(4).unwrap(), "100"),
-            b"000000000100".to_vec()
-        );
-    }
-
-    #[test]
-    fn pads_alphanumeric_field_with_trailing_spaces() {
-        assert_eq!(
-            encode_field(spec(37).unwrap(), "ABC123"),
-            b"ABC123      ".to_vec()
-        );
-    }
-
-    #[test]
-    fn field_41_pads_with_zeros_then_spaces() {
-        assert_eq!(
-            encode_field(spec(41).unwrap(), "2519"),
-            b"00002519        ".to_vec()
-        );
-        assert_eq!(
-            encode_field(spec(41).unwrap(), "000D2519"),
-            b"000D2519        ".to_vec()
-        );
-        assert_eq!(
-            encode_field(spec(41).unwrap(), "006800020537"),
-            b"006800020537    ".to_vec()
-        );
-    }
-
-    #[test]
-    fn field_128_pads_with_trailing_zeros() {
-        assert_eq!(
-            encode_field(spec(128).unwrap(), "A1B2"),
-            b"A1B2000000000000".to_vec()
-        );
-    }
-
-    #[test]
-    fn private_fields_use_their_prefix_and_padding() {
-        assert_eq!(encode_field(spec(48).unwrap(), "ABC"), b"003ABC".to_vec());
-        assert_eq!(
-            encode_field(spec(125).unwrap(), "SETTLEMENT"),
-            b"010SETTLEMENT".to_vec()
-        );
-        assert_eq!(encode_field(spec(126).unwrap(), "X"), b"001X".to_vec());
-
-        let pin = "DEADBEEFDEADBEEF";
-        assert_eq!(encode_field(spec(52).unwrap(), pin), pin.as_bytes());
-        assert_eq!(
-            encode_field(spec(58).unwrap(), "ABC"),
-            b"ABC        ".to_vec()
-        );
-    }
-
-    #[test]
-    fn llvar_prefix_is_two_ascii_digits() {
-        let bytes = encode_field(spec(32).unwrap(), "00000000123");
-        assert_eq!(&bytes[..2], &b"11"[..]);
-        assert_eq!(&bytes[2..], &b"00000000123"[..]);
-        assert_eq!(bytes.len(), 13);
-    }
-
-    #[test]
-    fn lllvar_prefix_is_three_ascii_digits() {
-        let custom = FieldSpec::new(Kind::AN, Length::LllVar(999));
-        assert_eq!(encode_field(custom, "AB"), b"002AB".to_vec());
-    }
-
-    #[test]
-    fn canonical_form_is_idempotent() {
-        let numeric = canonical(spec(4).unwrap(), "100");
-        assert_eq!(numeric, "000000000100");
-        assert_eq!(canonical(spec(4).unwrap(), &numeric), numeric);
-
-        let alpha = canonical(spec(37).unwrap(), "ABC123");
-        assert_eq!(alpha, "ABC123      ");
-        assert_eq!(canonical(spec(37).unwrap(), &alpha), alpha);
-
-        let terminal = canonical(spec(41).unwrap(), "2519");
-        assert_eq!(terminal, "00002519        ");
-        assert_eq!(canonical(spec(41).unwrap(), &terminal), terminal);
-
-        let mac = canonical(spec(128).unwrap(), "A1B2");
-        assert_eq!(mac, "A1B2000000000000");
-        assert_eq!(canonical(spec(128).unwrap(), &mac), mac);
-    }
-
-    #[test]
     fn set_field_stores_the_canonical_form() {
         let mut msg = Message::new("0200").unwrap();
         msg.set_field(4, "100").unwrap();
@@ -799,58 +551,6 @@ mod tests {
         // No debe fallar en encode por los espacios del padding de AN.
         let bytes = msg.encode().unwrap();
         assert_eq!(&bytes[12..], b"ABC123      ");
-    }
-
-    #[test]
-    fn bitmap_marks_fields_3_4_and_11() {
-        assert_eq!(
-            encode_bitmap([3, 4, 11]).unwrap(),
-            vec![0x30, 0x20, 0, 0, 0, 0, 0, 0]
-        );
-    }
-
-    #[test]
-    fn bitmap_marks_fields_2_and_3() {
-        assert_eq!(
-            encode_bitmap([2, 3]).unwrap(),
-            vec![0x60, 0, 0, 0, 0, 0, 0, 0]
-        );
-    }
-
-    #[test]
-    fn bitmap_with_field_70_uses_secondary() {
-        assert_eq!(
-            encode_bitmap([70]).unwrap(),
-            vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0]
-        );
-    }
-
-    #[test]
-    fn bitmap_handles_primary_and_secondary_boundaries() {
-        assert_eq!(
-            encode_bitmap([64]).unwrap(),
-            vec![0, 0, 0, 0, 0, 0, 0, 0x01]
-        );
-        assert_eq!(
-            encode_bitmap([65]).unwrap(),
-            vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0]
-        );
-        assert_eq!(
-            encode_bitmap([128]).unwrap(),
-            vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
-        );
-    }
-
-    #[test]
-    fn bitmap_rejects_reserved_or_out_of_range_fields() {
-        assert!(matches!(
-            encode_bitmap([1]),
-            Err(EncodeError::InvalidBitmapField(1))
-        ));
-        assert!(matches!(
-            encode_bitmap([129]),
-            Err(EncodeError::InvalidBitmapField(129))
-        ));
     }
 
     #[test]
@@ -951,40 +651,6 @@ mod tests {
             &[0x80, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(&bytes[20..], b"001");
-    }
-
-    #[test]
-    fn decode_bitmap_reads_primary_fields() {
-        let (fields, consumed) = decode_bitmap(&[0x30, 0x20, 0, 0, 0, 0, 0, 0]).unwrap();
-        assert_eq!(fields, vec![3, 4, 11]);
-        assert_eq!(consumed, 8);
-    }
-
-    #[test]
-    fn decode_bitmap_reads_secondary_fields() {
-        let (fields, consumed) =
-            decode_bitmap(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        assert_eq!(fields, vec![70]);
-        assert_eq!(consumed, 16);
-    }
-
-    #[test]
-    fn decode_bitmap_needs_the_secondary_bytes() {
-        assert!(matches!(
-            decode_bitmap(&[0x80, 0, 0, 0, 0, 0, 0, 0]),
-            Err(DecodeError::TooShort { needed: 16, .. })
-        ));
-    }
-
-    #[test]
-    fn decode_bitmap_needs_eight_bytes() {
-        assert!(matches!(
-            decode_bitmap(&[0x30, 0x20]),
-            Err(DecodeError::TooShort {
-                needed: 8,
-                actual: 2
-            })
-        ));
     }
 
     #[test]
