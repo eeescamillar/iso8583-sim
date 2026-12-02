@@ -9,7 +9,7 @@ producción; está pensado para aprender y para probar integraciones con datos
 - `Profile` configurable para describir campos propios y codificar con ellos.
 - MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
 - Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
-- Switch TCP con framing `[u16 big-endian][mensaje]`.
+- Switch TCP con framing `[u16 big-endian][mensaje]` y pool de workers.
 - POS síncrono con `--amount`, `--stan` y `--addr`.
 - Reglas semánticas para los campos 48, 53, 123 y 125.
 
@@ -103,7 +103,7 @@ src/
 ├─ switch/
 │  ├─ validation.rs            # reglas de la petición
 │  ├─ authorization.rs         # reglas puras de autorización
-│  └─ server.rs                # bucle TCP
+│  └─ server.rs                # accept + pool de workers
 └─ bin/
    ├─ switch.rs                # wrapper del servidor
    ├─ pos.rs                   # cliente síncrono
@@ -162,7 +162,8 @@ track 2, PIN block y MAC no se filtran en logs.
 
 ## Limitaciones conocidas
 
-- El switch atiende una conexión a la vez; un pool de workers está pendiente.
+- El pool tiene un tamaño fijo (`DEFAULT_WORKERS = 4`); no hay backpressure
+  más allá de la cola del canal ni un límite de conexiones por cliente.
 - Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
 
 ## Licencia

@@ -21,5 +21,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let listener = TcpListener::bind(&addr)?;
     println!("switch escuchando en {addr}");
-    serve(listener)
+    serve(listener)?;
+    Ok(())
 }
