@@ -2,6 +2,17 @@
 name = "iso8583-sim"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Simulador educativo de mensajería ISO 8583"
+readme = "README.md"
+documentation = "https://docs.rs/iso8583-sim"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 thiserror = "2.0.21"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

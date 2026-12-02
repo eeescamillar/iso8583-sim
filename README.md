@@ -1,0 +1,167 @@
+# iso8583-sim
+
+Simulador educativo de mensajería **ISO 8583** en Rust: codec, switch TCP,
+POS de prueba y validaciones semánticas de perfil. No es un switch de
+producción; está pensado para aprender y para probar integraciones con datos
+**sintéticos**.
+
+- Perfil único de simulación con bitmap primario y secundario.
+- MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
+- Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
+- Switch TCP con framing `[u16 big-endian][mensaje]`.
+- POS síncrono con `--amount`, `--stan` y `--addr`.
+- Reglas semánticas para los campos 48, 53, 123 y 125.
+
+## Inicio rápido
+
+```sh
+# 1) terminal: switch escuchando en 127.0.0.1:8583
+cargo run --quiet --bin switch
+
+# 2) otra terminal: compra aprobada
+cargo run --quiet --bin pos -- --amount 10000 --stan 1
+
+# compra por encima del límite (50.000 centavos)
+cargo run --quiet --bin pos -- --amount 60000 --stan 2
+```
+
+Ambos binarios aceptan `--addr` para usar otro puerto:
+
+```sh
+cargo run --quiet --bin switch -- --addr 127.0.0.1:9000
+cargo run --quiet --bin pos -- --amount 10000 --stan 1 --addr 127.0.0.1:9000
+```
+
+## Ejemplo de salida
+
+```sh
+cargo run --quiet --example real_0200 | cargo run --quiet --example decode
+```
+
+```text
+294 bytes
+MTI: 0200
+campo   3: "000000"
+campo   4: "000000010000"
+campo   7: "0101123456"
+campo  11: "000001"
+campo  12: "123456"
+campo  13: "0101"
+campo  17: "0101"
+campo  32: "***********"
+campo  35: "*************************************"
+campo  37: "000000000123"
+campo  41: "TERM0001        "
+campo  42: "COMERCIO PRUEBA"
+campo  43: "****************************************"
+campo  49: "840"
+campo  60: "****************"
+campo  61: "*******************"
+campo 123: "****************"
+campo 124: "001001001"
+campo 128: "****************"
+```
+
+La respuesta del switch para una compra aprobada:
+
+```text
+MTI: 0210
+campo   3: "000000"
+campo   4: "000000010000"
+campo  11: "000001"
+campo  39: "00"
+campo  41: "TERM0001        "
+campo  42: "MERCHANT0001   "
+```
+
+## Arquitectura
+
+```text
+src/
+├─ lib.rs                      # módulos + re-exports públicos
+├─ error/mod.rs                # MessageError, DecodeError, SemanticError
+├─ field/
+│  ├─ types.rs                 # Kind, Length, FieldSpec
+│  ├─ spec.rs                  # tabla de campos del perfil
+│  └─ validation.rs            # validación sintáctica
+├─ codec/
+│  ├─ encoder.rs               # forma canónica + escritura de campos
+│  ├─ decoder.rs               # prefijos y lectura de campos
+│  └─ bitmap.rs                # bitmap primario/secundario
+├─ message/
+│  ├─ model.rs                 # Message + Debug/Display + encode/decode
+│  ├─ mti.rs                   # Mti validado ([u8; 4])
+│  ├─ response.rs              # construcción de respuestas
+│  └─ response_code.rs         # ResponseCode del campo 39
+├─ security/masking.rs         # SAFE_FIELDS + mask_field
+├─ semantic/mod.rs             # reglas de perfil (48/53/123/125)
+├─ transport/
+│  ├─ mod.rs                   # DEFAULT_ADDR
+│  └─ framing.rs               # read_frame/write_frame + MAX_FRAME
+├─ switch/
+│  ├─ authorization.rs         # reglas puras de autorización
+│  └─ server.rs                # bucle TCP
+└─ bin/
+   ├─ switch.rs                # wrapper del servidor
+   ├─ pos.rs                   # cliente síncrono
+   └─ common/mod.rs            # parser mínimo de flags
+```
+
+Dirección de dependencias:
+
+```text
+field ← codec ← message ← switch
+                     ↑
+                 semantic
+
+transport (framing no sabe nada de ISO)
+security  (sólo enmascarado)
+```
+
+## Contrato del wire
+
+- Trama TCP: `[u16 big-endian][mensaje ISO]`, máximo 4096 bytes.
+- Sin argumentos o con `-` se lee stdin; dos o más rutas imprimen cabeceras.
+- Sólo los campos de la tabla del perfil son legales; el campo 2 está excluido.
+- `Fixed(n)` es un máximo: `set_field` guarda la forma canónica ya rellena.
+  El relleno es ceros a la izquierda para `N`, ceros a la derecha para `Hex`
+  y espacios a la derecha para `AN`/`ANS`.
+- El campo 39 usa `ResponseCode`: `00` aprobada, `12` inválida, `30` formato,
+  `51` fondos insuficientes.
+
+## Verificación
+
+```sh
+cargo fmt --check
+cargo test                 # lib + integración + doctests
+cargo test --all-targets   # también compila bins y ejemplos
+cargo test --doc
+cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+```
+
+Prueba de humo con el ejemplo en crudo:
+
+```sh
+cargo run --quiet --example real_0200 -- --framed | nc -N 127.0.0.1 8583
+# en sistemas donde `nc` no acepta -N: usa -q 1
+```
+
+## Datos y seguridad
+
+Todos los valores de los ejemplos y tests son sintéticos. `Debug` y `Display`
+enmascaran todo lo que no esté en la allow-list `SAFE_FIELDS`, de modo que
+track 2, PIN block y MAC no se filtran en logs.
+
+## Limitaciones conocidas
+
+- El switch atiende una conexión a la vez; un pool de workers está pendiente.
+- `semantic::validate` todavía no se llama desde el switch.
+- Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
+
+## Licencia
+
+Doble licencia, elige la que prefieras:
+
+- [MIT](LICENSE-MIT)
+- [Apache-2.0](LICENSE-APACHE)
