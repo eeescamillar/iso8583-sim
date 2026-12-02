@@ -1,7 +1,7 @@
 //! Integration tests: the crate is used exactly like an external consumer would.
-//! Only the public API is available here (`Message`, `EncodeError`, ...).
+//! Only the public API is available here (`Message`, `MessageError`, ...).
 
-use iso8583_sim::{DecodeError, EncodeError, Message};
+use iso8583_sim::{DecodeError, Message, MessageError};
 
 #[test]
 fn encodes_reference_message_with_fields_3_4_11() {
@@ -91,20 +91,20 @@ fn decode_stops_at_an_unknown_field() {
 fn public_api_reports_validation_errors() {
     assert!(matches!(
         Message::new("020"),
-        Err(EncodeError::InvalidMti(_))
+        Err(MessageError::InvalidMti(_))
     ));
 
     let mut msg = Message::new("0200").unwrap();
     assert!(matches!(
         msg.set_field(200, "x"),
-        Err(EncodeError::UnknownField(200))
+        Err(MessageError::UnknownField(200))
     ));
     assert!(matches!(
         msg.set_field(4, "0000000100001"),
-        Err(EncodeError::InvalidLength { .. })
+        Err(MessageError::InvalidLength { .. })
     ));
     assert!(matches!(
         msg.set_field(32, "0000000012A"),
-        Err(EncodeError::InvalidCharacter { .. })
+        Err(MessageError::InvalidCharacter { .. })
     ));
 }

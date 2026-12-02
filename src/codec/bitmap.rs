@@ -1,17 +1,17 @@
 //! Bitmap primario y secundario.
 
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, MessageError};
 
 /// Build the bitmap for a set of field numbers.
 /// Returns 8 bytes if all fields fit in the primary bitmap, or 16 when a
 /// secondary bitmap is needed (bit 1 of the primary is then turned on).
-pub(crate) fn encode_bitmap(fields: impl IntoIterator<Item = u8>) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn encode_bitmap(fields: impl IntoIterator<Item = u8>) -> Result<Vec<u8>, MessageError> {
     let mut bitmap = [0u8; 16];
     let mut has_secondary = false;
 
     for field in fields {
         if !(2..=128).contains(&field) {
-            return Err(EncodeError::InvalidBitmapField(field));
+            return Err(MessageError::InvalidBitmapField(field));
         }
 
         let bit_index = usize::from(field - 1);
@@ -113,11 +113,11 @@ mod tests {
     fn bitmap_rejects_reserved_or_out_of_range_fields() {
         assert!(matches!(
             encode_bitmap([1]),
-            Err(EncodeError::InvalidBitmapField(1))
+            Err(MessageError::InvalidBitmapField(1))
         ));
         assert!(matches!(
             encode_bitmap([129]),
-            Err(EncodeError::InvalidBitmapField(129))
+            Err(MessageError::InvalidBitmapField(129))
         ));
     }
 

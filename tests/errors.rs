@@ -1,12 +1,12 @@
 //! Error-path tests through the public API.
 
-use iso8583_sim::{EncodeError, Message};
+use iso8583_sim::{Message, MessageError};
 
 #[test]
 fn rejects_invalid_mti_variants() {
     for mti in ["", "020", "02000", "02A0", "020 ", "020\n"] {
         assert!(
-            matches!(Message::new(mti), Err(EncodeError::InvalidMti(_))),
+            matches!(Message::new(mti), Err(MessageError::InvalidMti(_))),
             "MTI {mti:?} should be rejected"
         );
     }
@@ -17,7 +17,7 @@ fn rejects_unknown_field_numbers() {
     let mut msg = Message::new("0200").unwrap();
     for field in [0u8, 1, 2, 5, 14, 99, 127, 129, 200, 255] {
         assert!(
-            matches!(msg.set_field(field, "0"), Err(EncodeError::UnknownField(f)) if f == field),
+            matches!(msg.set_field(field, "0"), Err(MessageError::UnknownField(f)) if f == field),
             "field {field} should be unknown"
         );
     }
@@ -29,7 +29,7 @@ fn rejects_values_longer_than_the_spec() {
 
     assert!(matches!(
         msg.set_field(4, "0000000100001"),
-        Err(EncodeError::InvalidLength {
+        Err(MessageError::InvalidLength {
             field: 4,
             actual: 13,
             ..
@@ -38,7 +38,7 @@ fn rejects_values_longer_than_the_spec() {
 
     assert!(matches!(
         msg.set_field(41, &"1".repeat(17)), // terminal: máximo 16
-        Err(EncodeError::InvalidLength {
+        Err(MessageError::InvalidLength {
             field: 41,
             actual: 17,
             ..
@@ -48,7 +48,7 @@ fn rejects_values_longer_than_the_spec() {
     let issuer = "1".repeat(12);
     assert!(matches!(
         msg.set_field(32, &issuer),
-        Err(EncodeError::InvalidLength {
+        Err(MessageError::InvalidLength {
             field: 32,
             actual: 12,
             ..
@@ -63,7 +63,7 @@ fn rejects_invalid_characters_per_field_kind() {
     // N: solo dígitos
     assert!(matches!(
         msg.set_field(3, "00A000"),
-        Err(EncodeError::InvalidCharacter {
+        Err(MessageError::InvalidCharacter {
             field: 3,
             character: 'A',
             ..
@@ -73,7 +73,7 @@ fn rejects_invalid_characters_per_field_kind() {
     // AN: letras y dígitos, pero no espacios
     assert!(matches!(
         msg.set_field(37, "ABC 12345678"),
-        Err(EncodeError::InvalidCharacter {
+        Err(MessageError::InvalidCharacter {
             field: 37,
             character: ' ',
             ..
@@ -83,7 +83,7 @@ fn rejects_invalid_characters_per_field_kind() {
     // ANS: gráficos y espacio, pero no tabuladores
     assert!(matches!(
         msg.set_field(41, "TERM\t01"),
-        Err(EncodeError::InvalidCharacter {
+        Err(MessageError::InvalidCharacter {
             field: 41,
             character: '\t',
             ..
@@ -116,7 +116,7 @@ fn accepts_maximum_lengths() {
 #[test]
 fn error_messages_include_the_relevant_data() {
     assert_eq!(
-        EncodeError::UnknownField(200).to_string(),
+        MessageError::UnknownField(200).to_string(),
         "unknown field 200"
     );
 

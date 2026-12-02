@@ -1,6 +1,6 @@
 //! Construcción de respuestas a partir de una petición.
 
-use crate::EncodeError;
+use crate::MessageError;
 
 use super::Message;
 
@@ -23,7 +23,7 @@ impl Message {
     /// assert_eq!(response.mti(), "0210");
     /// assert_eq!(response.field(11), Some("000001"));
     /// ```
-    pub fn response(&self) -> Result<Message, EncodeError> {
+    pub fn response(&self) -> Result<Message, MessageError> {
         let response_mti = self.mti().response_mti()?;
         let mut response = Message::new(response_mti.as_str())?;
 
@@ -75,7 +75,7 @@ mod tests {
         let already = Message::new("0210").unwrap();
         assert!(matches!(
             already.response(),
-            Err(EncodeError::AlreadyAResponse(_))
+            Err(MessageError::AlreadyAResponse(_))
         ));
     }
 }

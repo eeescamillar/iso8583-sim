@@ -3,7 +3,7 @@
 use std::fmt;
 use std::ops::Deref;
 
-use crate::error::EncodeError;
+use crate::error::MessageError;
 
 /// Los cuatro dígitos del MTI, ya validados.
 ///
@@ -23,10 +23,10 @@ impl Mti {
     /// assert_eq!(mti.as_str(), "0200");
     /// assert!(Mti::new("02A0").is_err());
     /// ```
-    pub fn new(raw: &str) -> Result<Self, EncodeError> {
+    pub fn new(raw: &str) -> Result<Self, MessageError> {
         let bytes = raw.as_bytes();
         if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_digit) {
-            return Err(EncodeError::InvalidMti(raw.to_string()));
+            return Err(MessageError::InvalidMti(raw.to_string()));
         }
         Ok(Self([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
@@ -46,12 +46,12 @@ impl Mti {
     ///
     /// Devuelve error si el MTI ya es una respuesta, porque responder a una
     /// respuesta no tiene sentido en este perfil.
-    pub fn response_mti(&self) -> Result<Self, EncodeError> {
+    pub fn response_mti(&self) -> Result<Self, MessageError> {
         match self.0[2] {
             b'0' => Ok(Self([self.0[0], self.0[1], b'1', self.0[3]])),
             b'2' => Ok(Self([self.0[0], self.0[1], b'3', self.0[3]])),
-            b'1' | b'3' => Err(EncodeError::AlreadyAResponse(self.as_str().to_string())),
-            _ => Err(EncodeError::InvalidMti(self.as_str().to_string())),
+            b'1' | b'3' => Err(MessageError::AlreadyAResponse(self.as_str().to_string())),
+            _ => Err(MessageError::InvalidMti(self.as_str().to_string())),
         }
     }
 }
@@ -92,7 +92,7 @@ impl PartialEq<&str> for Mti {
 #[cfg(test)]
 mod tests {
     use super::Mti;
-    use crate::EncodeError;
+    use crate::MessageError;
 
     #[test]
     fn accepts_four_ascii_digits() {
@@ -104,7 +104,7 @@ mod tests {
     fn rejects_anything_else() {
         for raw in ["", "020", "02000", "02A0", "020 ", "020\n", "ñ020"] {
             assert!(
-                matches!(Mti::new(raw), Err(EncodeError::InvalidMti(_))),
+                matches!(Mti::new(raw), Err(MessageError::InvalidMti(_))),
                 "{raw:?} debería ser rechazado"
             );
         }
@@ -131,11 +131,11 @@ mod tests {
     fn refuses_to_answer_a_response() {
         assert!(matches!(
             Mti::new("0210").unwrap().response_mti(),
-            Err(EncodeError::AlreadyAResponse(_))
+            Err(MessageError::AlreadyAResponse(_))
         ));
         assert!(matches!(
             Mti::new("0230").unwrap().response_mti(),
-            Err(EncodeError::AlreadyAResponse(_))
+            Err(MessageError::AlreadyAResponse(_))
         ));
     }
 

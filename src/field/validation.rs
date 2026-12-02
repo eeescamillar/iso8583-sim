@@ -1,7 +1,7 @@
 //! Validación sintáctica de valores contra su especificación.
 
 use super::{FieldSpec, Kind, Length};
-use crate::EncodeError;
+use crate::MessageError;
 
 /// Los campos variables pueden venir vacíos (`00` / `000` en el prefijo) y un
 /// `AN`/`ANS` fijo en blanco es sólo padding. Los numéricos fijos siguen
@@ -13,9 +13,9 @@ pub(crate) fn allows_empty(spec: FieldSpec) -> bool {
 
 /// Check characters first, then length, so a non-ASCII value fails with a
 /// precise `InvalidCharacter` instead of a confusing byte-based length error.
-pub(crate) fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeError> {
+pub(crate) fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), MessageError> {
     if value.is_empty() && !allows_empty(spec) {
-        return Err(EncodeError::EmptyField(field));
+        return Err(MessageError::EmptyField(field));
     }
 
     let invalid = value.chars().find(|character| match spec.kind {
@@ -27,7 +27,7 @@ pub(crate) fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<
     });
 
     if let Some(character) = invalid {
-        return Err(EncodeError::InvalidCharacter {
+        return Err(MessageError::InvalidCharacter {
             field,
             character,
             kind: spec.kind,
@@ -39,7 +39,7 @@ pub(crate) fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<
         Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
     };
     if actual > max {
-        return Err(EncodeError::InvalidLength { field, max, actual });
+        return Err(MessageError::InvalidLength { field, max, actual });
     }
 
     Ok(())

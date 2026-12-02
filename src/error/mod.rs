@@ -9,7 +9,7 @@ pub enum SemanticError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum EncodeError {
+pub enum MessageError {
     #[error("unknown field {0}")]
     UnknownField(u8),
 
@@ -76,7 +76,7 @@ pub enum DecodeError {
     InvalidField {
         field: u8,
         #[source]
-        source: EncodeError,
+        source: MessageError,
     },
 
     #[error("{0} trailing bytes after the last field")]

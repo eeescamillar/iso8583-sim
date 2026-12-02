@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::codec::{canonical, decode_bitmap, decode_field, encode_bitmap, encode_field};
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, MessageError};
 use crate::field::{FieldSpec, Kind, Length, allows_empty, spec, validate_field};
 use crate::mask_field;
 
@@ -42,7 +42,7 @@ impl std::fmt::Display for Message {
 
 impl Message {
     /// Constructor: valida el MTI para que el mensaje nunca nazca inválido.
-    pub fn new(mti: &str) -> Result<Self, EncodeError> {
+    pub fn new(mti: &str) -> Result<Self, MessageError> {
         Ok(Self {
             mti: Mti::new(mti)?,
             fields: BTreeMap::new(),
@@ -61,8 +61,8 @@ impl Message {
 
     /// Añade un campo validando especificación, longitud y caracteres.
     /// `Fixed(n)` es un máximo: se guarda la forma canónica ya rellena.
-    pub fn set_field(&mut self, field: u8, value: &str) -> Result<(), EncodeError> {
-        let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
+    pub fn set_field(&mut self, field: u8, value: &str) -> Result<(), MessageError> {
+        let spec = spec(field).ok_or(MessageError::UnknownField(field))?;
         validate_field(field, spec, value)?;
         self.fields.insert(field, canonical(spec, value));
         Ok(())
@@ -72,17 +72,17 @@ impl Message {
     /// Aquí los espacios de un `AN` fijo son relleno, no datos: se permiten,
     /// incluido el caso de un campo completamente en blanco. `canonical` es
     /// idempotente, así que guardar la forma de cable no rompe el round-trip.
-    fn insert_wire(&mut self, field: u8, spec: FieldSpec, wire: &str) -> Result<(), EncodeError> {
+    fn insert_wire(&mut self, field: u8, spec: FieldSpec, wire: &str) -> Result<(), MessageError> {
         let max = match spec.length {
             Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
         };
         let actual = wire.chars().count();
         if actual > max {
-            return Err(EncodeError::InvalidLength { field, max, actual });
+            return Err(MessageError::InvalidLength { field, max, actual });
         }
 
         if wire.is_empty() && !allows_empty(spec) {
-            return Err(EncodeError::EmptyField(field));
+            return Err(MessageError::EmptyField(field));
         }
 
         let invalid = wire.chars().find(|character| match spec.kind {
@@ -94,7 +94,7 @@ impl Message {
             Kind::Hex => !character.is_ascii_hexdigit(),
         });
         if let Some(character) = invalid {
-            return Err(EncodeError::InvalidCharacter {
+            return Err(MessageError::InvalidCharacter {
                 field,
                 character,
                 kind: spec.kind,
@@ -125,14 +125,14 @@ impl Message {
     /// assert_eq!(&bytes[..4], b"0200");
     /// assert_eq!(bytes.len(), 24); // 4 MTI + 8 bitmap + 6 + 6
     /// ```
-    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+    pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut bytes = self.mti.as_bytes().to_vec();
 
         let bitmap = encode_bitmap(self.fields.keys().copied())?;
         bytes.extend(bitmap);
 
         for (&field, value) in &self.fields {
-            let spec = spec(field).ok_or(EncodeError::UnknownField(field))?;
+            let spec = spec(field).ok_or(MessageError::UnknownField(field))?;
             bytes.extend(encode_field(spec, value));
         }
 
@@ -229,11 +229,11 @@ mod tests {
         assert!(Message::new("0200").is_ok());
         assert!(matches!(
             Message::new("020"),
-            Err(EncodeError::InvalidMti(_))
+            Err(MessageError::InvalidMti(_))
         ));
         assert!(matches!(
             Message::new("02A0"),
-            Err(EncodeError::InvalidMti(_))
+            Err(MessageError::InvalidMti(_))
         ));
     }
 
@@ -276,7 +276,7 @@ mod tests {
         let mut msg = Message::new("0200").unwrap();
         assert!(matches!(
             msg.set_field(200, "x"),
-            Err(EncodeError::UnknownField(200))
+            Err(MessageError::UnknownField(200))
         ));
     }
 
@@ -285,7 +285,7 @@ mod tests {
         let mut msg = Message::new("0200").unwrap();
         assert!(matches!(
             msg.set_field(4, "0000000100001"), // 13 dígitos, máximo 12
-            Err(EncodeError::InvalidLength {
+            Err(MessageError::InvalidLength {
                 field: 4,
                 max: 12,
                 actual: 13
@@ -293,7 +293,7 @@ mod tests {
         ));
         assert!(matches!(
             msg.set_field(32, &"1".repeat(12)), // institución adquirente: máximo 11
-            Err(EncodeError::InvalidLength {
+            Err(MessageError::InvalidLength {
                 field: 32,
                 max: 11,
                 actual: 12
@@ -306,7 +306,7 @@ mod tests {
         let mut msg = Message::new("0200").unwrap();
         assert!(matches!(
             msg.set_field(32, "0000000012A"), // N con letra
-            Err(EncodeError::InvalidCharacter { .. })
+            Err(MessageError::InvalidCharacter { .. })
         ));
     }
 
@@ -316,7 +316,7 @@ mod tests {
         // "ñ" ocupa 2 bytes en UTF-8: debe fallar por carácter, no por longitud.
         assert!(matches!(
             msg.set_field(37, "PEÑA"),
-            Err(EncodeError::InvalidCharacter { .. })
+            Err(MessageError::InvalidCharacter { .. })
         ));
     }
 
@@ -333,7 +333,7 @@ mod tests {
         // Los campos numéricos fijos sí siguen exigiendo un valor.
         assert!(matches!(
             msg.set_field(4, ""),
-            Err(EncodeError::EmptyField(4))
+            Err(MessageError::EmptyField(4))
         ));
     }
 
@@ -409,7 +409,7 @@ mod tests {
         let mut msg = Message::new("0200").unwrap();
         assert!(matches!(
             msg.set_field(128, "ZZZZ"),
-            Err(EncodeError::InvalidCharacter { .. })
+            Err(MessageError::InvalidCharacter { .. })
         ));
     }
 

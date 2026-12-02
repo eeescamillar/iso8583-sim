@@ -1,11 +1,11 @@
 //! Reglas de autorización puras, sin sockets.
 
-use crate::{EncodeError, Message};
+use crate::{Message, MessageError};
 
 const APPROVAL_LIMIT: u64 = 50_000;
 const REQUIRED_0200: &[u8] = &[3, 4, 11, 41];
 
-pub fn authorize(request: &Message) -> Result<Message, EncodeError> {
+pub fn authorize(request: &Message) -> Result<Message, MessageError> {
     let mut response = request.response()?;
 
     // Un 0800 es gestión de red: no hay monto que autorizar.
@@ -58,7 +58,7 @@ fn parse_amount(value: &str) -> Option<u64> {
 }
 
 /// Respuesta mínima cuando `authorize` no pudo construir la normal.
-pub(crate) fn error_response(request: &Message) -> Result<Message, EncodeError> {
+pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError> {
     let mut response = request.response()?;
     response.set_field(39, "30")?;
     Ok(response)
