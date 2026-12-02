@@ -73,3 +73,15 @@ fn network_management_response_over_tcp() {
     assert_eq!(response.field(70), Some("001"));
     assert_eq!(response.field(39), Some("00"));
 }
+
+#[test]
+fn rejects_a_field_that_breaks_the_profile_rules_end_to_end() {
+    let mut request = purchase("000000010000", "000004");
+    request
+        .set_field(48, "030MERCH001           GR1 R1  ")
+        .unwrap();
+
+    let response = send(&request).expect("el switch debería responder");
+    assert_eq!(response.mti(), "0210");
+    assert_eq!(response.field(39), Some("30"));
+}

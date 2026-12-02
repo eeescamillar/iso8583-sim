@@ -4,7 +4,7 @@
 //! qué*. Traducir ese motivo a un [`ResponseCode`] es trabajo de
 //! [`authorize`](super::authorize).
 
-use crate::Message;
+use crate::{Message, SemanticError, semantic};
 
 /// Límite de aprobación en centavos (50.000 = 500,00).
 pub(crate) const APPROVAL_LIMIT: u64 = 50_000;
@@ -13,8 +13,10 @@ pub(crate) const APPROVAL_LIMIT: u64 = 50_000;
 pub(crate) const REQUIRED_0200: &[u8] = &[3, 4, 11, 41];
 
 /// Motivo por el que una petición no se aprueba.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Rejection {
+    /// Un campo no cumple las reglas semánticas del perfil (48, 53, 123, 125).
+    InvalidSemanticData(SemanticError),
     /// El MTI no es una compra `0200` ni una gestión de red `0800`.
     UnsupportedMti,
     /// Falta alguno de los campos de [`REQUIRED_0200`].
@@ -29,13 +31,19 @@ pub(crate) enum Rejection {
 
 /// Comprueba las reglas de negocio de una petición.
 ///
-/// Un `0800` (gestión de red) siempre pasa: no hay monto que autorizar.
+/// Primero aplica [`semantic::validate`], porque un campo con el formato
+/// correcto en el wire puede seguir siendo inválido para el perfil. Después,
+/// un `0800` (gestión de red) siempre pasa: no hay monto que autorizar.
 ///
 /// # Errors
 ///
 /// Devuelve el primer [`Rejection`] que encuentre, en el mismo orden en que la
-/// petición se valida: MTI, campos obligatorios, código de proceso y monto.
+/// petición se valida: semántica, MTI, campos obligatorios, código de proceso
+/// y monto.
 pub(crate) fn check(request: &Message) -> Result<(), Rejection> {
+    // Las reglas del perfil se aplican a cualquier MTI, incluido el 0800.
+    semantic::validate(request).map_err(Rejection::InvalidSemanticData)?;
+
     // Un 0800 es gestión de red: no hay monto que autorizar.
     if request.mti() == "0800" {
         return Ok(());
@@ -155,6 +163,43 @@ mod tests {
             check(&purchase("000000060000", "000000")),
             Err(Rejection::AmountOverLimit)
         );
+    }
+
+    #[test]
+    fn accepts_a_purchase_with_valid_profile_data() {
+        let mut request = purchase("000000010000", "000000");
+        request
+            .set_field(48, "027MERCH001           GR1 R1  ")
+            .unwrap();
+
+        assert_eq!(check(&request), Ok(()));
+    }
+
+    #[test]
+    fn rejects_a_field_that_breaks_the_profile_rules() {
+        let mut request = purchase("000000010000", "000000");
+        request
+            .set_field(48, "030MERCH001           GR1 R1  ")
+            .unwrap();
+
+        assert!(matches!(
+            check(&request),
+            Err(Rejection::InvalidSemanticData(_))
+        ));
+    }
+
+    #[test]
+    fn semantic_rules_also_apply_to_0800() {
+        // El 0800 no pasa por la autorización de compras, pero sus campos
+        // privados siguen teniendo reglas de perfil.
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, "001").unwrap();
+        request.set_field(123, "020NOTACSMMESSAGE      ").unwrap();
+
+        assert!(matches!(
+            check(&request),
+            Err(Rejection::InvalidSemanticData(_))
+        ));
     }
 
     #[test]

@@ -18,15 +18,16 @@ pub fn authorize(request: &Message) -> Result<Message, MessageError> {
     let mut response = request.response()?;
     let code = match validation::check(request) {
         Ok(()) => ResponseCode::Approved,
-        Err(rejection) => rejection_code(rejection),
+        Err(rejection) => rejection_code(&rejection),
     };
     response.set_response_code(code)?;
     Ok(response)
 }
 
 /// Código 39 que corresponde a cada motivo de rechazo.
-fn rejection_code(rejection: Rejection) -> ResponseCode {
+fn rejection_code(rejection: &Rejection) -> ResponseCode {
     match rejection {
+        Rejection::InvalidSemanticData(_) => ResponseCode::FormatError,
         Rejection::UnsupportedMti | Rejection::UnsupportedProcessingCode => {
             ResponseCode::InvalidTransaction
         }
@@ -45,7 +46,7 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 #[cfg(test)]
 mod tests {
     use super::{Rejection, authorize, error_response, rejection_code};
-    use crate::{Message, ResponseCode};
+    use crate::{Message, ResponseCode, SemanticError};
 
     fn purchase(amount: &str, code: &str) -> Message {
         let mut msg = Message::new("0200").unwrap();
@@ -91,26 +92,43 @@ mod tests {
 
     #[test]
     fn maps_each_rejection_to_a_response_code() {
+        let semantic = Rejection::InvalidSemanticData(SemanticError::InvalidField {
+            field: 48,
+            reason: "motivo".into(),
+        });
+
+        assert_eq!(rejection_code(&semantic), ResponseCode::FormatError);
         assert_eq!(
-            rejection_code(Rejection::UnsupportedMti),
+            rejection_code(&Rejection::UnsupportedMti),
             ResponseCode::InvalidTransaction
         );
         assert_eq!(
-            rejection_code(Rejection::UnsupportedProcessingCode),
+            rejection_code(&Rejection::UnsupportedProcessingCode),
             ResponseCode::InvalidTransaction
         );
         assert_eq!(
-            rejection_code(Rejection::MissingRequiredField),
+            rejection_code(&Rejection::MissingRequiredField),
             ResponseCode::FormatError
         );
         assert_eq!(
-            rejection_code(Rejection::UnreadableAmount),
+            rejection_code(&Rejection::UnreadableAmount),
             ResponseCode::FormatError
         );
         assert_eq!(
-            rejection_code(Rejection::AmountOverLimit),
+            rejection_code(&Rejection::AmountOverLimit),
             ResponseCode::InsufficientFunds
         );
+    }
+
+    #[test]
+    fn rejects_a_field_that_breaks_the_profile_rules() {
+        let mut request = purchase("000000010000", "000000");
+        request
+            .set_field(48, "030MERCH001           GR1 R1  ")
+            .unwrap();
+
+        let response = authorize(&request).unwrap();
+        assert_eq!(response.field(39), Some("30"));
     }
 
     #[test]

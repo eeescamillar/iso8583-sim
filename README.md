@@ -6,6 +6,7 @@ producción; está pensado para aprender y para probar integraciones con datos
 **sintéticos**.
 
 - Perfil único de simulación con bitmap primario y secundario.
+- `Profile` configurable para describir campos propios y codificar con ellos.
 - MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
 - Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
 - Switch TCP con framing `[u16 big-endian][mensaje]`.
@@ -83,6 +84,7 @@ src/
 ├─ field/
 │  ├─ types.rs                 # Kind, Length, FieldSpec
 │  ├─ spec.rs                  # tabla de campos del perfil
+│  ├─ profile.rs               # Profile configurable
 │  └─ validation.rs            # validación sintáctica
 ├─ codec/
 │  ├─ encoder.rs               # forma canónica + escritura de campos
@@ -99,6 +101,7 @@ src/
 │  ├─ mod.rs                   # DEFAULT_ADDR
 │  └─ framing.rs               # read_frame/write_frame + MAX_FRAME
 ├─ switch/
+│  ├─ validation.rs            # reglas de la petición
 │  ├─ authorization.rs         # reglas puras de autorización
 │  └─ server.rs                # bucle TCP
 └─ bin/
@@ -128,6 +131,10 @@ security  (sólo enmascarado)
   y espacios a la derecha para `AN`/`ANS`.
 - El campo 39 usa `ResponseCode`: `00` aprobada, `12` inválida, `30` formato,
   `51` fondos insuficientes.
+- Antes de autorizar, el switch valida las reglas semánticas de los campos 48,
+  53, 123 y 125; si fallan, responde `39 = 30`.
+- Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
+  `decode_with`; el perfil por defecto es `Profile::simulator()`.
 
 ## Verificación
 
@@ -156,7 +163,6 @@ track 2, PIN block y MAC no se filtran en logs.
 ## Limitaciones conocidas
 
 - El switch atiende una conexión a la vez; un pool de workers está pendiente.
-- `semantic::validate` todavía no se llama desde el switch.
 - Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
 
 ## Licencia
