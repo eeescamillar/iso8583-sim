@@ -1,105 +1,16 @@
 use std::collections::BTreeMap;
 
 mod error;
+mod field;
 mod security;
 mod transport;
 
+use field::{allows_empty, validate_field};
+
 pub use error::{DecodeError, EncodeError, SemanticError};
+pub use field::{FieldSpec, Kind, Length, spec};
 pub use security::mask_field;
 pub use transport::framing;
-
-/// Tipo de dato de un campo: numérico, alfanumérico o alfanumérico+especiales.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind {
-    N,
-    AN,
-    ANS,
-    /// Track 2: dígitos, `=` y `D`.
-    Z,
-    /// Hexadecimal ASCII (0-9, A-F).
-    Hex,
-}
-
-/// Longitud de un campo: fija, variable con prefijo de 2 dígitos o de 3.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Length {
-    Fixed(usize),
-    LlVar(usize), // máximo permitido
-    LllVar(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FieldSpec {
-    pub kind: Kind,
-    pub length: Length,
-    /// Ancho mínimo que se rellena con ceros a la izquierda antes del padding
-    /// normal. `0` significa "sin mínimo".
-    pub min_len: usize,
-}
-
-impl FieldSpec {
-    const fn new(kind: Kind, length: Length) -> Self {
-        Self {
-            kind,
-            length,
-            min_len: 0,
-        }
-    }
-
-    const fn with_min_len(kind: Kind, length: Length, min_len: usize) -> Self {
-        Self {
-            kind,
-            length,
-            min_len,
-        }
-    }
-}
-
-/// Tabla estática del simulador. `None` significa "campo desconocido".
-pub fn spec(field: u8) -> Option<FieldSpec> {
-    use Kind::{AN, ANS, Hex, N, Z};
-    use Length::{Fixed, LlVar, LllVar};
-
-    match field {
-        3 => Some(FieldSpec::new(N, Fixed(6))),   // código de proceso
-        4 => Some(FieldSpec::new(N, Fixed(12))),  // monto
-        7 => Some(FieldSpec::new(N, Fixed(10))),  // fecha/hora
-        11 => Some(FieldSpec::new(N, Fixed(6))),  // STAN
-        12 => Some(FieldSpec::new(N, Fixed(6))),  // hora local
-        13 => Some(FieldSpec::new(N, Fixed(4))),  // fecha local
-        17 => Some(FieldSpec::new(N, Fixed(4))),  // fecha de captura
-        22 => Some(FieldSpec::new(N, Fixed(3))),  // modo de entrada
-        25 => Some(FieldSpec::new(N, Fixed(2))),  // condición POS
-        32 => Some(FieldSpec::new(N, LlVar(11))), // institución adquirente
-        35 => Some(FieldSpec::new(Z, LlVar(37))), // track 2
-        37 => Some(FieldSpec::new(AN, Fixed(12))), // RRN
-        38 => Some(FieldSpec::new(AN, Fixed(6))), // autorización
-        39 => Some(FieldSpec::new(AN, Fixed(2))), // respuesta
-        41 => Some(FieldSpec::with_min_len(ANS, Fixed(16), 8)), // terminal
-        42 => Some(FieldSpec::new(ANS, Fixed(15))), // comercio
-        43 => Some(FieldSpec::new(ANS, Fixed(40))), // nombre/localización
-        48 => Some(FieldSpec::new(ANS, LllVar(47))), // datos privados (máximo del perfil)
-        49 => Some(FieldSpec::new(N, Fixed(3))),  // moneda
-        52 => Some(FieldSpec::new(AN, Fixed(16))), // PIN block
-        53 => Some(FieldSpec::new(N, Fixed(16))), // control de seguridad
-        58 => Some(FieldSpec::new(ANS, Fixed(11))), // datos privados
-        60 => Some(FieldSpec::new(ANS, LllVar(16))), // datos terminal
-        61 => Some(FieldSpec::new(ANS, LllVar(19))), // emisor/categoría
-        63 => Some(FieldSpec::new(ANS, LllVar(977))), // datos adicionales/tokens
-        64 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC primario
-        70 => Some(FieldSpec::new(N, Fixed(3))),  // gestión de red
-        90 => Some(FieldSpec::new(N, Fixed(42))), // datos originales
-        95 => Some(FieldSpec::new(N, Fixed(42))), // montos de reemplazo
-        100 => Some(FieldSpec::new(N, LlVar(11))), // institución receptora
-        120 => Some(FieldSpec::new(ANS, LllVar(6))), // gestión de llaves
-        123 => Some(FieldSpec::new(ANS, LllVar(168))), // invoice/settlement
-        124 => Some(FieldSpec::new(ANS, LllVar(9))), // batch/shift
-        125 => Some(FieldSpec::new(ANS, LllVar(267))), // settlement
-        126 => Some(FieldSpec::new(ANS, LllVar(998))), // datos privados
-        128 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC
-        _ => None,
-    }
-}
 
 /// Campos que el switch devuelve tal cual en la respuesta. Incluyo el 70
 /// porque en un 0800 es justo lo que hay que hacer eco.
@@ -255,48 +166,6 @@ pub mod switch {
             assert_eq!(response.field(39), Some("00"));
         }
     }
-}
-
-/// Los campos variables pueden venir vacíos (`00` / `000` en el prefijo) y un
-/// `AN`/`ANS` fijo en blanco es sólo padding. Los numéricos fijos siguen
-/// exigiendo un valor.
-fn allows_empty(spec: FieldSpec) -> bool {
-    matches!(spec.kind, Kind::AN | Kind::ANS)
-        || matches!(spec.length, Length::LlVar(_) | Length::LllVar(_))
-}
-
-/// Check characters first, then length, so a non-ASCII value fails with a
-/// precise `InvalidCharacter` instead of a confusing byte-based length error.
-fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<(), EncodeError> {
-    if value.is_empty() && !allows_empty(spec) {
-        return Err(EncodeError::EmptyField(field));
-    }
-
-    let invalid = value.chars().find(|character| match spec.kind {
-        Kind::N => !character.is_ascii_digit(),
-        Kind::AN => !character.is_ascii_alphanumeric(),
-        Kind::ANS => !character.is_ascii_graphic() && *character != ' ',
-        Kind::Z => !character.is_ascii_digit() && *character != '=' && *character != 'D',
-        Kind::Hex => !character.is_ascii_hexdigit(),
-    });
-
-    if let Some(character) = invalid {
-        return Err(EncodeError::InvalidCharacter {
-            field,
-            character,
-            kind: spec.kind,
-        });
-    }
-
-    let actual = value.chars().count();
-    let max = match spec.length {
-        Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
-    };
-    if actual > max {
-        return Err(EncodeError::InvalidLength { field, max, actual });
-    }
-
-    Ok(())
 }
 
 /// Value as it travels on the wire, without the LL/LLL prefix.
@@ -675,46 +544,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spec_knows_the_table() {
-        assert_eq!(spec(3), Some(FieldSpec::new(Kind::N, Length::Fixed(6))));
-        assert_eq!(spec(32), Some(FieldSpec::new(Kind::N, Length::LlVar(11))));
-        assert_eq!(spec(2), None); // sin información de ese campo
-        assert_eq!(spec(70), Some(FieldSpec::new(Kind::N, Length::Fixed(3))));
-        assert_eq!(spec(35), Some(FieldSpec::new(Kind::Z, Length::LlVar(37))));
-        assert_eq!(
-            spec(63),
-            Some(FieldSpec::new(Kind::ANS, Length::LllVar(977)))
-        );
-        assert_eq!(
-            spec(128),
-            Some(FieldSpec::new(Kind::Hex, Length::Fixed(16)))
-        );
-        assert_eq!(spec(200), None);
-    }
-
-    #[test]
-    fn spec_knows_the_private_fields() {
-        for (field, kind, length) in [
-            (48, Kind::ANS, Length::LllVar(47)),
-            (52, Kind::AN, Length::Fixed(16)),
-            (58, Kind::ANS, Length::Fixed(11)),
-            (125, Kind::ANS, Length::LllVar(267)),
-            (126, Kind::ANS, Length::LllVar(998)),
-        ] {
-            assert_eq!(
-                spec(field),
-                Some(FieldSpec::new(kind, length)),
-                "field {field}"
-            );
-        }
-    }
-
-    #[test]
-    fn field_41_minimum_width_lives_in_the_spec() {
-        assert_eq!(spec(41).unwrap().min_len, 8);
-        assert_eq!(spec(42).unwrap().min_len, 0);
-    }
-    #[test]
     fn debug_does_not_leak_sensitive_fields() {
         let mut msg = Message::new("0200").unwrap();
         msg.set_field(4, "000000010000").unwrap();
@@ -729,19 +558,6 @@ mod tests {
         assert!(!debug.contains("25122001123456789000"));
         assert!(!debug.contains("DEADBEEF"));
         assert!(!debug.contains("A1B2C3D4E5F60718"));
-    }
-
-    #[test]
-    fn table_lengths_fit_their_prefix() {
-        for field in 0..=u8::MAX {
-            if let Some(spec) = spec(field) {
-                match spec.length {
-                    Length::LlVar(max) => assert!(max <= 99, "field {field}: LlVar({max})"),
-                    Length::LllVar(max) => assert!(max <= 999, "field {field}: LllVar({max})"),
-                    Length::Fixed(_) => {}
-                }
-            }
-        }
     }
 
     #[test]
