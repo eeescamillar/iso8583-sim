@@ -3,8 +3,8 @@
 use std::error::Error;
 use std::net::{TcpListener, TcpStream};
 
+use crate::Message;
 use crate::framing::{read_frame, write_frame};
-use crate::{Message, mask_field};
 
 use super::authorize;
 
@@ -13,11 +13,7 @@ fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
         println!("trama recibida: {} bytes", frame.len());
 
         let msg = Message::decode(&frame)?;
-        println!("MTI: {}", msg.mti());
-
-        for (field, value) in msg.fields() {
-            println!("campo {field:3}: {:?}", mask_field(field, value));
-        }
+        print!("{msg}");
 
         let response = match authorize(&msg) {
             Ok(response) => response,

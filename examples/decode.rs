@@ -11,7 +11,7 @@
 
 use std::io::{self, Read};
 
-use iso8583_sim::{Message, mask_field};
+use iso8583_sim::Message;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
@@ -20,11 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let msg = Message::decode(&bytes)?;
 
     println!("{} bytes", bytes.len());
-    println!("MTI: {}", msg.mti());
-
-    for (field, value) in msg.fields() {
-        println!("campo {field:3}: {:?}", mask_field(field, value));
-    }
+    print!("{msg}");
 
     Ok(())
 }

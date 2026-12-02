@@ -8,8 +8,8 @@ use std::error::Error;
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
 
+use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::{Message, mask_field};
 
 const ADDR: &str = "127.0.0.1:8583";
 
@@ -41,10 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "el switch cerró sin responder"))?;
     let response = Message::decode(&response_bytes)?;
 
-    println!("MTI: {}", response.mti());
-    for (field, value) in response.fields() {
-        println!("campo {field:3}: {:?}", mask_field(field, value));
-    }
+    print!("{response}");
 
     Ok(())
 }

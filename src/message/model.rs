@@ -28,6 +28,16 @@ impl std::fmt::Debug for Message {
     }
 }
 
+impl std::fmt::Display for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "MTI: {}", self.mti)?;
+        for (field, value) in self.fields() {
+            writeln!(f, "campo {field:3}: {:?}", mask_field(field, value))?;
+        }
+        Ok(())
+    }
+}
+
 impl Message {
     /// Constructor: valida el MTI para que el mensaje nunca nazca inválido.
     pub fn new(mti: &str) -> Result<Self, EncodeError> {
@@ -195,6 +205,24 @@ mod tests {
         assert!(!debug.contains("25122001123456789000"));
         assert!(!debug.contains("DEADBEEF"));
         assert!(!debug.contains("A1B2C3D4E5F60718"));
+    }
+
+    #[test]
+    fn display_masks_sensitive_fields() {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(4, "000000010000").unwrap();
+        msg.set_field(35, "4111111111111111=25122001123456789000")
+            .unwrap();
+        msg.set_field(52, "DEADBEEFDEADBEEF").unwrap();
+        msg.set_field(128, "A1B2C3D4E5F60718").unwrap();
+
+        let display = msg.to_string();
+        assert!(display.contains("MTI: 0200"));
+        assert!(display.contains("000000010000"));
+        assert!(!display.contains("4111111111111111"));
+        assert!(!display.contains("25122001123456789000"));
+        assert!(!display.contains("DEADBEEF"));
+        assert!(!display.contains("A1B2C3D4E5F60718"));
     }
 
     #[test]
