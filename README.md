@@ -14,6 +14,8 @@ producción; está pensado para aprender y para probar integraciones con datos
   forma ordenada.
 - POS síncrono con `--amount`, `--stan` y `--addr`.
 - Reglas semánticas para los campos 48, 53, 123 y 125.
+- Pruebas de propiedad con `proptest`: codec, framing, masking y robustez del
+  decoder ante bytes arbitrarios.
 
 ## Inicio rápido
 
