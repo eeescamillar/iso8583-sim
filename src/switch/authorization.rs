@@ -1,6 +1,6 @@
 //! Reglas de autorización puras, sin sockets.
 
-use crate::{Message, MessageError};
+use crate::{Message, MessageError, ResponseCode};
 
 const APPROVAL_LIMIT: u64 = 50_000;
 const REQUIRED_0200: &[u8] = &[3, 4, 11, 41];
@@ -10,13 +10,13 @@ pub fn authorize(request: &Message) -> Result<Message, MessageError> {
 
     // Un 0800 es gestión de red: no hay monto que autorizar.
     if request.mti() == "0800" {
-        response.set_field(39, "00")?;
+        response.set_response_code(ResponseCode::Approved)?;
         return Ok(response);
     }
 
     // Sólo las compras 0200 entran a la lógica de autorización.
     if request.mti() != "0200" {
-        response.set_field(39, "12")?;
+        response.set_response_code(ResponseCode::InvalidTransaction)?;
         return Ok(response);
     }
 
@@ -25,13 +25,13 @@ pub fn authorize(request: &Message) -> Result<Message, MessageError> {
         .iter()
         .any(|field| request.field(*field).is_none())
     {
-        response.set_field(39, "30")?;
+        response.set_response_code(ResponseCode::FormatError)?;
         return Ok(response);
     }
 
     // Sólo soportamos compra (`000000`).
     if request.field(3) != Some("000000") {
-        response.set_field(39, "12")?;
+        response.set_response_code(ResponseCode::InvalidTransaction)?;
         return Ok(response);
     }
 
@@ -40,16 +40,16 @@ pub fn authorize(request: &Message) -> Result<Message, MessageError> {
     let amount = match request.field(4).and_then(parse_amount) {
         Some(amount) => amount,
         None => {
-            response.set_field(39, "30")?;
+            response.set_response_code(ResponseCode::FormatError)?;
             return Ok(response);
         }
     };
     if amount > APPROVAL_LIMIT {
-        response.set_field(39, "51")?;
+        response.set_response_code(ResponseCode::InsufficientFunds)?;
         return Ok(response);
     }
 
-    response.set_field(39, "00")?;
+    response.set_response_code(ResponseCode::Approved)?;
     Ok(response)
 }
 
@@ -60,7 +60,7 @@ fn parse_amount(value: &str) -> Option<u64> {
 /// Respuesta mínima cuando `authorize` no pudo construir la normal.
 pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError> {
     let mut response = request.response()?;
-    response.set_field(39, "30")?;
+    response.set_response_code(ResponseCode::FormatError)?;
     Ok(response)
 }
 
