@@ -6,4 +6,4 @@ mod validation;
 
 pub use authorization::authorize;
 pub(crate) use authorization::error_response;
-pub use server::{DEFAULT_WORKERS, serve, serve_with_workers};
+pub use server::{DEFAULT_WORKERS, Server, serve, serve_with_workers};

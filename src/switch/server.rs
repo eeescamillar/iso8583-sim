@@ -2,9 +2,10 @@
 
 use std::error::Error;
 use std::io::{self, ErrorKind};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::Message;
@@ -109,6 +110,92 @@ pub fn serve(listener: TcpListener) -> io::Result<()> {
 /// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0` y propaga los
 /// errores al crear o unir los hilos.
 pub fn serve_with_workers(listener: TcpListener, workers: usize) -> io::Result<()> {
+    serve_with_stop(listener, workers, Arc::new(AtomicBool::new(false)))
+}
+
+/// Servidor en segundo plano con parada ordenada.
+///
+/// ```
+/// use std::net::TcpListener;
+/// use iso8583_sim::switch::Server;
+///
+/// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+/// let server = Server::spawn(listener, 2).unwrap();
+/// server.shutdown().unwrap();
+/// ```
+pub struct Server {
+    handle: Option<JoinHandle<io::Result<()>>>,
+    stop: Arc<AtomicBool>,
+    wake_addr: SocketAddr,
+}
+
+impl Server {
+    /// Arranca el pool en un hilo propio y devuelve el control enseguida.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0`, y propaga
+    /// los errores de `local_addr` o de creación del hilo.
+    pub fn spawn(listener: TcpListener, workers: usize) -> io::Result<Self> {
+        if workers == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "el switch necesita al menos un worker",
+            ));
+        }
+
+        let wake_addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("switch-accept".into())
+            .spawn(move || serve_with_stop(listener, workers, thread_stop))?;
+
+        Ok(Self {
+            handle: Some(handle),
+            stop,
+            wake_addr,
+        })
+    }
+
+    /// Pide al accept que termine y espera a que los workers acaben.
+    ///
+    /// Las conexiones en curso terminan su trama actual; si un cliente sigue
+    /// conectado y callado, la espera puede llegar hasta el timeout de lectura
+    /// del servidor (60 s).
+    ///
+    /// # Errors
+    ///
+    /// Devuelve el error del hilo del switch o si éste paniqueó.
+    pub fn shutdown(mut self) -> io::Result<()> {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> io::Result<()> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+
+        self.stop.store(true, Ordering::SeqCst);
+        // El `accept` está bloqueado: una conexión local lo despierta. El bucle
+        // ve la bandera y sale antes de enviarla a ningún worker.
+        let _ = TcpStream::connect(self.wake_addr);
+
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("el hilo del switch paniqueó")),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.stop_and_join();
+    }
+}
+
+fn serve_with_stop(listener: TcpListener, workers: usize, stop: Arc<AtomicBool>) -> io::Result<()> {
     if workers == 0 {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -130,6 +217,11 @@ pub fn serve_with_workers(listener: TcpListener, workers: usize) -> io::Result<(
     }
 
     for stream in listener.incoming() {
+        // La conexión de despertar se acepta sólo para romper el bloqueo.
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+
         let stream = match stream {
             Ok(stream) => stream,
             Err(error) => {

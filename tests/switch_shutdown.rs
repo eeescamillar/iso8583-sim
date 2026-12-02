@@ -1,0 +1,81 @@
+//! Parada ordenada del servidor en segundo plano.
+
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+use iso8583_sim::Message;
+use iso8583_sim::framing::{read_frame, write_frame};
+use iso8583_sim::switch::Server;
+
+fn purchase(amount: &str, stan: &str) -> Message {
+    let mut request = Message::new("0200").unwrap();
+    request.set_field(3, "000000").unwrap();
+    request.set_field(4, amount).unwrap();
+    request.set_field(11, stan).unwrap();
+    request.set_field(41, "TERM0001").unwrap();
+    request
+}
+
+#[test]
+fn spawn_rejects_zero_workers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+    let error = match Server::spawn(listener, 0) {
+        Ok(_) => panic!("0 workers debería fallar"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn shutdown_returns_without_clients() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Server::spawn(listener, 1).unwrap();
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_waits_for_a_client_that_already_finished() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, 2).unwrap();
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    write_frame(
+        &mut stream,
+        &purchase("000000010000", "000001").encode().unwrap(),
+    )
+    .unwrap();
+    let response = Message::decode(&read_frame(&mut stream).unwrap().unwrap()).unwrap();
+    assert_eq!(response.field(39), Some("00"));
+
+    // El cliente cierra antes de parar el servidor: el worker ve EOF y sale.
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn dropping_the_server_stops_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, 1).unwrap();
+
+    // Una conexión que se cierra de inmediato deja al worker libre.
+    drop(TcpStream::connect(addr).unwrap());
+    drop(server);
+}
+
+#[test]
+fn shutdown_then_drop_does_not_join_twice() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Server::spawn(listener, 1).unwrap();
+
+    // `shutdown` consume el servidor; su Drop posterior ya no tiene hilo que unir.
+    server.shutdown().unwrap();
+}

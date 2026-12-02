@@ -10,6 +10,8 @@ producción; está pensado para aprender y para probar integraciones con datos
 - MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
 - Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
 - Switch TCP con framing `[u16 big-endian][mensaje]` y pool de workers.
+- `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
+  forma ordenada.
 - POS síncrono con `--amount`, `--stan` y `--addr`.
 - Reglas semánticas para los campos 48, 53, 123 y 125.
 
@@ -31,6 +33,18 @@ Ambos binarios aceptan `--addr` para usar otro puerto:
 ```sh
 cargo run --quiet --bin switch -- --addr 127.0.0.1:9000
 cargo run --quiet --bin pos -- --amount 10000 --stan 1 --addr 127.0.0.1:9000
+```
+
+Como biblioteca también puedes arrancar el servidor en segundo plano y pararlo:
+
+```rust
+use std::net::TcpListener;
+use iso8583_sim::switch::Server;
+
+let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+let server = Server::spawn(listener, 4).unwrap();
+// ... los clientes trabajan ...
+server.shutdown().unwrap(); // despierta el accept y espera a los workers
 ```
 
 ## Ejemplo de salida
