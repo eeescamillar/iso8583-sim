@@ -73,10 +73,12 @@ pub fn spec(field: u8) -> Option<FieldSpec> {
         48 => Some(FieldSpec::new(ANS, LllVar(47))), // datos privados (máximo del perfil)
         49 => Some(FieldSpec::new(N, Fixed(3))),  // moneda
         52 => Some(FieldSpec::new(AN, Fixed(16))), // PIN block
+        53 => Some(FieldSpec::new(N, Fixed(16))), // control de seguridad
         58 => Some(FieldSpec::new(ANS, Fixed(11))), // datos privados
         60 => Some(FieldSpec::new(ANS, LllVar(16))), // datos terminal
         61 => Some(FieldSpec::new(ANS, LllVar(19))), // emisor/categoría
         63 => Some(FieldSpec::new(ANS, LllVar(977))), // datos adicionales/tokens
+        64 => Some(FieldSpec::new(Hex, Fixed(16))), // MAC primario
         70 => Some(FieldSpec::new(N, Fixed(3))),  // gestión de red
         90 => Some(FieldSpec::new(N, Fixed(42))), // datos originales
         95 => Some(FieldSpec::new(N, Fixed(42))), // montos de reemplazo
@@ -127,6 +129,9 @@ pub mod semantic {
         }
         if let Some(value) = msg.field(48) {
             validate_48(value)?;
+        }
+        if let Some(value) = msg.field(53) {
+            validate_53(value)?;
         }
         if let Some(value) = msg.field(123) {
             validate_123(msg, value)?;
@@ -196,6 +201,27 @@ pub mod semantic {
         if !left_justified_non_blank(&value[26..30]) {
             return Err(invalid(48, "región must be left-justified and non-empty"));
         }
+        Ok(())
+    }
+
+    const KEY_TYPES: &[&str] = &["00", "01"]; // PIN, MAC
+    const KEY_DIRECTIONS: &[&str] = &["01", "02", "03"]; // outbound, inbound, both
+
+    fn validate_53(value: &str) -> Result<(), SemanticError> {
+        if value.len() != 16 {
+            return Err(invalid(53, "length must be 16"));
+        }
+
+        let key_type = &value[0..2];
+        if !KEY_TYPES.contains(&key_type) {
+            return Err(invalid(53, "key type must be 00 (PIN) or 01 (MAC)"));
+        }
+
+        let direction = &value[2..4];
+        if !KEY_DIRECTIONS.contains(&direction) {
+            return Err(invalid(53, "key direction must be 01, 02 or 03"));
+        }
+
         Ok(())
     }
 
@@ -293,6 +319,43 @@ pub mod semantic {
         fn rejects_blank_group() {
             let msg = msg_with_48("027MERCH001               R1  ");
             assert!(validate(&msg).is_err());
+        }
+
+        fn msg_with_53(value: &str) -> Message {
+            let mut msg = Message::new("0800").unwrap();
+            msg.set_field(53, value).unwrap();
+            msg
+        }
+
+        #[test]
+        fn accepts_pin_outbound_key_control() {
+            let msg = msg_with_53("0001000000000000");
+            assert_eq!(validate(&msg), Ok(()));
+        }
+
+        #[test]
+        fn accepts_mac_both_directions() {
+            let msg = msg_with_53("0103000000000000");
+            assert_eq!(validate(&msg), Ok(()));
+        }
+
+        #[test]
+        fn rejects_unknown_key_type() {
+            let msg = msg_with_53("0201000000000000");
+            assert!(validate(&msg).is_err());
+        }
+
+        #[test]
+        fn rejects_unknown_key_direction() {
+            let msg = msg_with_53("0004000000000000");
+            assert!(validate(&msg).is_err());
+        }
+
+        #[test]
+        fn field_64_pads_a_short_mac_with_zeros() {
+            let mut msg = Message::new("0200").unwrap();
+            msg.set_field(64, "78AFAF68").unwrap();
+            assert_eq!(msg.field(64), Some("78AFAF6800000000"));
         }
 
         fn msg_with_123(mti: &str, value: &str) -> Message {
