@@ -48,13 +48,13 @@ pub(crate) const SIMULATOR_FIELDS: &[(u8, FieldSpec)] = &[
 /// Especificación de un campo del perfil por defecto. `None` significa
 /// "campo desconocido".
 ///
-/// Recorre la tabla `const`, sin asignar memoria; para un perfil propio usa
-/// [`Profile::spec`](super::Profile::spec).
+/// La tabla está ordenada, así que la búsqueda es binaria; para un perfil
+/// propio usa [`Profile::spec`](super::Profile::spec).
 pub fn spec(field: u8) -> Option<FieldSpec> {
     SIMULATOR_FIELDS
-        .iter()
-        .find(|(number, _)| *number == field)
-        .map(|(_, spec)| *spec)
+        .binary_search_by_key(&field, |(number, _)| *number)
+        .ok()
+        .map(|index| SIMULATOR_FIELDS[index].1)
 }
 
 #[cfg(test)]
@@ -100,6 +100,20 @@ mod tests {
     fn field_41_minimum_width_lives_in_the_spec() {
         assert_eq!(spec(41).unwrap().min_len, 8);
         assert_eq!(spec(42).unwrap().min_len, 0);
+    }
+
+    #[test]
+    fn table_is_sorted_and_has_no_duplicates() {
+        // `spec` usa búsqueda binaria y `Profile::simulator` construye un
+        // mapa: ambos asumen que cada campo aparece una sola vez y en orden.
+        for pair in SIMULATOR_FIELDS.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "campos desordenados o repetidos: {} y {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
     }
 
     #[test]
