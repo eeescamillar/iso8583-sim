@@ -14,6 +14,12 @@ pub fn authorize(request: &Message) -> Result<Message, EncodeError> {
         return Ok(response);
     }
 
+    // Sólo las compras 0200 entran a la lógica de autorización.
+    if request.mti() != "0200" {
+        response.set_field(39, "12")?;
+        return Ok(response);
+    }
+
     // Sin estos campos no hay suficiente información para autorizar.
     if REQUIRED_0200
         .iter()
@@ -29,8 +35,15 @@ pub fn authorize(request: &Message) -> Result<Message, EncodeError> {
         return Ok(response);
     }
 
-    // El campo 4 son centavos con ceros a la izquierda. Ya sabemos que existe.
-    let amount: u64 = request.field(4).unwrap_or("0").parse().unwrap_or(0);
+    // El campo 4 son centavos con ceros a la izquierda. Si no se puede leer,
+    // fallamos cerrado: nunca tratamos un monto ilegible como cero.
+    let amount = match request.field(4).and_then(parse_amount) {
+        Some(amount) => amount,
+        None => {
+            response.set_field(39, "30")?;
+            return Ok(response);
+        }
+    };
     if amount > APPROVAL_LIMIT {
         response.set_field(39, "51")?;
         return Ok(response);
@@ -40,9 +53,20 @@ pub fn authorize(request: &Message) -> Result<Message, EncodeError> {
     Ok(response)
 }
 
+fn parse_amount(value: &str) -> Option<u64> {
+    value.parse().ok()
+}
+
+/// Respuesta mínima cuando `authorize` no pudo construir la normal.
+pub(crate) fn error_response(request: &Message) -> Result<Message, EncodeError> {
+    let mut response = request.response()?;
+    response.set_field(39, "30")?;
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::authorize;
+    use super::{authorize, error_response, parse_amount};
     use crate::Message;
 
     fn purchase(amount: &str, code: &str) -> Message {
@@ -96,5 +120,35 @@ mod tests {
         assert_eq!(response.mti(), "0810");
         assert_eq!(response.field(70), Some("001"));
         assert_eq!(response.field(39), Some("00"));
+    }
+
+    #[test]
+    fn rejects_an_unsupported_mti() {
+        let mut request = Message::new("0100").unwrap();
+        request.set_field(3, "000000").unwrap();
+        request.set_field(4, "000000010000").unwrap();
+        request.set_field(11, "000001").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
+
+        let response = authorize(&request).unwrap();
+        assert_eq!(response.mti(), "0110");
+        assert_eq!(response.field(39), Some("12"));
+    }
+
+    #[test]
+    fn amount_parser_fails_closed() {
+        assert_eq!(parse_amount("000000010000"), Some(10_000));
+        assert_eq!(parse_amount("12X"), None);
+        assert_eq!(parse_amount(""), None);
+    }
+
+    #[test]
+    fn error_response_echoes_and_reports_a_format_error() {
+        let request = purchase("000000010000", "000000");
+        let response = error_response(&request).unwrap();
+
+        assert_eq!(response.mti(), "0210");
+        assert_eq!(response.field(11), Some("000001"));
+        assert_eq!(response.field(39), Some("30"));
     }
 }

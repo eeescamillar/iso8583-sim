@@ -1,15 +1,33 @@
 //! Servidor TCP del switch.
 
 use std::error::Error;
+use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 use crate::Message;
 use crate::framing::{read_frame, write_frame};
 
-use super::authorize;
+use super::{authorize, error_response};
+
+/// Un cliente que no termina de enviar una trama no bloquea el worker para
+/// siempre.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
-    while let Some(frame) = read_frame(&mut stream)? {
+    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+
+    loop {
+        let frame = match read_frame(&mut stream) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                eprintln!("timeout de lectura; cerrando conexión");
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         println!("trama recibida: {} bytes", frame.len());
 
         let msg = Message::decode(&frame)?;
@@ -19,7 +37,13 @@ fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
             Ok(response) => response,
             Err(error) => {
                 eprintln!("no se pudo construir la respuesta: {error}");
-                continue;
+                match error_response(&msg) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        eprintln!("no se pudo construir la respuesta de error: {error}");
+                        return Err(error.into());
+                    }
+                }
             }
         };
 
@@ -32,14 +56,24 @@ fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
         );
     }
 
-    println!("cliente cerró la conexión");
+    println!("conexión cerrada");
     Ok(())
 }
 
 pub fn serve(listener: TcpListener) -> Result<(), Box<dyn Error>> {
     for stream in listener.incoming() {
-        let stream = stream?;
-        println!("conectado: {}", stream.peer_addr()?);
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("error al aceptar conexión: {error}");
+                continue;
+            }
+        };
+
+        match stream.peer_addr() {
+            Ok(peer) => println!("conectado: {peer}"),
+            Err(error) => eprintln!("conectado: no se pudo obtener peer_addr: {error}"),
+        }
 
         if let Err(error) = handle(stream) {
             eprintln!("error al atender la conexión: {error}");
