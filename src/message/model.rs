@@ -7,9 +7,11 @@ use crate::error::{DecodeError, EncodeError};
 use crate::field::{FieldSpec, Kind, Length, allows_empty, spec, validate_field};
 use crate::mask_field;
 
+use super::Mti;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
-    mti: String,
+    mti: Mti,
     // BTreeMap mantiene las claves ordenadas: perfecto para bitmap y para codificar.
     fields: BTreeMap<u8, String>,
 }
@@ -41,17 +43,14 @@ impl std::fmt::Display for Message {
 impl Message {
     /// Constructor: valida el MTI para que el mensaje nunca nazca inválido.
     pub fn new(mti: &str) -> Result<Self, EncodeError> {
-        if mti.len() != 4 || !mti.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(EncodeError::InvalidMti(mti.to_string()));
-        }
         Ok(Self {
-            mti: mti.to_string(),
+            mti: Mti::new(mti)?,
             fields: BTreeMap::new(),
         })
     }
 
     /// MTI de 4 dígitos del mensaje.
-    pub fn mti(&self) -> &str {
+    pub fn mti(&self) -> &Mti {
         &self.mti
     }
 

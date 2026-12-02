@@ -14,7 +14,7 @@ mod transport;
 
 pub use error::{DecodeError, EncodeError, SemanticError};
 pub use field::{FieldSpec, Kind, Length, spec};
-pub use message::Message;
+pub use message::{Message, Mti};
 pub use security::mask_field;
 pub use transport::framing;
 

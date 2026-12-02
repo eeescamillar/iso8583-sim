@@ -24,24 +24,8 @@ impl Message {
     /// assert_eq!(response.field(11), Some("000001"));
     /// ```
     pub fn response(&self) -> Result<Message, EncodeError> {
-        // El MTI siempre tiene 4 bytes ASCII validados por `Message::new`,
-        // así que `as_bytes()[2]` y los slices son seguros.
-        let mti = self.mti();
-        let function = mti.as_bytes()[2];
-        let response_function = match function {
-            b'0' => b'1',
-            b'2' => b'3',
-            b'1' => return Err(EncodeError::AlreadyAResponse(mti.to_string())),
-            _ => return Err(EncodeError::InvalidMti(mti.to_string())),
-        };
-
-        let response_mti = format!(
-            "{}{}{}",
-            &mti[..2],
-            char::from(response_function),
-            &mti[3..]
-        );
-        let mut response = Message::new(&response_mti)?;
+        let response_mti = self.mti().response_mti()?;
+        let mut response = Message::new(response_mti.as_str())?;
 
         for field in ECHO_FIELDS {
             if let Some(value) = self.field(*field) {
