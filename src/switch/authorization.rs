@@ -1,11 +1,13 @@
-//! Reglas de autorización puras, sin sockets.
+//! Decisión de autorización: traduce el resultado de las reglas a un código.
 
 use crate::{Message, MessageError, ResponseCode};
 
-const APPROVAL_LIMIT: u64 = 50_000;
-const REQUIRED_0200: &[u8] = &[3, 4, 11, 41];
+use super::validation::{self, Rejection};
 
 /// Decide la respuesta de un mensaje.
+///
+/// Las reglas de negocio viven en el módulo de validación del switch; aquí
+/// sólo se elige el código 39 que corresponde y se construye la respuesta.
 ///
 /// # Errors
 ///
@@ -14,54 +16,23 @@ const REQUIRED_0200: &[u8] = &[3, 4, 11, 41];
 /// el perfil). Un rechazo de negocio no es un error: vuelve con su código 39.
 pub fn authorize(request: &Message) -> Result<Message, MessageError> {
     let mut response = request.response()?;
-
-    // Un 0800 es gestión de red: no hay monto que autorizar.
-    if request.mti() == "0800" {
-        response.set_response_code(ResponseCode::Approved)?;
-        return Ok(response);
-    }
-
-    // Sólo las compras 0200 entran a la lógica de autorización.
-    if request.mti() != "0200" {
-        response.set_response_code(ResponseCode::InvalidTransaction)?;
-        return Ok(response);
-    }
-
-    // Sin estos campos no hay suficiente información para autorizar.
-    if REQUIRED_0200
-        .iter()
-        .any(|field| request.field(*field).is_none())
-    {
-        response.set_response_code(ResponseCode::FormatError)?;
-        return Ok(response);
-    }
-
-    // Sólo soportamos compra (`000000`).
-    if request.field(3) != Some("000000") {
-        response.set_response_code(ResponseCode::InvalidTransaction)?;
-        return Ok(response);
-    }
-
-    // El campo 4 son centavos con ceros a la izquierda. Si no se puede leer,
-    // fallamos cerrado: nunca tratamos un monto ilegible como cero.
-    let amount = match request.field(4).and_then(parse_amount) {
-        Some(amount) => amount,
-        None => {
-            response.set_response_code(ResponseCode::FormatError)?;
-            return Ok(response);
-        }
+    let code = match validation::check(request) {
+        Ok(()) => ResponseCode::Approved,
+        Err(rejection) => rejection_code(rejection),
     };
-    if amount > APPROVAL_LIMIT {
-        response.set_response_code(ResponseCode::InsufficientFunds)?;
-        return Ok(response);
-    }
-
-    response.set_response_code(ResponseCode::Approved)?;
+    response.set_response_code(code)?;
     Ok(response)
 }
 
-fn parse_amount(value: &str) -> Option<u64> {
-    value.parse().ok()
+/// Código 39 que corresponde a cada motivo de rechazo.
+fn rejection_code(rejection: Rejection) -> ResponseCode {
+    match rejection {
+        Rejection::UnsupportedMti | Rejection::UnsupportedProcessingCode => {
+            ResponseCode::InvalidTransaction
+        }
+        Rejection::MissingRequiredField | Rejection::UnreadableAmount => ResponseCode::FormatError,
+        Rejection::AmountOverLimit => ResponseCode::InsufficientFunds,
+    }
 }
 
 /// Respuesta mínima cuando `authorize` no pudo construir la normal.
@@ -73,8 +44,8 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, error_response, parse_amount};
-    use crate::Message;
+    use super::{Rejection, authorize, error_response, rejection_code};
+    use crate::{Message, ResponseCode};
 
     fn purchase(amount: &str, code: &str) -> Message {
         let mut msg = Message::new("0200").unwrap();
@@ -119,6 +90,30 @@ mod tests {
     }
 
     #[test]
+    fn maps_each_rejection_to_a_response_code() {
+        assert_eq!(
+            rejection_code(Rejection::UnsupportedMti),
+            ResponseCode::InvalidTransaction
+        );
+        assert_eq!(
+            rejection_code(Rejection::UnsupportedProcessingCode),
+            ResponseCode::InvalidTransaction
+        );
+        assert_eq!(
+            rejection_code(Rejection::MissingRequiredField),
+            ResponseCode::FormatError
+        );
+        assert_eq!(
+            rejection_code(Rejection::UnreadableAmount),
+            ResponseCode::FormatError
+        );
+        assert_eq!(
+            rejection_code(Rejection::AmountOverLimit),
+            ResponseCode::InsufficientFunds
+        );
+    }
+
+    #[test]
     fn echoes_network_management_on_0800() {
         let mut request = Message::new("0800").unwrap();
         request.set_field(70, "001").unwrap();
@@ -140,13 +135,6 @@ mod tests {
         let response = authorize(&request).unwrap();
         assert_eq!(response.mti(), "0110");
         assert_eq!(response.field(39), Some("12"));
-    }
-
-    #[test]
-    fn amount_parser_fails_closed() {
-        assert_eq!(parse_amount("000000010000"), Some(10_000));
-        assert_eq!(parse_amount("12X"), None);
-        assert_eq!(parse_amount(""), None);
     }
 
     #[test]

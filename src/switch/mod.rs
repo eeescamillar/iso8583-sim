@@ -1,7 +1,8 @@
-//! Switch de autorización: lógica pura y servidor TCP.
+//! Switch de autorización: reglas, decisión y servidor TCP.
 
 mod authorization;
 mod server;
+mod validation;
 
 pub use authorization::authorize;
 pub(crate) use authorization::error_response;
