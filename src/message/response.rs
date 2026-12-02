@@ -23,6 +23,11 @@ impl Message {
     /// assert_eq!(response.mti(), "0210");
     /// assert_eq!(response.field(11), Some("000001"));
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`MessageError::AlreadyAResponse`] si el mensaje ya es una respuesta, o
+    /// [`MessageError::InvalidMti`] si el dígito de función no es `0` ni `2`.
     pub fn response(&self) -> Result<Message, MessageError> {
         let response_mti = self.mti().response_mti()?;
         let mut response = Message::new(response_mti.as_str())?;

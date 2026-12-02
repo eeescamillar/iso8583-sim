@@ -5,6 +5,11 @@ pub const MAX_FRAME: usize = 4096;
 
 /// Lee `[longitud][trama]`. `None` significa cierre limpio del cliente
 /// antes del primer byte; un EOF a mitad de cabecera o cuerpo sí es error.
+///
+/// # Errors
+///
+/// Devuelve [`io::Error`] con `UnexpectedEof` si la trama queda corta y con
+/// `InvalidData` si la longitud supera [`MAX_FRAME`].
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut first = [0u8; 1];
     loop {
@@ -23,7 +28,7 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     if length > MAX_FRAME {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("frame too long: {length} bytes"),
+            format!("trama demasiado larga: {length} bytes"),
         ));
     }
 
@@ -33,16 +38,21 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Escribe `[longitud][trama]` en big-endian.
+///
+/// # Errors
+///
+/// Devuelve [`io::Error`] con `InvalidInput` si la trama supera
+/// [`MAX_FRAME`] o no cabe en un `u16`, y propaga los errores de escritura.
 pub fn write_frame(writer: &mut impl Write, frame: &[u8]) -> io::Result<()> {
     if frame.len() > MAX_FRAME {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            format!("frame too long: {} bytes", frame.len()),
+            format!("trama demasiado larga: {} bytes", frame.len()),
         ));
     }
 
     let length = u16::try_from(frame.len())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "frame does not fit in a u16"))?;
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "la trama no cabe en un u16"))?;
 
     // Una sola escritura: cabecera y cuerpo viajan en el mismo buffer.
     let mut packet = Vec::with_capacity(2 + frame.len());

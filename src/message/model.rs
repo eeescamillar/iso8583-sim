@@ -42,6 +42,10 @@ impl std::fmt::Display for Message {
 
 impl Message {
     /// Constructor: valida el MTI para que el mensaje nunca nazca inválido.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`MessageError::InvalidMti`] si el MTI no son 4 dígitos ASCII.
     pub fn new(mti: &str) -> Result<Self, MessageError> {
         Ok(Self {
             mti: Mti::new(mti)?,
@@ -61,6 +65,13 @@ impl Message {
 
     /// Añade un campo validando especificación, longitud y caracteres.
     /// `Fixed(n)` es un máximo: se guarda la forma canónica ya rellena.
+    ///
+    /// # Errors
+    ///
+    /// - [`MessageError::UnknownField`] si el campo no está en el perfil.
+    /// - [`MessageError::EmptyField`] si un campo obligatorio viene vacío.
+    /// - [`MessageError::InvalidLength`] si supera el máximo del perfil.
+    /// - [`MessageError::InvalidCharacter`] si no encaja con su tipo.
     pub fn set_field(&mut self, field: u8, value: &str) -> Result<(), MessageError> {
         let spec = spec(field).ok_or(MessageError::UnknownField(field))?;
         validate_field(field, spec, value)?;
@@ -112,7 +123,7 @@ impl Message {
             .map(|(&number, value)| (number, value.as_str()))
     }
 
-    /// Encode the whole message: MTI + bitmap + fields in ascending order.
+    /// Codifica el mensaje completo: MTI + bitmap + campos en orden ascendente.
     ///
     /// ```
     /// use iso8583_sim::Message;
@@ -125,6 +136,11 @@ impl Message {
     /// assert_eq!(&bytes[..4], b"0200");
     /// assert_eq!(bytes.len(), 24); // 4 MTI + 8 bitmap + 6 + 6
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`MessageError::UnknownField`] si algún campo guardado no está
+    /// en el perfil; `set_field` ya lo impide, así que en la práctica no falla.
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut bytes = self.mti.as_bytes().to_vec();
 
@@ -139,7 +155,7 @@ impl Message {
         Ok(bytes)
     }
 
-    /// Decode a complete frame: MTI + bitmap + every marked field.
+    /// Decodifica una trama completa: MTI + bitmap + cada campo marcado.
     ///
     /// ```
     /// use iso8583_sim::Message;
@@ -151,6 +167,12 @@ impl Message {
     /// let decoded = Message::decode(&msg.encode().unwrap()).unwrap();
     /// assert_eq!(decoded, msg);
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`DecodeError`] si la trama está truncada, el MTI no son 4
+    /// dígitos, el bitmap marca un campo desconocido, un prefijo de longitud
+    /// es inválido, un campo no es ASCII o sobran bytes al final.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() < 4 {
             return Err(DecodeError::TooShort {

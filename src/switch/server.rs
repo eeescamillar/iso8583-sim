@@ -60,6 +60,12 @@ fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Atiende conexiones para siempre, una detrás de otra.
+///
+/// # Errors
+///
+/// Sólo devuelve error si el propio bucle no puede continuar; los errores de
+/// un cliente se registran y no detienen el servidor.
 pub fn serve(listener: TcpListener) -> Result<(), Box<dyn Error>> {
     for stream in listener.incoming() {
         let stream = match stream {

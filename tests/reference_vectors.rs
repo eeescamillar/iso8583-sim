@@ -1,5 +1,5 @@
-//! Integration tests: the crate is used exactly like an external consumer would.
-//! Only the public API is available here (`Message`, `MessageError`, ...).
+//! Pruebas de integración: el crate se usa igual que lo haría un consumidor.
+//! Aquí sólo está disponible la API pública (`Message`, `MessageError`, ...).
 
 use iso8583_sim::{DecodeError, Message, MessageError};
 

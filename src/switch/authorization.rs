@@ -5,6 +5,13 @@ use crate::{Message, MessageError, ResponseCode};
 const APPROVAL_LIMIT: u64 = 50_000;
 const REQUIRED_0200: &[u8] = &[3, 4, 11, 41];
 
+/// Decide la respuesta de un mensaje.
+///
+/// # Errors
+///
+/// Devuelve [`MessageError`] si no se puede construir la respuesta (por
+/// ejemplo, si el mensaje ya era una respuesta o un campo de eco no encaja con
+/// el perfil). Un rechazo de negocio no es un error: vuelve con su código 39.
 pub fn authorize(request: &Message) -> Result<Message, MessageError> {
     let mut response = request.response()?;
 

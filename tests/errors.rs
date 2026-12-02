@@ -1,4 +1,4 @@
-//! Error-path tests through the public API.
+//! Pruebas del camino de error a través de la API pública.
 
 use iso8583_sim::{Message, MessageError};
 
@@ -117,13 +117,13 @@ fn accepts_maximum_lengths() {
 fn error_messages_include_the_relevant_data() {
     assert_eq!(
         MessageError::UnknownField(200).to_string(),
-        "unknown field 200"
+        "campo desconocido 200"
     );
 
     let mut msg = Message::new("0200").unwrap();
     let error = msg.set_field(4, "0000000100001").unwrap_err();
     let text = error.to_string();
-    assert!(text.contains("field 4"));
-    assert!(text.contains("at most 12"));
+    assert!(text.contains("campo 4"));
+    assert!(text.contains("máximo 12"));
     assert!(text.contains("13"));
 }

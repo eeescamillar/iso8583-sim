@@ -23,6 +23,10 @@ impl Mti {
     /// assert_eq!(mti.as_str(), "0200");
     /// assert!(Mti::new("02A0").is_err());
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`MessageError::InvalidMti`] si `raw` no son 4 dígitos ASCII.
     pub fn new(raw: &str) -> Result<Self, MessageError> {
         let bytes = raw.as_bytes();
         if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_digit) {
@@ -46,6 +50,11 @@ impl Mti {
     ///
     /// Devuelve error si el MTI ya es una respuesta, porque responder a una
     /// respuesta no tiene sentido en este perfil.
+    ///
+    /// # Errors
+    ///
+    /// [`MessageError::AlreadyAResponse`] si el dígito de función ya es `1` o
+    /// `3`, y [`MessageError::InvalidMti`] si no es una petición ni un consejo.
     pub fn response_mti(&self) -> Result<Self, MessageError> {
         match self.0[2] {
             b'0' => Ok(Self([self.0[0], self.0[1], b'1', self.0[3]])),

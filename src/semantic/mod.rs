@@ -3,6 +3,11 @@
 use crate::{Message, SemanticError};
 
 /// Valida reglas de perfil. No reemplaza la validación sintáctica del wire.
+///
+/// # Errors
+///
+/// Devuelve [`SemanticError::InvalidField`] con el número de campo y el motivo
+/// cuando alguna regla no se cumple.
 pub fn validate(msg: &Message) -> Result<(), SemanticError> {
     if let Some(value) = msg.field(125) {
         validate_125(value)?;
@@ -31,25 +36,25 @@ const SETTLEMENT_DESTINATION: &str = "SW1 ";
 
 fn validate_125(value: &str) -> Result<(), SemanticError> {
     if value.len() != 15 {
-        return Err(invalid(125, "length must be 15"));
+        return Err(invalid(125, "la longitud debe ser 15"));
     }
     if &value[0..3] != "012" {
-        return Err(invalid(125, "inner length must be 012"));
+        return Err(invalid(125, "la longitud interna debe ser 012"));
     }
     if &value[3..5] != "  " {
-        return Err(invalid(125, "service must be spaces"));
+        return Err(invalid(125, "el servicio deben ser espacios"));
     }
     if &value[5..9] != SETTLEMENT_ORIGINATOR {
-        return Err(invalid(125, "unexpected originator"));
+        return Err(invalid(125, "originador inesperado"));
     }
     if &value[9..13] != SETTLEMENT_DESTINATION {
-        return Err(invalid(125, "unexpected destination"));
+        return Err(invalid(125, "destino inesperado"));
     }
     if &value[13..14] != "1" {
-        return Err(invalid(125, "capture flag must be '1'"));
+        return Err(invalid(125, "el flag de captura debe ser '1'"));
     }
     if &value[14..15] != " " {
-        return Err(invalid(125, "settlement flag must be space"));
+        return Err(invalid(125, "el flag de liquidación debe ser un espacio"));
     }
     Ok(())
 }
@@ -64,22 +69,28 @@ fn left_justified_non_blank(part: &str) -> bool {
 
 fn validate_48(value: &str) -> Result<(), SemanticError> {
     if value.len() != 30 {
-        return Err(invalid(48, "length must be 30"));
+        return Err(invalid(48, "la longitud debe ser 30"));
     }
     if &value[0..3] != RETAILER_INNER_LENGTH {
-        return Err(invalid(48, "inner length must be 027"));
+        return Err(invalid(48, "la longitud interna debe ser 027"));
     }
     if !left_justified_non_blank(&value[3..22]) {
         return Err(invalid(
             48,
-            "identificación must be left-justified and non-empty",
+            "la identificación debe ir a la izquierda y no estar vacía",
         ));
     }
     if !left_justified_non_blank(&value[22..26]) {
-        return Err(invalid(48, "grupo must be left-justified and non-empty"));
+        return Err(invalid(
+            48,
+            "el grupo debe ir a la izquierda y no estar vacío",
+        ));
     }
     if !left_justified_non_blank(&value[26..30]) {
-        return Err(invalid(48, "región must be left-justified and non-empty"));
+        return Err(invalid(
+            48,
+            "la región debe ir a la izquierda y no estar vacía",
+        ));
     }
     Ok(())
 }
@@ -89,17 +100,17 @@ const KEY_DIRECTIONS: &[&str] = &["01", "02", "03"]; // outbound, inbound, both
 
 fn validate_53(value: &str) -> Result<(), SemanticError> {
     if value.len() != 16 {
-        return Err(invalid(53, "length must be 16"));
+        return Err(invalid(53, "la longitud debe ser 16"));
     }
 
     let key_type = &value[0..2];
     if !KEY_TYPES.contains(&key_type) {
-        return Err(invalid(53, "key type must be 00 (PIN) or 01 (MAC)"));
+        return Err(invalid(53, "el tipo de llave debe ser 00 (PIN) o 01 (MAC)"));
     }
 
     let direction = &value[2..4];
     if !KEY_DIRECTIONS.contains(&direction) {
-        return Err(invalid(53, "key direction must be 01, 02 or 03"));
+        return Err(invalid(53, "la dirección de la llave debe ser 01, 02 o 03"));
     }
     Ok(())
 }
@@ -111,21 +122,24 @@ const INVOICE_INNER_LENGTH: &str = "020";
 /// se interpreta como un CSM simulado; en el resto, como número de factura.
 fn validate_123(msg: &Message, value: &str) -> Result<(), SemanticError> {
     if value.len() != 23 {
-        return Err(invalid(123, "length must be 23"));
+        return Err(invalid(123, "la longitud debe ser 23"));
     }
     if &value[0..3] != INVOICE_INNER_LENGTH {
-        return Err(invalid(123, "inner length must be 020"));
+        return Err(invalid(123, "la longitud interna debe ser 020"));
     }
 
     let payload = &value[3..23];
     if !left_justified_non_blank(payload) {
-        return Err(invalid(123, "payload must be left-justified and non-empty"));
+        return Err(invalid(
+            123,
+            "el payload debe ir a la izquierda y no estar vacío",
+        ));
     }
 
     if msg.mti() == "0800" || msg.mti() == "0810" {
         let csm = payload.trim_end();
         if !csm.starts_with("CSM(") || !csm.ends_with(')') {
-            return Err(invalid(123, "CSM must look like CSM(...)"));
+            return Err(invalid(123, "el CSM debe tener la forma CSM(...)"));
         }
     }
 

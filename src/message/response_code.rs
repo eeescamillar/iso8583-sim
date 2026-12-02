@@ -42,6 +42,11 @@ impl fmt::Display for ResponseCode {
 
 impl Message {
     /// Escribe el campo 39 a partir de un código tipado.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`MessageError`] si el campo 39 no está en el perfil o si el
+    /// valor no encaja con su especificación (no debería ocurrir).
     pub fn set_response_code(&mut self, code: ResponseCode) -> Result<(), MessageError> {
         self.set_field(39, code.as_str())
     }
