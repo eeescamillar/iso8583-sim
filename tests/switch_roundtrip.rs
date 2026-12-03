@@ -98,6 +98,57 @@ fn unknown_network_code_is_rejected_over_tcp() {
     assert_eq!(response.field(39), Some("12"));
 }
 
+fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
+    let mut request = Message::new("0800").unwrap();
+    request.set_field(70, code).unwrap();
+    request.set_field(53, "0001000000000000").unwrap();
+    if with_120 {
+        request.set_field(120, "CHECK1").unwrap();
+    }
+    if with_123 {
+        request.set_field(123, "020CSM(SIM/OK)         ").unwrap();
+    }
+    request
+}
+
+#[test]
+fn key_rotation_sequence_over_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, 2).unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+
+    for (code, with_120, with_123) in [
+        ("161", false, true),
+        ("162", true, true),
+        ("163", true, true),
+        ("164", true, false),
+    ] {
+        let request = key_message(code, with_120, with_123);
+        write_frame(&mut stream, &request.encode().unwrap()).unwrap();
+        let bytes = read_frame(&mut stream)
+            .unwrap()
+            .expect("el switch debería responder");
+        let response = Message::decode(&bytes).unwrap();
+
+        assert_eq!(response.mti(), "0810");
+        assert_eq!(response.field(70), Some(code));
+        assert_eq!(response.field(39), Some("00"), "S-70 = {code}");
+    }
+
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn out_of_sequence_new_key_is_rejected_over_tcp() {
+    let request = key_message("162", true, true);
+    let response = send(&request).expect("el switch debería responder");
+
+    assert_eq!(response.mti(), "0810");
+    assert_eq!(response.field(39), Some("30"));
+}
+
 #[test]
 fn rejects_a_field_that_breaks_the_profile_rules_end_to_end() {
     let mut request = purchase("000000010000", "000004");

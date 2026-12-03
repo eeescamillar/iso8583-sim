@@ -5,6 +5,7 @@ mod authorization;
 mod server;
 mod validation;
 
-pub use authorization::authorize;
+pub use administrative::key_management::KeyStore;
 pub(crate) use authorization::error_response;
+pub use authorization::{authorize, authorize_with_state};
 pub use server::{DEFAULT_QUEUE_CAPACITY, DEFAULT_WORKERS, Server, serve, serve_with_workers};

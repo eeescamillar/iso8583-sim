@@ -15,6 +15,11 @@ pub(crate) const ECHO_TEST: &str = "301";
 
 const KNOWN: &[&str] = &[LOGON, LOGOFF, ECHO_TEST];
 
+/// ¿El código S-70 pertenece a gestión de red?
+pub(crate) fn is_known(code: &str) -> bool {
+    KNOWN.contains(&code)
+}
+
 /// Motivo por el que un mensaje de gestión de red no es aceptable.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NetworkManagementError {
@@ -34,7 +39,7 @@ pub(crate) fn check(request: &Message) -> Result<(), NetworkManagementError> {
         .field(70)
         .ok_or(NetworkManagementError::MissingCode)?;
 
-    if KNOWN.contains(&code) {
+    if is_known(code) {
         Ok(())
     } else {
         Err(NetworkManagementError::UnsupportedCode)

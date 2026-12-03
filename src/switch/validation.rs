@@ -6,7 +6,8 @@
 
 use crate::{Message, SemanticError, semantic};
 
-use super::administrative::network_management::{self, NetworkManagementError};
+use super::administrative::key_management::{KeyManagementError, KeyStore};
+use super::administrative::{self, AdministrativeError};
 
 /// Límite de aprobación en centavos (50.000 = 500,00).
 pub(crate) const APPROVAL_LIMIT: u64 = 50_000;
@@ -33,27 +34,37 @@ pub(crate) enum Rejection {
     MissingNetworkCode,
     /// El campo 70 no es un código administrativo soportado.
     UnsupportedNetworkCode,
+    /// Falta un campo condicional del cambio de llaves (`53`, `120` o `123`).
+    MissingAdministrativeField(u8),
+    /// La secuencia de cambio de llaves no permite este mensaje.
+    KeySequence,
 }
 
 /// Comprueba las reglas de negocio de una petición.
 ///
 /// Primero aplica [`semantic::validate`], porque un campo con el formato
 /// correcto en el wire puede seguir siendo inválido para el perfil. Después,
-/// un `0800` se valida como gestión de red según el campo 70; el resto sólo
-/// puede ser una compra `0200`.
+/// un `0800` se valida como mensaje administrativo según el campo 70 (gestión
+/// de red o cambio de llaves); el resto sólo puede ser una compra `0200`.
+///
+/// `key_store` conserva la fase del cambio de llaves entre mensajes. Para
+/// mensajes sin secuencia se puede pasar un [`KeyStore::new`].
 ///
 /// # Errors
 ///
 /// Devuelve el primer [`Rejection`] que encuentre, en el mismo orden en que la
-/// petición se valida: semántica, MTI/código de red, campos obligatorios,
-/// código de proceso y monto.
-pub(crate) fn check(request: &Message) -> Result<(), Rejection> {
+/// petición se valida: semántica, MTI/código administrativo, campos
+/// obligatorios, código de proceso y monto.
+pub(crate) fn check_with_state(
+    request: &Message,
+    key_store: &mut KeyStore,
+) -> Result<(), Rejection> {
     // Las reglas del perfil se aplican a cualquier MTI, incluido el 0800.
     semantic::validate(request).map_err(Rejection::InvalidSemanticData)?;
 
-    // Un 0800 es gestión de red: no hay monto que autorizar.
+    // Un 0800 es administrativo: no hay monto que autorizar.
     if request.mti() == "0800" {
-        return check_network_management(request);
+        return administrative::check(request, key_store).map_err(admin_rejection);
     }
 
     // Sólo las compras 0200 entran a la lógica de autorización.
@@ -87,12 +98,16 @@ pub(crate) fn check(request: &Message) -> Result<(), Rejection> {
     Ok(())
 }
 
-/// Traduce los errores de S-70 a los motivos del switch.
-fn check_network_management(request: &Message) -> Result<(), Rejection> {
-    network_management::check(request).map_err(|error| match error {
-        NetworkManagementError::MissingCode => Rejection::MissingNetworkCode,
-        NetworkManagementError::UnsupportedCode => Rejection::UnsupportedNetworkCode,
-    })
+/// Traduce los errores administrativos a los motivos del switch.
+fn admin_rejection(error: AdministrativeError) -> Rejection {
+    match error {
+        AdministrativeError::MissingCode => Rejection::MissingNetworkCode,
+        AdministrativeError::UnsupportedCode => Rejection::UnsupportedNetworkCode,
+        AdministrativeError::Key(KeyManagementError::MissingField(field)) => {
+            Rejection::MissingAdministrativeField(field)
+        }
+        AdministrativeError::Key(KeyManagementError::Sequence) => Rejection::KeySequence,
+    }
 }
 
 fn parse_amount(value: &str) -> Option<u64> {
@@ -101,8 +116,26 @@ fn parse_amount(value: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rejection, check, parse_amount};
+    use super::{Rejection, check_with_state, parse_amount};
+    use crate::switch::KeyStore;
     use crate::{FieldSpec, Kind, Length, Message, Profile};
+
+    fn check(request: &Message) -> Result<(), Rejection> {
+        check_with_state(request, &mut KeyStore::new())
+    }
+
+    fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, code).unwrap();
+        request.set_field(53, "0001000000000000").unwrap();
+        if with_120 {
+            request.set_field(120, "CHECK1").unwrap();
+        }
+        if with_123 {
+            request.set_field(123, "020CSM(SIM/OK)         ").unwrap();
+        }
+        request
+    }
 
     fn purchase(amount: &str, code: &str) -> Message {
         let mut msg = Message::new("0200").unwrap();
@@ -149,6 +182,45 @@ mod tests {
         request.set_field(70, "999").unwrap();
 
         assert_eq!(check(&request), Err(Rejection::UnsupportedNetworkCode));
+    }
+
+    #[test]
+    fn accepts_a_change_request_with_its_conditional_fields() {
+        let request = key_message("161", false, true);
+        assert_eq!(check(&request), Ok(()));
+    }
+
+    #[test]
+    fn rejects_a_new_key_without_a_previous_request() {
+        let request = key_message("162", true, true);
+        assert_eq!(check(&request), Err(Rejection::KeySequence));
+    }
+
+    #[test]
+    fn rejects_a_key_message_missing_a_conditional_field() {
+        let request = key_message("162", false, true);
+        assert_eq!(
+            check(&request),
+            Err(Rejection::MissingAdministrativeField(120))
+        );
+    }
+
+    #[test]
+    fn key_sequence_uses_the_provided_store() {
+        let mut store = KeyStore::new();
+
+        assert_eq!(
+            check_with_state(&key_message("161", false, true), &mut store),
+            Ok(())
+        );
+        assert_eq!(
+            check_with_state(&key_message("162", true, true), &mut store),
+            Ok(())
+        );
+        assert_eq!(
+            check_with_state(&key_message("164", true, false), &mut store),
+            Ok(())
+        );
     }
 
     #[test]

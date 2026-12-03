@@ -121,6 +121,9 @@ src/
 │  ├─ mod.rs                   # DEFAULT_ADDR
 │  └─ framing.rs               # read_frame/write_frame + MAX_FRAME
 ├─ switch/
+│  ├─ administrative/
+│  │  ├─ network_management.rs # LOGON, LOGOFF y ECHO TEST (S-70 001/002/301)
+│  │  └─ key_management.rs     # cambio de llaves (S-70 161–164) + estado
 │  ├─ validation.rs            # reglas de la petición
 │  ├─ authorization.rs         # reglas puras de autorización
 │  └─ server.rs                # accept + pool + cola acotada
@@ -153,6 +156,21 @@ security  (sólo enmascarado)
   `51` fondos insuficientes.
 - Antes de autorizar, el switch valida las reglas semánticas de los campos 48,
   53, 123 y 125; si fallan, responde `39 = 30`.
+- Un `0800` es un mensaje administrativo. El campo 70 distingue gestión de red
+  (`001` LOGON, `002` LOGOFF, `301` ECHO TEST) de cambio de llaves
+  (`161`–`164`). Sin campo 70 la respuesta es `39 = 30`; un código desconocido
+  es `39 = 12`.
+- LOGON, LOGOFF y ECHO TEST no llevan MAC ni cambian el estado del switch.
+- El cambio de llaves sí tiene estado, compartido entre conexiones y workers:
+  `161` pide el cambio, `162` entrega la llave, `163` la repite y `164` la
+  verifica. Una secuencia fuera de orden responde `39 = 30` y obliga a empezar
+  de nuevo con `161`. Los cuatro mensajes exigen el campo 53; `161` exige
+  además el 123, `162` y `163` el 120 y el 123, y `164` el 120.
+- La ranura de llave son los cuatro primeros caracteres del campo 53 (tipo y
+  dirección). El `0810` devuelve los campos 53 y 120, pero no el 123.
+- `authorize` no conserva estado entre llamadas. Para mantener una secuencia
+  `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
+  servidor comparte uno internamente.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
 - `response()` usa el perfil del simulador; `response_with(&Profile)` conserva

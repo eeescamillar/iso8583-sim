@@ -11,7 +11,8 @@ use std::time::Duration;
 use crate::Message;
 use crate::framing::{read_frame, write_frame};
 
-use super::{authorize, error_response};
+use super::administrative::key_management::KeyStore;
+use super::{authorize_with_state, error_response};
 
 /// Hilos que atienden conexiones cuando no se indica otra cosa.
 pub const DEFAULT_WORKERS: usize = 4;
@@ -27,7 +28,18 @@ pub const DEFAULT_QUEUE_CAPACITY: usize = 16;
 /// siempre.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
+/// Estado de cambio de llaves compartido por todos los workers.
+///
+/// El flujo administrativo es una secuencia de mensajes: si cada worker
+/// tuviera su propio estado, un `162` podría no ver el `161` que atendió otro
+/// hilo. El mutex se sujeta sólo durante la decisión, no mientras se espera
+/// al cliente.
+type SharedKeyStore = Arc<Mutex<KeyStore>>;
+
+fn handle(
+    mut stream: TcpStream,
+    keys: &SharedKeyStore,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
     loop {
@@ -46,7 +58,11 @@ fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
         let msg = Message::decode(&frame)?;
         print!("{msg}");
 
-        let response = match authorize(&msg) {
+        let decision = {
+            let mut keys = keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            authorize_with_state(&msg, &mut keys)
+        };
+        let response = match decision {
             Ok(response) => response,
             Err(error) => {
                 eprintln!("no se pudo construir la respuesta: {error}");
@@ -78,7 +94,11 @@ fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
 /// Al apagar el servidor, las conexiones que aún esperan en la cola se
 /// descartan en vez de atenderse: no tiene sentido empezar a esperar 60 s por
 /// un cliente que ya debería haberse ido.
-fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>, stop: Arc<AtomicBool>) {
+fn worker_loop(
+    receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>,
+    stop: Arc<AtomicBool>,
+    keys: SharedKeyStore,
+) {
     loop {
         // Sólo se sujeta el mutex mientras se espera una conexión. Al soltarlo,
         // otro worker puede recoger la siguiente mientras éste atiende la suya.
@@ -96,7 +116,7 @@ fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>, stop: Arc<Atomic
                     break;
                 }
 
-                if let Err(error) = handle(stream) {
+                if let Err(error) = handle(stream, &keys) {
                     eprintln!("error al atender la conexión: {error}");
                 }
             }
@@ -244,15 +264,17 @@ fn serve_with_stop(listener: TcpListener, workers: usize, stop: Arc<AtomicBool>)
 
     let (sender, receiver) = mpsc::sync_channel::<TcpStream>(DEFAULT_QUEUE_CAPACITY);
     let receiver = Arc::new(Mutex::new(receiver));
+    let keys: SharedKeyStore = Arc::new(Mutex::new(KeyStore::new()));
 
     let mut handles = Vec::with_capacity(workers);
     for index in 0..workers {
         let receiver = Arc::clone(&receiver);
         let worker_stop = Arc::clone(&stop);
+        let worker_keys = Arc::clone(&keys);
         handles.push(
             thread::Builder::new()
                 .name(format!("switch-worker-{index}"))
-                .spawn(move || worker_loop(receiver, worker_stop))?,
+                .spawn(move || worker_loop(receiver, worker_stop, worker_keys))?,
         );
     }
 
@@ -340,10 +362,11 @@ mod tests {
 
         let receiver = Arc::new(Mutex::new(receiver));
         let stop = Arc::new(AtomicBool::new(true));
+        let keys: SharedKeyStore = Arc::new(Mutex::new(KeyStore::new()));
         let (done_sender, done_receiver) = mpsc::channel();
 
         let worker = thread::spawn(move || {
-            worker_loop(receiver, stop);
+            worker_loop(receiver, stop, keys);
             done_sender.send(()).unwrap();
         });
 

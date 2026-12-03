@@ -2,12 +2,22 @@
 
 use crate::{Message, MessageError, ResponseCode};
 
+use super::administrative::key_management::KeyStore;
 use super::validation::{self, Rejection};
 
-/// Decide la respuesta de un mensaje.
+/// Campos administrativos que se devuelven en el `0810` para que el cliente
+/// pueda correlacionar la respuesta. El 123 (CSM) no se copia: contiene el
+/// material del cambio de llaves.
+const ADMIN_ECHO_FIELDS: &[u8] = &[53, 120];
+
+/// Decide la respuesta de un mensaje sin conservar estado administrativo.
 ///
 /// Las reglas de negocio viven en el módulo de validación del switch; aquí
 /// sólo se elige el código 39 que corresponde y se construye la respuesta.
+///
+/// Para el flujo de cambio de llaves (`161–164`) usa
+/// [`authorize_with_state`]: esta función crea un [`KeyStore`] vacío y no puede
+/// recordar la secuencia entre mensajes.
 ///
 /// # Errors
 ///
@@ -15,13 +25,49 @@ use super::validation::{self, Rejection};
 /// ejemplo, si el mensaje ya era una respuesta o un campo de eco no encaja con
 /// el perfil). Un rechazo de negocio no es un error: vuelve con su código 39.
 pub fn authorize(request: &Message) -> Result<Message, MessageError> {
+    let mut key_store = KeyStore::new();
+    authorize_with_state(request, &mut key_store)
+}
+
+/// Como [`authorize`], pero conserva el estado del cambio de llaves.
+///
+/// El servidor comparte un [`KeyStore`] entre todos los workers y conexiones,
+/// así que una secuencia `161 → 162 → 164` funciona aunque cada mensaje lo
+/// atienda un hilo distinto.
+///
+/// # Errors
+///
+/// Las mismas que [`authorize`].
+pub fn authorize_with_state(
+    request: &Message,
+    key_store: &mut KeyStore,
+) -> Result<Message, MessageError> {
     let mut response = request.response()?;
-    let code = match validation::check(request) {
+    let code = match validation::check_with_state(request, key_store) {
         Ok(()) => ResponseCode::Approved,
         Err(rejection) => rejection_code(&rejection),
     };
     response.set_response_code(code)?;
+    echo_administrative_fields(request, &mut response)?;
     Ok(response)
+}
+
+/// Copia los campos administrativos que sí pueden volver en el `0810`.
+fn echo_administrative_fields(
+    request: &Message,
+    response: &mut Message,
+) -> Result<(), MessageError> {
+    if request.mti() != "0800" {
+        return Ok(());
+    }
+
+    for field in ADMIN_ECHO_FIELDS {
+        if let Some(value) = request.field(*field) {
+            response.set_wire_field(*field, value)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Código 39 que corresponde a cada motivo de rechazo.
@@ -35,6 +81,12 @@ fn rejection_code(rejection: &Rejection) -> ResponseCode {
         Rejection::AmountOverLimit => ResponseCode::InsufficientFunds,
         Rejection::MissingNetworkCode => ResponseCode::FormatError,
         Rejection::UnsupportedNetworkCode => ResponseCode::InvalidTransaction,
+        // Todavía no se usan los estados 196–199: la documentación no confirma
+        // que sean códigos de P-39. Hasta entonces, un problema de secuencia es
+        // un error de formato.
+        Rejection::MissingAdministrativeField(_) | Rejection::KeySequence => {
+            ResponseCode::FormatError
+        }
     }
 }
 
@@ -47,7 +99,8 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 
 #[cfg(test)]
 mod tests {
-    use super::{Rejection, authorize, error_response, rejection_code};
+    use super::{Rejection, authorize, authorize_with_state, error_response, rejection_code};
+    use crate::switch::KeyStore;
     use crate::{Message, ResponseCode, SemanticError};
 
     fn purchase(amount: &str, code: &str) -> Message {
@@ -57,6 +110,19 @@ mod tests {
         msg.set_field(11, "000001").unwrap();
         msg.set_field(41, "TERM0001").unwrap();
         msg
+    }
+
+    fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, code).unwrap();
+        request.set_field(53, "0001000000000000").unwrap();
+        if with_120 {
+            request.set_field(120, "CHECK1").unwrap();
+        }
+        if with_123 {
+            request.set_field(123, "020CSM(SIM/OK)         ").unwrap();
+        }
+        request
     }
 
     #[test]
@@ -128,6 +194,14 @@ mod tests {
             rejection_code(&Rejection::UnsupportedNetworkCode),
             ResponseCode::InvalidTransaction
         );
+        assert_eq!(
+            rejection_code(&Rejection::MissingAdministrativeField(120)),
+            ResponseCode::FormatError
+        );
+        assert_eq!(
+            rejection_code(&Rejection::KeySequence),
+            ResponseCode::FormatError
+        );
     }
 
     #[test]
@@ -183,6 +257,47 @@ mod tests {
         assert_eq!(response.mti(), "0810");
         assert_eq!(response.field(70), Some("999"));
         assert_eq!(response.field(39), Some("12"));
+    }
+
+    #[test]
+    fn authorizes_the_key_rotation_sequence() {
+        let mut store = KeyStore::new();
+
+        for request in [
+            key_message("161", false, true),
+            key_message("162", true, true),
+            key_message("163", true, true),
+            key_message("164", true, false),
+        ] {
+            let response = authorize_with_state(&request, &mut store).unwrap();
+            assert_eq!(response.mti(), "0810");
+            assert_eq!(
+                response.field(39),
+                Some("00"),
+                "S-70 = {}",
+                request.field(70).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_an_out_of_sequence_key_message() {
+        let mut store = KeyStore::new();
+        let response = authorize_with_state(&key_message("162", true, true), &mut store).unwrap();
+
+        assert_eq!(response.mti(), "0810");
+        assert_eq!(response.field(39), Some("30"));
+    }
+
+    #[test]
+    fn key_response_echoes_slot_and_check_data() {
+        let mut store = KeyStore::new();
+        authorize_with_state(&key_message("161", false, true), &mut store).unwrap();
+
+        let response = authorize_with_state(&key_message("162", true, true), &mut store).unwrap();
+        assert_eq!(response.field(53), Some("0001000000000000"));
+        assert_eq!(response.field(120), Some("CHECK1"));
+        assert_eq!(response.field(123), None);
     }
 
     #[test]
