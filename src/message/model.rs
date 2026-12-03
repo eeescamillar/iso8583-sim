@@ -219,12 +219,30 @@ impl Message {
         &self,
         lookup: impl Fn(u8) -> Option<FieldSpec>,
     ) -> Result<Vec<u8>, MessageError> {
+        self.encode_with_lookup_excluding(lookup, &[])
+    }
+
+    /// Codifica el mensaje omitiendo los valores de `excluded`, pero mantiene
+    /// sus bits en el bitmap. Es lo que necesita el MAC: el bitmap forma parte
+    /// de lo autenticado, aunque el valor del campo MAC no.
+    pub(crate) fn encode_without_fields(&self, excluded: &[u8]) -> Result<Vec<u8>, MessageError> {
+        self.encode_with_lookup_excluding(spec, excluded)
+    }
+
+    fn encode_with_lookup_excluding(
+        &self,
+        lookup: impl Fn(u8) -> Option<FieldSpec>,
+        excluded: &[u8],
+    ) -> Result<Vec<u8>, MessageError> {
         let mut bytes = self.mti.as_bytes().to_vec();
 
         let bitmap = encode_bitmap(self.fields.keys().copied())?;
         bytes.extend(bitmap);
 
         for (&field, value) in &self.fields {
+            if excluded.contains(&field) {
+                continue;
+            }
             let spec = lookup(field).ok_or(MessageError::UnknownField(field))?;
             bytes.extend(encode_field(spec, value));
         }
@@ -373,6 +391,22 @@ mod tests {
             msg.fields().collect::<Vec<_>>(),
             vec![(3, "000000"), (11, "000001")]
         );
+    }
+
+    #[test]
+    fn encode_without_fields_keeps_the_bitmap() {
+        let mut msg = Message::new("0800").unwrap();
+        msg.set_field(3, "000000").unwrap();
+        msg.set_field(64, "A1B2C3D4E5F60718").unwrap();
+
+        let full = msg.encode().unwrap();
+        let without_mac = msg.encode_without_fields(&[64]).unwrap();
+
+        // MTI (4) + bitmap (8) no cambian; solo desaparecen los 16 caracteres
+        // del valor del campo 64.
+        assert_eq!(&full[..12], &without_mac[..12]);
+        assert_eq!(without_mac.len(), full.len() - 16);
+        assert_eq!(&without_mac[12..], b"000000");
     }
 
     #[test]

@@ -1,5 +1,11 @@
-//! Utilidades de seguridad: enmascarado de datos sensibles.
+//! Utilidades de seguridad: enmascarado, llaves de prueba, MAC y HSM simulado.
 
+mod key_management;
+mod mac;
 mod masking;
+mod simulated_hsm;
 
+pub use key_management::{TEST_KEY_LEN, TestKey, TestKeyStore};
+pub use mac::{MAC_FIELD_LEN, MAC_LEN, Mac, compute_mac};
 pub use masking::mask_field;
+pub use simulated_hsm::{HsmError, MacField, SimulatedHsm};

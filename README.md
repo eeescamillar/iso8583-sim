@@ -11,6 +11,8 @@ producción; está pensado para aprender y para probar integraciones con datos
   el bitmap o en el prefijo de longitud.
 - MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
 - Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
+- HSM simulado con llaves fijas de prueba y MAC didáctico de 32 bits (no es
+  DES ni ANSI X9.9), con verificación por recálculo.
 - Switch TCP con framing `[u16 big-endian][mensaje]`, pool de workers y cola
   acotada (`DEFAULT_QUEUE_CAPACITY = 16`).
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
@@ -116,7 +118,11 @@ src/
 │  ├─ mti.rs                   # Mti validado ([u8; 4])
 │  ├─ response.rs              # construcción de respuestas
 │  └─ response_code.rs         # ResponseCode del campo 39
-├─ security/masking.rs         # SAFE_FIELDS + mask_field
+├─ security/
+│  ├─ masking.rs               # SAFE_FIELDS + mask_field
+│  ├─ mac.rs                   # MAC didáctico + formato de P-64/S-128
+│  ├─ key_management.rs        # llaves fijas de prueba
+│  └─ simulated_hsm.rs         # calcular/verificar MAC sobre un mensaje
 ├─ semantic/mod.rs             # reglas de perfil (48/53/123/125)
 ├─ transport/
 │  ├─ mod.rs                   # DEFAULT_ADDR
@@ -142,7 +148,7 @@ field ← codec ← message ← switch
                  semantic
 
 transport (framing no sabe nada de ISO)
-security  (sólo enmascarado)
+security  (enmascarado + MAC/HSM; no conoce el switch)
 ```
 
 ## Contrato del wire
@@ -178,6 +184,14 @@ security  (sólo enmascarado)
 - `authorize` no conserva estado entre llamadas. Para mantener una secuencia
   `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
   servidor comparte uno internamente.
+- El MAC viaja en P-64 o S-128 como 16 caracteres hexadecimales: 8 del MAC y 8
+  ceros de relleno. `SimulatedHsm::authenticate` elige el campo de forma
+  explícita, calcula sobre el MTI, el bitmap y los demás campos, y excluye el
+  valor del propio P-64/S-128. `SimulatedHsm::verify` recalcula y compara; no
+  basta con comprobar que el campo tenga 16 caracteres.
+- El switch todavía no exige MAC en el flujo financiero ni en `161`–`164`: el
+  HSM está disponible como módulo y sus pruebas demuestran aceptación con MAC
+  válido y rechazo si cambia un campo, el MAC o la llave.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
 - `response()` usa el perfil del simulador; `response_with(&Profile)` conserva
@@ -217,6 +231,14 @@ Ese enmascarado es sólo de presentación: `Message::field(35)` devuelve el valo
 real y `mask_field` no cifra ni impide el acceso. Los logs deben imprimir el
 mensaje completo o pasar cada valor por `mask_field`.
 
+El HSM de `security` es igualmente simulado. Sus llaves son constantes del
+código (`SIMKEY01` por defecto), no hay hardware seguro, no hay gestión real de
+secretos y el cifrado de bloque es un Feistel didáctico, no DES. El MAC de 32
+bits imita la forma de un CBC-MAC y se representa como P-64/S-128, pero no es
+compatible con ANSI X9.9 ni con una red real. La comparación es por igualdad
+normal, no en tiempo constante. No uses este material ni este MAC para proteger
+transacciones reales.
+
 ## Limitaciones conocidas
 
 - El pool es fijo (`DEFAULT_WORKERS = 4`) y la cola de conexiones está acotada
@@ -226,6 +248,8 @@ mensaje completo o pasar cada valor por `mask_field`.
   puede retrasarlo hasta el timeout de lectura de 60 s. Las conexiones que aún
   están en la cola se descartan al apagar.
 - Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
+  El HSM usa llaves fijas y un Feistel didáctico; el switch todavía no integra
+  la validación de MAC en el flujo de autorización.
 
 ## Licencia
 

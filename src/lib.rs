@@ -9,13 +9,13 @@ mod codec;
 mod error;
 mod field;
 mod message;
-mod security;
+pub mod security;
 mod transport;
 
 pub use error::{DecodeError, MessageError, ProfileError, SemanticError};
 pub use field::{FieldSpec, Kind, Length, Profile, spec};
 pub use message::{Message, Mti, ResponseCode};
-pub use security::mask_field;
+pub use security::{HsmError, Mac, MacField, SimulatedHsm, TestKey, TestKeyStore, mask_field};
 pub use transport::{DEFAULT_ADDR, framing};
 
 pub mod semantic;
