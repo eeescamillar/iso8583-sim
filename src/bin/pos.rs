@@ -49,6 +49,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "el switch cerró sin responder"))?;
     let response = Message::decode(&response_bytes)?;
 
+    // La respuesta a una compra firmada también debe venir firmada.
+    let mac_field = MacField::for_message(&response);
+    if !SimulatedHsm::default().verify_in(&response, mac_field)? {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "el MAC de la respuesta no es válido",
+        )
+        .into());
+    }
+
     print!("{response}");
 
     Ok(())

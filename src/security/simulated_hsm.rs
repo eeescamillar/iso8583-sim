@@ -99,8 +99,8 @@ impl SimulatedHsm {
     ///
     /// # Errors
     ///
-    /// Devuelve [`HsmError::Message`] si el mensaje no se puede codificar.
-    pub fn compute(&self, message: &Message) -> Result<Mac, HsmError> {
+    /// Devuelve [`MessageError`] si el mensaje no se puede codificar.
+    pub fn compute(&self, message: &Message) -> Result<Mac, MessageError> {
         let data = message.encode_without_fields(&[PRIMARY_FIELD, SECONDARY_FIELD])?;
         Ok(compute_mac(self.keys.mac().as_bytes(), &data))
     }
@@ -119,6 +119,15 @@ impl SimulatedHsm {
             return Err(HsmError::AmbiguousMac);
         }
 
+        Ok(self.sign(message, field)?)
+    }
+
+    /// Rellena el campo MAC con ceros, calcula el MAC y lo escribe.
+    ///
+    /// A diferencia de [`authenticate`](Self::authenticate), no comprueba el
+    /// otro campo MAC. El switch la usa para firmar una respuesta que acaba de
+    /// construir y que, por diseño, no trae ningún MAC.
+    pub(crate) fn sign(&self, message: &mut Message, field: MacField) -> Result<Mac, MessageError> {
         message.set_field(field.number(), ZERO_MAC_FIELD)?;
         let mac = self.compute(message)?;
         message.set_field(field.number(), &mac.to_field_value())?;

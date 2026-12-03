@@ -197,9 +197,10 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   alterado, el switch responde `39 = 30` antes de evaluar el monto. El POS firma
   su petición con el HSM por defecto. Los `161`–`164` verifican el MAC si viene,
   pero todavía no lo exigen; la condición exacta de ese flujo está pendiente.
-- Las respuestas `0210`/`0810` aún no se firman: el switch valida el MAC de la
-  petición, pero el cliente no puede autenticar la respuesta. Es el siguiente
-  hueco de seguridad, no una propiedad ya resuelta.
+- Si la petición venía con un MAC válido, el switch firma la respuesta
+  `0210`/`0810` con la misma llave y el campo que corresponda a la cobertura de
+  la respuesta. El POS verifica ese MAC antes de mostrar el resultado. Si el MAC
+  de la petición era inválido, la respuesta de error sale sin MAC.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
 - `response()` usa el perfil del simulador; `response_with(&Profile)` conserva
@@ -244,7 +245,9 @@ código (`SIMKEY01` por defecto), no hay hardware seguro, no hay gestión real d
 secretos y el cifrado de bloque es un Feistel didáctico, no DES. El MAC de 32
 bits imita la forma de un CBC-MAC y se representa como P-64/S-128, pero no es
 compatible con ANSI X9.9 ni con una red real. La comparación es por igualdad
-normal, no en tiempo constante. No uses este material ni este MAC para proteger
+normal, no en tiempo constante. El POS y el switch comparten la misma llave
+fija, así que la firma de respuestas demuestra el flujo, no una autenticación
+real entre entidades. No uses este material ni este MAC para proteger
 transacciones reales.
 
 ## Limitaciones conocidas
@@ -256,8 +259,9 @@ transacciones reales.
   puede retrasarlo hasta el timeout de lectura de 60 s. Las conexiones que aún
   están en la cola se descartan al apagar.
 - Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
-  El HSM usa llaves fijas y un Feistel didáctico. El switch ya valida el MAC de
-  las compras, pero no firma las respuestas y todavía no hay DES/X9.9.
+  El HSM usa llaves fijas y un Feistel didáctico. El switch valida el MAC de las
+  compras y firma las respuestas de peticiones autenticadas, pero todavía no hay
+  DES/X9.9.
 
 ## Licencia
 

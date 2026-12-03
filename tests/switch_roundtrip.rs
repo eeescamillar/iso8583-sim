@@ -52,9 +52,22 @@ fn approves_a_purchase_end_to_end() {
 }
 
 #[test]
+fn signs_the_purchase_response_end_to_end() {
+    let request = signed(purchase("000000010000", "000008"));
+    let response = send(&request).expect("el switch debería responder");
+
+    let field = MacField::for_message(&response);
+    assert!(response.field(field.number()).is_some());
+    assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
+}
+
+#[test]
 fn declines_over_the_limit_end_to_end() {
     let response = roundtrip("000000060000", "000002");
     assert_eq!(response.field(39), Some("51"));
+
+    let field = MacField::for_message(&response);
+    assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
 }
 
 #[test]

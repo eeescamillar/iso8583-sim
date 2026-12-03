@@ -1,9 +1,10 @@
 //! Decisión de autorización: traduce el resultado de las reglas a un código.
 
+use crate::security::{MacField, SimulatedHsm};
 use crate::{Message, MessageError, ResponseCode};
 
 use super::administrative::key_management::KeyStore;
-use super::validation::{self, Rejection};
+use super::validation::{self, MacRule, Rejection};
 
 /// Campos administrativos que se devuelven en el `0810` para que el cliente
 /// pueda correlacionar la respuesta. El 123 (CSM) no se copia: contiene el
@@ -42,6 +43,7 @@ pub fn authorize_with_state(
     request: &Message,
     key_store: &mut KeyStore,
 ) -> Result<Message, MessageError> {
+    let sign_response = authenticated_mac(request);
     let mut response = request.response()?;
     let code = match validation::check_with_state(request, key_store) {
         Ok(()) => ResponseCode::Approved,
@@ -49,7 +51,35 @@ pub fn authorize_with_state(
     };
     response.set_response_code(code)?;
     echo_administrative_fields(request, &mut response)?;
+
+    if sign_response.is_some() {
+        let field = MacField::for_message(&response);
+        SimulatedHsm::default().sign(&mut response, field)?;
+    }
+
     Ok(response)
+}
+
+/// Campo del MAC de la petición, pero sólo si está presente y es válido.
+///
+/// La respuesta se firma únicamente si la petición venía autenticada. No se
+/// firma una respuesta a un MAC ausente, inválido o prohibido.
+fn authenticated_mac(request: &Message) -> Option<MacField> {
+    if validation::mac_rule(request) == MacRule::Forbidden {
+        return None;
+    }
+
+    let has_mac = request.field(64).is_some() || request.field(128).is_some();
+    if !has_mac {
+        return None;
+    }
+
+    let field = MacField::for_message(request);
+    SimulatedHsm::default()
+        .verify_in(request, field)
+        .ok()
+        .filter(|valid| *valid)
+        .map(|_| field)
 }
 
 /// Copia los campos administrativos que sí pueden volver en el `0810`.
@@ -149,6 +179,54 @@ mod tests {
     fn declines_over_the_limit() {
         let response = authorize(&signed(purchase("000000060000", "000000"))).unwrap();
         assert_eq!(response.field(39), Some("51"));
+    }
+
+    #[test]
+    fn signs_the_response_when_the_request_has_a_valid_mac() {
+        let request = signed(purchase("000000010000", "000000"));
+        let response = authorize(&request).unwrap();
+
+        assert_eq!(response.field(39), Some("00"));
+        assert!(response.field(64).is_some());
+        assert!(response.field(128).is_none());
+
+        let field = MacField::for_message(&response);
+        assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
+    }
+
+    #[test]
+    fn signs_a_declined_response() {
+        let request = signed(purchase("000000060000", "000000"));
+        let response = authorize(&request).unwrap();
+
+        assert_eq!(response.field(39), Some("51"));
+        let field = MacField::for_message(&response);
+        assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
+    }
+
+    #[test]
+    fn does_not_sign_a_response_to_an_invalid_mac() {
+        let mut request = signed(purchase("000000010000", "000000"));
+        request.set_field(4, "000000020000").unwrap();
+
+        let response = authorize(&request).unwrap();
+
+        assert_eq!(response.field(39), Some("30"));
+        assert!(response.field(64).is_none());
+        assert!(response.field(128).is_none());
+    }
+
+    #[test]
+    fn signs_a_key_response_in_the_secondary_field() {
+        let request = signed(key_message("161", false, true));
+        let response = authorize(&request).unwrap();
+
+        assert_eq!(response.field(39), Some("00"));
+        assert!(response.field(64).is_none());
+        assert!(response.field(128).is_some());
+
+        let field = MacField::for_message(&response);
+        assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
     }
 
     #[test]
