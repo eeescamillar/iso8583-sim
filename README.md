@@ -17,7 +17,8 @@ producción; está pensado para aprender y para probar integraciones con datos
   forma ordenada.
 - POS síncrono con `--amount`, `--stan` y `--addr`.
 - Reglas semánticas para los campos 48, 53, 123 y 125 del perfil de simulación
-  (no son reglas universales de ISO 8583).
+  (no son reglas universales de ISO 8583). El campo 123 se interpreta siempre
+  como CSM de Network Management.
 - Pruebas de propiedad con `proptest`: codec, framing, masking y robustez del
   decoder ante bytes arbitrarios.
 
@@ -156,6 +157,12 @@ security  (sólo enmascarado)
   `51` fondos insuficientes.
 - Antes de autorizar, el switch valida las reglas semánticas de los campos 48,
   53, 123 y 125; si fallan, responde `39 = 30`.
+- El campo 123 es, en este perfil y para cualquier MTI, un Cryptographic
+  Service Message (CSM) de BASE24 Network Management: `ANS LllVar(553)`,
+  prefijo físico de tres posiciones y contenido `CSM(...)` no vacío. No se usa
+  la definición Invoice Data de BASE24-POS. La validación no interpreta los
+  componentes internos (`MCL/`, `KSM/`, `KD/`, `CTP/`…) ni comprueba
+  criptografía.
 - Un `0800` es un mensaje administrativo. El campo 70 distingue gestión de red
   (`001` LOGON, `002` LOGOFF, `301` ECHO TEST) de cambio de llaves
   (`161`–`164`). Sin campo 70 la respuesta es `39 = 30`; un código desconocido

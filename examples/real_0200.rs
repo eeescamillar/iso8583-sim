@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     msg.set_field(60, "PRUEBA0000000001")?; // datos terminal
     let field61 = format!("{}{}", " ".repeat(8), "0".repeat(11));
     msg.set_field(61, &field61)?; // campo privado en blanco en un 0200
-    msg.set_field(123, "PRUEBA SINTETICA")?; // invoice data
+    msg.set_field(123, "CSM(SIM/0200)")?; // CSM sintético, sin criptografía
     msg.set_field(124, "001001001")?; // batch/shift
     msg.set_field(128, "A1B2C3D4E5F60718")?; // MAC sintética
 

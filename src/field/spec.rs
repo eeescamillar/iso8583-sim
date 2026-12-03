@@ -38,7 +38,7 @@ pub(crate) const SIMULATOR_FIELDS: &[(u8, FieldSpec)] = &[
     (95, FieldSpec::new(Kind::N, Length::Fixed(42))), // montos de reemplazo
     (100, FieldSpec::new(Kind::N, Length::LlVar(11))), // institución receptora
     (120, FieldSpec::new(Kind::ANS, Length::LllVar(6))), // gestión de llaves
-    (123, FieldSpec::new(Kind::ANS, Length::LllVar(168))), // invoice/settlement
+    (123, FieldSpec::new(Kind::ANS, Length::LllVar(553))), // CSM de Network Management
     (124, FieldSpec::new(Kind::ANS, Length::LllVar(9))), // batch/shift
     (125, FieldSpec::new(Kind::ANS, Length::LllVar(267))), // settlement
     (126, FieldSpec::new(Kind::ANS, Length::LllVar(998))), // datos privados

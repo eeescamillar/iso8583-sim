@@ -78,7 +78,7 @@ mod tests {
         let mut store = KeyStore::new();
         let mut request = message("161");
         request.set_field(53, "0001000000000000").unwrap();
-        request.set_field(123, "020CSM(SIM/OK)         ").unwrap();
+        request.set_field(123, "CSM(SIM/OK)").unwrap();
 
         assert_eq!(check(&request, &mut store), Ok(()));
     }
@@ -89,7 +89,7 @@ mod tests {
         let mut request = message("162");
         request.set_field(53, "0001000000000000").unwrap();
         request.set_field(120, "CHECK1").unwrap();
-        request.set_field(123, "020CSM(SIM/OK)         ").unwrap();
+        request.set_field(123, "CSM(SIM/OK)").unwrap();
 
         assert_eq!(
             check(&request, &mut store),

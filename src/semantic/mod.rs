@@ -22,7 +22,7 @@ pub fn validate(msg: &Message) -> Result<(), SemanticError> {
         validate_53(value)?;
     }
     if let Some(value) = msg.field(123) {
-        validate_123(msg, value)?;
+        validate_123(value)?;
     }
     Ok(())
 }
@@ -118,32 +118,23 @@ fn validate_53(value: &str) -> Result<(), SemanticError> {
     Ok(())
 }
 
-const INVOICE_INNER_LENGTH: &str = "020";
+/// En este perfil, el campo 123 es siempre un Cryptographic Service Message
+/// (CSM) de BASE24 Network Management, para cualquier MTI. No usamos la
+/// definición de Invoice Data de BASE24-POS: ese otro producto da al 123 un
+/// significado distinto y queda fuera de este simulador.
+///
+/// Aquí sólo se comprueba la estructura externa `CSM(...)`. No se interpretan
+/// los componentes `MCL/`, `KSM/`, `ORG/`, `KD/` o `CTP/`, ni se valida
+/// criptografía: un valor como `CSM(SIM/OK)` es un fixture sintético, no una
+/// prueba de que el CSM sea criptográficamente válido.
+fn validate_123(value: &str) -> Result<(), SemanticError> {
+    let payload = value
+        .strip_prefix("CSM(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or_else(|| invalid(123, "el CSM debe tener la forma CSM(...)"))?;
 
-/// El perfil usa un único formato de 23 posiciones para el 123:
-/// 3 de longitud interna y 20 de contenido. En 0800/0810 el contenido
-/// se interpreta como un CSM simulado; en el resto, como número de factura.
-fn validate_123(msg: &Message, value: &str) -> Result<(), SemanticError> {
-    if value.len() != 23 {
-        return Err(invalid(123, "la longitud debe ser 23"));
-    }
-    if &value[0..3] != INVOICE_INNER_LENGTH {
-        return Err(invalid(123, "la longitud interna debe ser 020"));
-    }
-
-    let payload = &value[3..23];
-    if !left_justified_non_blank(payload) {
-        return Err(invalid(
-            123,
-            "el payload debe ir a la izquierda y no estar vacío",
-        ));
-    }
-
-    if msg.mti() == "0800" || msg.mti() == "0810" {
-        let csm = payload.trim_end();
-        if !csm.starts_with("CSM(") || !csm.ends_with(')') {
-            return Err(invalid(123, "el CSM debe tener la forma CSM(...)"));
-        }
+    if payload.trim().is_empty() {
+        return Err(invalid(123, "el CSM no puede tener el contenido vacío"));
     }
 
     Ok(())
@@ -260,33 +251,40 @@ mod tests {
         msg
     }
 
-    #[test]
-    fn accepts_valid_invoice_data() {
-        let msg = msg_with_123("0200", "02000000033140000003314");
-        assert_eq!(validate(&msg), Ok(()));
+    /// CSM sintético de longitud exacta, sin significado criptográfico.
+    fn synthetic_csm(len: usize) -> String {
+        assert!(len >= 6);
+        format!("CSM({})", "X".repeat(len - 5))
     }
 
     #[test]
-    fn accepts_valid_csm_data() {
-        let msg = msg_with_123("0800", "020CSM(SIM/OK)         ");
-        assert_eq!(validate(&msg), Ok(()));
+    fn accepts_a_csm_for_any_mti() {
+        for mti in ["0200", "0800"] {
+            let msg = msg_with_123(mti, "CSM(SIM/OK)");
+            assert_eq!(validate(&msg), Ok(()), "MTI {mti}");
+        }
     }
 
     #[test]
-    fn rejects_invoice_with_wrong_inner_length() {
-        let msg = msg_with_123("0200", "02100000033140000003314");
-        assert!(validate(&msg).is_err());
+    fn accepts_csm_up_to_the_profile_maximum() {
+        for len in [20, 150, 553] {
+            let csm = synthetic_csm(len);
+            let msg = msg_with_123("0800", &csm);
+            assert_eq!(validate(&msg), Ok(()), "longitud {len}");
+        }
     }
 
     #[test]
-    fn rejects_csm_without_csm_prefix() {
-        let msg = msg_with_123("0800", "020NOTACSMMESSAGE      ");
-        assert!(validate(&msg).is_err());
-    }
-
-    #[test]
-    fn rejects_123_with_wrong_total_length() {
-        let msg = msg_with_123("0200", "020123");
-        assert!(validate(&msg).is_err());
+    fn rejects_content_that_is_not_a_csm() {
+        for value in [
+            "020CSM(SIM/OK)",
+            "NOTACSMMESSAGE",
+            "CSM(SIM/OK",
+            "CSM()",
+            "CSM(   )",
+        ] {
+            let msg = msg_with_123("0800", value);
+            assert!(validate(&msg).is_err(), "{value}");
+        }
     }
 }

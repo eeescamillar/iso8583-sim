@@ -132,7 +132,7 @@ mod tests {
             request.set_field(120, "CHECK1").unwrap();
         }
         if with_123 {
-            request.set_field(123, "020CSM(SIM/OK)         ").unwrap();
+            request.set_field(123, "CSM(SIM/OK)").unwrap();
         }
         request
     }
@@ -307,7 +307,7 @@ mod tests {
         // privados siguen teniendo reglas de perfil.
         let mut request = Message::new("0800").unwrap();
         request.set_field(70, "001").unwrap();
-        request.set_field(123, "020NOTACSMMESSAGE      ").unwrap();
+        request.set_field(123, "NOTACSMMESSAGE").unwrap();
 
         assert!(matches!(
             check(&request),

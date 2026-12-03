@@ -63,3 +63,65 @@ pub(crate) fn decode_field(
 
     Ok((value, end))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{Message, MessageError};
+
+    /// CSM sintético de longitud exacta, sin significado criptográfico.
+    fn synthetic_csm(len: usize) -> String {
+        assert!(len >= 6);
+        format!("CSM({})", "X".repeat(len - 5))
+    }
+
+    fn encoded_field_123(content: &str) -> Vec<u8> {
+        let mut msg = Message::new("0800").unwrap();
+        msg.set_field(123, content).unwrap();
+        msg.encode().unwrap()
+    }
+
+    #[test]
+    fn lll_prefix_is_not_part_of_field_123() {
+        for len in [20, 150, 553] {
+            let content = synthetic_csm(len);
+            let bytes = encoded_field_123(&content);
+            let prefix = format!("{len:03}");
+
+            // MTI (4) + bitmap primario y secundario (16) + prefijo LLL (3).
+            assert_eq!(&bytes[20..23], prefix.as_bytes());
+            assert_eq!(&bytes[23..], content.as_bytes());
+
+            let decoded = Message::decode(&bytes).unwrap();
+            assert_eq!(decoded.field(123), Some(content.as_str()));
+            assert!(!decoded.field(123).unwrap().starts_with(&prefix));
+        }
+    }
+
+    #[test]
+    fn field_123_rejects_content_above_553() {
+        let content = synthetic_csm(554);
+        let mut msg = Message::new("0800").unwrap();
+
+        assert!(matches!(
+            msg.set_field(123, &content),
+            Err(MessageError::InvalidLength {
+                field: 123,
+                max: 553,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn decoder_does_not_strip_prefix_like_text_inside_field_123() {
+        // El `020` forma parte del contenido sintético. El codec sólo debe
+        // retirar el prefijo físico que él mismo escribió (`014`).
+        let content = "020CSM(SIM/OK)";
+        let bytes = encoded_field_123(content);
+        let prefix = format!("{:03}", content.len());
+
+        assert_eq!(&bytes[20..23], prefix.as_bytes());
+        let decoded = Message::decode(&bytes).unwrap();
+        assert_eq!(decoded.field(123), Some(content));
+    }
+}

@@ -106,7 +106,7 @@ fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
         request.set_field(120, "CHECK1").unwrap();
     }
     if with_123 {
-        request.set_field(123, "020CSM(SIM/OK)         ").unwrap();
+        request.set_field(123, "CSM(SIM/OK)").unwrap();
     }
     request
 }
