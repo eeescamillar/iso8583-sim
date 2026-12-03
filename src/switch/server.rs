@@ -90,6 +90,25 @@ fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>) {
     }
 }
 
+/// Espera a todos los workers y reporta si cualquiera paniqueó.
+///
+/// Se espera a todos aunque el primero falle: así el switch no deja hilos
+/// colgados y el llamador recibe un único error representativo.
+fn join_workers(handles: Vec<JoinHandle<()>>) -> io::Result<()> {
+    let mut panicked = false;
+    for handle in handles {
+        if handle.join().is_err() {
+            panicked = true;
+        }
+    }
+
+    if panicked {
+        Err(io::Error::other("un worker del switch paniqueó"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Atiende conexiones para siempre con [`DEFAULT_WORKERS`] hilos.
 ///
 /// # Errors
@@ -107,8 +126,9 @@ pub fn serve(listener: TcpListener) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0` y propaga los
-/// errores al crear o unir los hilos.
+/// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0`, propaga los
+/// errores al crear o unir los hilos y devuelve un error si algún worker
+/// paniquea.
 pub fn serve_with_workers(listener: TcpListener, workers: usize) -> io::Result<()> {
     serve_with_stop(listener, workers, Arc::new(AtomicBool::new(false)))
 }
@@ -243,12 +263,48 @@ fn serve_with_stop(listener: TcpListener, workers: usize, stop: Arc<AtomicBool>)
 
     // Cerrar el canal hace que los workers salgan de `recv` y terminen.
     drop(sender);
-    for handle in handles {
-        match handle.join() {
-            Ok(()) => {}
-            Err(_) => eprintln!("un worker del switch paniqueó"),
-        }
+    join_workers(handles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn join_workers_is_ok_when_every_worker_finishes() {
+        let handles = vec![thread::spawn(|| {}), thread::spawn(|| {})];
+
+        assert!(join_workers(handles).is_ok());
     }
 
-    Ok(())
+    #[test]
+    fn join_workers_reports_a_panic() {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let worker_finished = Arc::clone(&finished);
+        let good = thread::spawn(move || {
+            worker_finished.fetch_add(1, Ordering::SeqCst);
+        });
+        let bad = thread::spawn(|| panic!("fallo sintético"));
+
+        let error = join_workers(vec![bad, good]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn join_workers_waits_for_the_remaining_workers() {
+        let (sender, receiver) = mpsc::channel();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let worker_finished = Arc::clone(&finished);
+        let good = thread::spawn(move || {
+            let _ = receiver.recv();
+            worker_finished.fetch_add(1, Ordering::SeqCst);
+        });
+        let bad = thread::spawn(|| panic!("fallo sintético"));
+
+        sender.send(()).unwrap();
+        assert!(join_workers(vec![bad, good]).is_err());
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
 }
