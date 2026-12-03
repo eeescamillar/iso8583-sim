@@ -33,6 +33,8 @@ fn rejection_code(rejection: &Rejection) -> ResponseCode {
         }
         Rejection::MissingRequiredField | Rejection::UnreadableAmount => ResponseCode::FormatError,
         Rejection::AmountOverLimit => ResponseCode::InsufficientFunds,
+        Rejection::MissingNetworkCode => ResponseCode::FormatError,
+        Rejection::UnsupportedNetworkCode => ResponseCode::InvalidTransaction,
     }
 }
 
@@ -118,6 +120,14 @@ mod tests {
             rejection_code(&Rejection::AmountOverLimit),
             ResponseCode::InsufficientFunds
         );
+        assert_eq!(
+            rejection_code(&Rejection::MissingNetworkCode),
+            ResponseCode::FormatError
+        );
+        assert_eq!(
+            rejection_code(&Rejection::UnsupportedNetworkCode),
+            ResponseCode::InvalidTransaction
+        );
     }
 
     #[test]
@@ -140,6 +150,39 @@ mod tests {
         assert_eq!(response.mti(), "0810");
         assert_eq!(response.field(70), Some("001"));
         assert_eq!(response.field(39), Some("00"));
+    }
+
+    #[test]
+    fn approves_logoff_and_echo_test() {
+        for code in ["002", "301"] {
+            let mut request = Message::new("0800").unwrap();
+            request.set_field(70, code).unwrap();
+
+            let response = authorize(&request).unwrap();
+            assert_eq!(response.mti(), "0810");
+            assert_eq!(response.field(70), Some(code));
+            assert_eq!(response.field(39), Some("00"));
+        }
+    }
+
+    #[test]
+    fn rejects_network_management_without_code() {
+        let request = Message::new("0800").unwrap();
+
+        let response = authorize(&request).unwrap();
+        assert_eq!(response.mti(), "0810");
+        assert_eq!(response.field(39), Some("30"));
+    }
+
+    #[test]
+    fn rejects_an_unknown_network_code() {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, "999").unwrap();
+
+        let response = authorize(&request).unwrap();
+        assert_eq!(response.mti(), "0810");
+        assert_eq!(response.field(70), Some("999"));
+        assert_eq!(response.field(39), Some("12"));
     }
 
     #[test]

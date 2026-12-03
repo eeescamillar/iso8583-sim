@@ -6,6 +6,8 @@
 
 use crate::{Message, SemanticError, semantic};
 
+use super::administrative::network_management::{self, NetworkManagementError};
+
 /// Límite de aprobación en centavos (50.000 = 500,00).
 pub(crate) const APPROVAL_LIMIT: u64 = 50_000;
 
@@ -27,26 +29,31 @@ pub(crate) enum Rejection {
     UnreadableAmount,
     /// El monto supera [`APPROVAL_LIMIT`].
     AmountOverLimit,
+    /// Un `0800` no trae el campo 70 con el código de gestión de red.
+    MissingNetworkCode,
+    /// El campo 70 no es un código administrativo soportado.
+    UnsupportedNetworkCode,
 }
 
 /// Comprueba las reglas de negocio de una petición.
 ///
 /// Primero aplica [`semantic::validate`], porque un campo con el formato
 /// correcto en el wire puede seguir siendo inválido para el perfil. Después,
-/// un `0800` (gestión de red) siempre pasa: no hay monto que autorizar.
+/// un `0800` se valida como gestión de red según el campo 70; el resto sólo
+/// puede ser una compra `0200`.
 ///
 /// # Errors
 ///
 /// Devuelve el primer [`Rejection`] que encuentre, en el mismo orden en que la
-/// petición se valida: semántica, MTI, campos obligatorios, código de proceso
-/// y monto.
+/// petición se valida: semántica, MTI/código de red, campos obligatorios,
+/// código de proceso y monto.
 pub(crate) fn check(request: &Message) -> Result<(), Rejection> {
     // Las reglas del perfil se aplican a cualquier MTI, incluido el 0800.
     semantic::validate(request).map_err(Rejection::InvalidSemanticData)?;
 
     // Un 0800 es gestión de red: no hay monto que autorizar.
     if request.mti() == "0800" {
-        return Ok(());
+        return check_network_management(request);
     }
 
     // Sólo las compras 0200 entran a la lógica de autorización.
@@ -80,6 +87,14 @@ pub(crate) fn check(request: &Message) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// Traduce los errores de S-70 a los motivos del switch.
+fn check_network_management(request: &Message) -> Result<(), Rejection> {
+    network_management::check(request).map_err(|error| match error {
+        NetworkManagementError::MissingCode => Rejection::MissingNetworkCode,
+        NetworkManagementError::UnsupportedCode => Rejection::UnsupportedNetworkCode,
+    })
+}
+
 fn parse_amount(value: &str) -> Option<u64> {
     value.parse().ok()
 }
@@ -109,6 +124,31 @@ mod tests {
         request.set_field(70, "001").unwrap();
 
         assert_eq!(check(&request), Ok(()));
+    }
+
+    #[test]
+    fn accepts_logoff_and_echo_test() {
+        for code in ["002", "301"] {
+            let mut request = Message::new("0800").unwrap();
+            request.set_field(70, code).unwrap();
+
+            assert_eq!(check(&request), Ok(()), "S-70 = {code}");
+        }
+    }
+
+    #[test]
+    fn rejects_network_management_without_code() {
+        let request = Message::new("0800").unwrap();
+
+        assert_eq!(check(&request), Err(Rejection::MissingNetworkCode));
+    }
+
+    #[test]
+    fn rejects_an_unknown_network_code() {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, "999").unwrap();
+
+        assert_eq!(check(&request), Err(Rejection::UnsupportedNetworkCode));
     }
 
     #[test]

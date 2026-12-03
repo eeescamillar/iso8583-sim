@@ -1,5 +1,6 @@
 //! Switch de autorización: reglas, decisión y servidor TCP.
 
+mod administrative;
 mod authorization;
 mod server;
 mod validation;

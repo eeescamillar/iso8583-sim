@@ -76,6 +76,29 @@ fn network_management_response_over_tcp() {
 }
 
 #[test]
+fn logoff_and_echo_test_over_tcp() {
+    for code in ["002", "301"] {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, code).unwrap();
+
+        let response = send(&request).expect("el switch debería responder");
+        assert_eq!(response.mti(), "0810");
+        assert_eq!(response.field(70), Some(code));
+        assert_eq!(response.field(39), Some("00"), "S-70 = {code}");
+    }
+}
+
+#[test]
+fn unknown_network_code_is_rejected_over_tcp() {
+    let mut request = Message::new("0800").unwrap();
+    request.set_field(70, "999").unwrap();
+
+    let response = send(&request).expect("el switch debería responder");
+    assert_eq!(response.mti(), "0810");
+    assert_eq!(response.field(39), Some("12"));
+}
+
+#[test]
 fn rejects_a_field_that_breaks_the_profile_rules_end_to_end() {
     let mut request = purchase("000000010000", "000004");
     request
