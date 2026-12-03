@@ -2,7 +2,9 @@
 
 use std::io;
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
@@ -58,6 +60,51 @@ fn shutdown_waits_for_a_client_that_already_finished() {
     // El cliente cierra antes de parar el servidor: el worker ve EOF y sale.
     drop(stream);
     server.shutdown().unwrap();
+}
+
+/// Documenta la espera del apagado: un cliente conectado y callado mantiene
+/// ocupado a su worker hasta que cierra o vence el timeout de lectura.
+#[test]
+fn shutdown_waits_for_an_idle_connection_until_it_closes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, 1).unwrap();
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Handshake: tras esta respuesta el worker queda dedicado a la conexión.
+    write_frame(
+        &mut stream,
+        &purchase("000000010000", "000001").encode().unwrap(),
+    )
+    .unwrap();
+    let response = Message::decode(&read_frame(&mut stream).unwrap().unwrap()).unwrap();
+    assert_eq!(response.field(39), Some("00"));
+
+    // El cliente se queda callado: el worker bloquea esperando la próxima trama.
+    let (closed_sender, closed_receiver) = mpsc::channel();
+    let closer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        drop(stream);
+        let _ = closed_sender.send(());
+    });
+
+    let started = Instant::now();
+    server.shutdown().unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        closed_receiver.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "shutdown debería esperar a que el cliente inactivo cierre"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "shutdown volvió antes de que el cliente inactivo cerrara: {elapsed:?}"
+    );
+    closer.join().unwrap();
 }
 
 #[test]

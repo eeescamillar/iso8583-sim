@@ -1,9 +1,8 @@
 use std::net::{TcpListener, TcpStream};
-use std::thread;
 
 use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::switch::serve;
+use iso8583_sim::switch::Server;
 
 fn purchase(amount: &str, stan: &str) -> Message {
     let mut request = Message::new("0200").unwrap();
@@ -18,16 +17,18 @@ fn purchase(amount: &str, stan: &str) -> Message {
 fn send(request: &Message) -> Option<Message> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-
-    let _ = thread::spawn(move || {
-        let _ = serve(listener);
-    });
+    let server = Server::spawn(listener, 2).unwrap();
 
     let mut stream = TcpStream::connect(addr).unwrap();
     write_frame(&mut stream, &request.encode().unwrap()).unwrap();
 
-    let response_bytes = read_frame(&mut stream).unwrap()?;
-    Some(Message::decode(&response_bytes).unwrap())
+    let response_bytes = read_frame(&mut stream).unwrap();
+
+    // Cerrar el cliente deja al worker ver EOF antes de pedir la parada.
+    drop(stream);
+    server.shutdown().unwrap();
+
+    response_bytes.map(|bytes| Message::decode(&bytes).unwrap())
 }
 
 fn roundtrip(amount: &str, stan: &str) -> Message {
