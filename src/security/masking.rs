@@ -8,6 +8,14 @@ const SAFE_FIELDS: &[u8] = &[3, 4, 7, 11, 12, 13, 17, 37, 38, 39, 41, 42, 49, 70
 /// Devuelve un valor seguro para logs: los campos de `SAFE_FIELDS` se muestran
 /// tal cual y el resto se sustituye por asteriscos. El campo 35 (track 2), el
 /// PIN block y el MAC quedan ocultos por completo, incluida la parte detrás de `=`.
+///
+/// # Alcance
+///
+/// Es sólo una ayuda de presentación, no cifrado ni control de acceso:
+/// [`Message::field`](crate::Message::field) sigue devolviendo el valor real.
+/// El enmascarado automático cubre [`Debug`](std::fmt::Debug)/
+/// [`Display`](std::fmt::Display) de [`Message`](crate::Message), no cualquier
+/// uso del mensaje.
 pub fn mask_field(field: u8, value: &str) -> String {
     if SAFE_FIELDS.contains(&field) {
         value.to_string()

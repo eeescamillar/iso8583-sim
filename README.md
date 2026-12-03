@@ -188,6 +188,10 @@ Todos los valores de los ejemplos y tests son sintéticos. `Debug` y `Display`
 enmascaran todo lo que no esté en la allow-list `SAFE_FIELDS`, de modo que
 track 2, PIN block y MAC no se filtran en logs.
 
+Ese enmascarado es sólo de presentación: `Message::field(35)` devuelve el valor
+real y `mask_field` no cifra ni impide el acceso. Los logs deben imprimir el
+mensaje completo o pasar cada valor por `mask_field`.
+
 ## Limitaciones conocidas
 
 - El pool es fijo (`DEFAULT_WORKERS = 4`) y la cola de conexiones está acotada

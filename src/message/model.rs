@@ -59,6 +59,14 @@ impl Message {
     }
 
     /// Valor de un campo en su forma canónica (ya rellena), si está presente.
+    ///
+    /// # Seguridad
+    ///
+    /// Devuelve el valor real, **sin enmascarar**: incluye el track 2, el PIN
+    /// block o el MAC si están presentes. El enmascarado de
+    /// [`Debug`](std::fmt::Debug)/[`Display`](std::fmt::Display) sólo protege
+    /// la impresión del mensaje, no este acceso. Para logs, usa
+    /// [`crate::mask_field`] o imprime el mensaje completo.
     pub fn field(&self, field: u8) -> Option<&str> {
         self.fields.get(&field).map(String::as_str)
     }
