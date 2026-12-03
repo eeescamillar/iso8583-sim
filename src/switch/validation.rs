@@ -4,6 +4,7 @@
 //! qué*. Traducir ese motivo a un [`ResponseCode`] es trabajo de
 //! [`authorize`](super::authorize).
 
+use crate::security::{HsmError, MacField, SimulatedHsm};
 use crate::{Message, SemanticError, semantic};
 
 use super::administrative::key_management::{KeyManagementError, KeyStore};
@@ -38,6 +39,23 @@ pub(crate) enum Rejection {
     MissingAdministrativeField(u8),
     /// La secuencia de cambio de llaves no permite este mensaje.
     KeySequence,
+    /// La compra no lleva el MAC que exige el perfil.
+    MissingMac,
+    /// El MAC no cubre el mensaje o no tiene el formato esperado.
+    InvalidMac,
+    /// El mensaje administrativo no debe llevar MAC.
+    UnexpectedMac,
+}
+
+/// Qué hace el perfil con el MAC de un mensaje.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacRule {
+    /// El mensaje debe llevar un MAC válido.
+    Required,
+    /// Si lleva MAC se verifica; si no, se acepta.
+    Optional,
+    /// El mensaje no debe llevar MAC.
+    Forbidden,
 }
 
 /// Comprueba las reglas de negocio de una petición.
@@ -64,6 +82,7 @@ pub(crate) fn check_with_state(
 
     // Un 0800 es administrativo: no hay monto que autorizar.
     if request.mti() == "0800" {
+        check_mac(request)?;
         return administrative::check(request, key_store).map_err(admin_rejection);
     }
 
@@ -71,6 +90,10 @@ pub(crate) fn check_with_state(
     if request.mti() != "0200" {
         return Err(Rejection::UnsupportedMti);
     }
+
+    // El MAC se comprueba antes que las reglas de negocio: una petición sin
+    // autenticar no debe llegar a la decisión de autorización.
+    check_mac(request)?;
 
     // Sin estos campos no hay suficiente información para autorizar.
     if REQUIRED_0200
@@ -98,6 +121,54 @@ pub(crate) fn check_with_state(
     Ok(())
 }
 
+/// Regla de MAC del perfil simulado para esta petición.
+///
+/// Las compras siempre se autentican. En administración, LOGON/LOGOFF/ECHO
+/// TEST no llevan MAC y el cambio de llaves lo admite si el cliente decide
+/// enviarlo; la condición exacta de `161–164` aún no está confirmada, así que
+/// no se exige.
+pub(crate) fn mac_rule(request: &Message) -> MacRule {
+    match request.mti().as_str() {
+        "0200" => MacRule::Required,
+        "0800" => match request.field(70) {
+            Some("001" | "002" | "301") => MacRule::Forbidden,
+            Some("161" | "162" | "163" | "164") => MacRule::Optional,
+            // Sin código o con uno desconocido manda el error administrativo.
+            _ => MacRule::Optional,
+        },
+        _ => MacRule::Optional,
+    }
+}
+
+/// Aplica [`mac_rule`] al mensaje.
+fn check_mac(request: &Message) -> Result<(), Rejection> {
+    let has_mac = request.field(64).is_some() || request.field(128).is_some();
+
+    match mac_rule(request) {
+        MacRule::Required => verify_mac(request),
+        MacRule::Optional if has_mac => verify_mac(request),
+        MacRule::Optional => Ok(()),
+        MacRule::Forbidden if has_mac => Err(Rejection::UnexpectedMac),
+        MacRule::Forbidden => Ok(()),
+    }
+}
+
+/// Recalcula el MAC en el campo que corresponde a la cobertura del mensaje.
+fn verify_mac(request: &Message) -> Result<(), Rejection> {
+    let hsm = SimulatedHsm::default();
+    let field = MacField::for_message(request);
+
+    match hsm.verify_in(request, field) {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(HsmError::MalformedMac { .. }) | Err(HsmError::Message(_)) => {
+            Err(Rejection::InvalidMac)
+        }
+        Err(HsmError::MissingMac) => Err(Rejection::MissingMac),
+        // `verify_in` no devuelve AmbiguousMac, pero el match debe ser exhaustivo.
+        Err(HsmError::AmbiguousMac) => Err(Rejection::InvalidMac),
+    }
+}
+
 /// Traduce los errores administrativos a los motivos del switch.
 fn admin_rejection(error: AdministrativeError) -> Rejection {
     match error {
@@ -118,10 +189,18 @@ fn parse_amount(value: &str) -> Option<u64> {
 mod tests {
     use super::{Rejection, check_with_state, parse_amount};
     use crate::switch::KeyStore;
-    use crate::{FieldSpec, Kind, Length, Message, Profile};
+    use crate::{FieldSpec, Kind, Length, MacField, Message, Profile, SimulatedHsm};
 
     fn check(request: &Message) -> Result<(), Rejection> {
         check_with_state(request, &mut KeyStore::new())
+    }
+
+    fn signed(mut request: Message) -> Message {
+        let field = MacField::for_message(&request);
+        SimulatedHsm::default()
+            .authenticate(&mut request, field)
+            .unwrap();
+        request
     }
 
     fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
@@ -148,7 +227,36 @@ mod tests {
 
     #[test]
     fn accepts_a_normal_purchase() {
-        assert_eq!(check(&purchase("000000010000", "000000")), Ok(()));
+        assert_eq!(check(&signed(purchase("000000010000", "000000"))), Ok(()));
+    }
+
+    #[test]
+    fn rejects_a_purchase_without_mac() {
+        assert_eq!(
+            check(&purchase("000000010000", "000000")),
+            Err(Rejection::MissingMac)
+        );
+    }
+
+    #[test]
+    fn rejects_a_purchase_with_a_tampered_amount() {
+        let mut request = signed(purchase("000000010000", "000000"));
+        request.set_field(4, "000000020000").unwrap();
+
+        assert_eq!(check(&request), Err(Rejection::InvalidMac));
+    }
+
+    #[test]
+    fn rejects_a_purchase_with_the_mac_in_the_wrong_field() {
+        let mut request = purchase("000000010000", "000000");
+        SimulatedHsm::default()
+            .authenticate(&mut request, MacField::Primary)
+            .unwrap();
+        // Forzamos un campo alto después de firmar: la cobertura pasa a S-128
+        // y P-64 deja de ser el MAC esperado.
+        request.set_field(70, "001").unwrap();
+
+        assert_eq!(check(&request), Err(Rejection::MissingMac));
     }
 
     #[test]
@@ -170,6 +278,15 @@ mod tests {
     }
 
     #[test]
+    fn network_management_must_not_carry_mac() {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, "001").unwrap();
+        let request = signed(request);
+
+        assert_eq!(check(&request), Err(Rejection::UnexpectedMac));
+    }
+
+    #[test]
     fn rejects_network_management_without_code() {
         let request = Message::new("0800").unwrap();
 
@@ -188,6 +305,16 @@ mod tests {
     fn accepts_a_change_request_with_its_conditional_fields() {
         let request = key_message("161", false, true);
         assert_eq!(check(&request), Ok(()));
+    }
+
+    #[test]
+    fn verifies_an_optional_mac_on_a_key_message() {
+        let request = signed(key_message("161", false, true));
+        assert_eq!(check(&request), Ok(()));
+
+        let mut tampered = request;
+        tampered.set_field(53, "0002000000000000").unwrap();
+        assert_eq!(check(&tampered), Err(Rejection::InvalidMac));
     }
 
     #[test]
@@ -229,6 +356,7 @@ mod tests {
         request.set_field(3, "000000").unwrap();
         request.set_field(4, "000000010000").unwrap();
         request.set_field(11, "000001").unwrap();
+        let request = signed(request);
 
         assert_eq!(check(&request), Err(Rejection::MissingRequiredField));
     }
@@ -247,7 +375,7 @@ mod tests {
     #[test]
     fn rejects_an_unsupported_processing_code() {
         assert_eq!(
-            check(&purchase("000000010000", "123456")),
+            check(&signed(purchase("000000010000", "123456"))),
             Err(Rejection::UnsupportedProcessingCode)
         );
     }
@@ -266,6 +394,7 @@ mod tests {
         request.set_field_with(&profile, 4, "12X").unwrap();
         request.set_field_with(&profile, 11, "000001").unwrap();
         request.set_field_with(&profile, 41, "TERM0001").unwrap();
+        let request = signed(request);
 
         assert_eq!(check(&request), Err(Rejection::UnreadableAmount));
     }
@@ -273,7 +402,7 @@ mod tests {
     #[test]
     fn rejects_an_amount_over_the_limit() {
         assert_eq!(
-            check(&purchase("000000060000", "000000")),
+            check(&signed(purchase("000000060000", "000000"))),
             Err(Rejection::AmountOverLimit)
         );
     }
@@ -284,6 +413,7 @@ mod tests {
         request
             .set_field(48, "027MERCH001           GR1 R1  ")
             .unwrap();
+        let request = signed(request);
 
         assert_eq!(check(&request), Ok(()));
     }
@@ -294,6 +424,7 @@ mod tests {
         request
             .set_field(48, "030MERCH001           GR1 R1  ")
             .unwrap();
+        let request = signed(request);
 
         assert!(matches!(
             check(&request),

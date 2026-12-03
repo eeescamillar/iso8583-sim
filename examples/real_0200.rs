@@ -1,7 +1,8 @@
 //! Codifica una petición 0200 de ejemplo usando **solo datos sintéticos**.
 //!
 //! El perfil de campos es genérico; los valores son inventados (PAN de prueba,
-//! comercio de prueba, MAC de mentira). No reproducen ninguna captura real.
+//! comercio de prueba, MAC calculado por el HSM simulado). No reproducen
+//! ninguna captura real.
 //!
 //! Usage:
 //!   cargo run --quiet --example real_0200 | rhexdump
@@ -10,8 +11,8 @@
 
 use std::io::{self, Write};
 
-use iso8583_sim::Message;
 use iso8583_sim::framing::write_frame;
+use iso8583_sim::{MacField, Message, SimulatedHsm};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut msg = Message::new("0200")?;
@@ -35,7 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     msg.set_field(61, &field61)?; // campo privado en blanco en un 0200
     msg.set_field(123, "CSM(SIM/0200)")?; // CSM sintético, sin criptografía
     msg.set_field(124, "001001001")?; // batch/shift
-    msg.set_field(128, "A1B2C3D4E5F60718")?; // MAC sintética
+
+    // Campos > 64: la cobertura pide S-128. El MAC se calcula después de
+    // rellenar todos los campos, así que el ejemplo llega al switch válido.
+    let mac_field = MacField::for_message(&msg);
+    SimulatedHsm::default().authenticate(&mut msg, mac_field)?;
 
     let bytes = msg.encode()?;
     eprintln!("{} bytes", bytes.len()); // stderr, para no contaminar stdout

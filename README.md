@@ -174,6 +174,8 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   (`161`–`164`). Sin campo 70 la respuesta es `39 = 30`; un código desconocido
   es `39 = 12`.
 - LOGON, LOGOFF y ECHO TEST no llevan MAC ni cambian el estado del switch.
+  Si un `001`, `002` o `301` trae P-64/S-128, el switch lo rechaza con
+  `39 = 30`.
 - El cambio de llaves sí tiene estado, compartido entre conexiones y workers:
   `161` pide el cambio, `162` entrega la llave, `163` la repite y `164` la
   verifica. Una secuencia fuera de orden responde `39 = 30` y obliga a empezar
@@ -185,13 +187,19 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
   servidor comparte uno internamente.
 - El MAC viaja en P-64 o S-128 como 16 caracteres hexadecimales: 8 del MAC y 8
-  ceros de relleno. `SimulatedHsm::authenticate` elige el campo de forma
-  explícita, calcula sobre el MTI, el bitmap y los demás campos, y excluye el
-  valor del propio P-64/S-128. `SimulatedHsm::verify` recalcula y compara; no
-  basta con comprobar que el campo tenga 16 caracteres.
-- El switch todavía no exige MAC en el flujo financiero ni en `161`–`164`: el
-  HSM está disponible como módulo y sus pruebas demuestran aceptación con MAC
-  válido y rechazo si cambia un campo, el MAC o la llave.
+  ceros de relleno. La cobertura usa P-64 si todos los campos son `<= 64`, y
+  S-128 en cuanto aparece un campo mayor que 64; en ese caso P-64 se ignora.
+  `SimulatedHsm::authenticate` calcula sobre el MTI, el bitmap y los demás
+  campos, y excluye el valor del propio P-64/S-128. `SimulatedHsm::verify_in`
+  recalcula y compara el campo que corresponde; no basta con comprobar que
+  tenga 16 caracteres.
+- Las compras `0200` exigen MAC: sin MAC, con formato inválido o con un mensaje
+  alterado, el switch responde `39 = 30` antes de evaluar el monto. El POS firma
+  su petición con el HSM por defecto. Los `161`–`164` verifican el MAC si viene,
+  pero todavía no lo exigen; la condición exacta de ese flujo está pendiente.
+- Las respuestas `0210`/`0810` aún no se firman: el switch valida el MAC de la
+  petición, pero el cliente no puede autenticar la respuesta. Es el siguiente
+  hueco de seguridad, no una propiedad ya resuelta.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
 - `response()` usa el perfil del simulador; `response_with(&Profile)` conserva
@@ -248,8 +256,8 @@ transacciones reales.
   puede retrasarlo hasta el timeout de lectura de 60 s. Las conexiones que aún
   están en la cola se descartan al apagar.
 - Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
-  El HSM usa llaves fijas y un Feistel didáctico; el switch todavía no integra
-  la validación de MAC en el flujo de autorización.
+  El HSM usa llaves fijas y un Feistel didáctico. El switch ya valida el MAC de
+  las compras, pero no firma las respuestas y todavía no hay DES/X9.9.
 
 ## Licencia
 

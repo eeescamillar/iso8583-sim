@@ -14,6 +14,7 @@ use std::net::TcpStream;
 use iso8583_sim::DEFAULT_ADDR;
 use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
+use iso8583_sim::{MacField, SimulatedHsm};
 
 mod common;
 
@@ -34,6 +35,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     request.set_field(11, &stan)?;
     request.set_field(41, "TERM0001")?;
     request.set_field(42, "MERCHANT0001")?;
+
+    // El switch exige MAC en las compras. El POS usa la misma llave sintética
+    // que el HSM por defecto del simulador.
+    let mac_field = MacField::for_message(&request);
+    SimulatedHsm::default().authenticate(&mut request, mac_field)?;
 
     let mut stream = TcpStream::connect(&addr)?;
     let bytes = request.encode()?;

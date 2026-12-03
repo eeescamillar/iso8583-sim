@@ -28,6 +28,19 @@ impl MacField {
         }
     }
 
+    /// Campo que corresponde a la cobertura del mensaje.
+    ///
+    /// Si hay algún campo por encima de P-64, el MAC va en S-128; en caso
+    /// contrario va en P-64. El propio S-128 cuenta como campo alto, así que un
+    /// mensaje que ya lo lleva se queda en el campo secundario.
+    pub fn for_message(message: &Message) -> Self {
+        if message.fields().any(|(number, _)| number > PRIMARY_FIELD) {
+            Self::Secondary
+        } else {
+            Self::Primary
+        }
+    }
+
     const fn other(self) -> Self {
         match self {
             Self::Primary => Self::Secondary,
@@ -134,6 +147,23 @@ impl SimulatedHsm {
             (true, true) => return Err(HsmError::AmbiguousMac),
         };
 
+        self.verify_in(message, field)
+    }
+
+    /// Comprueba el MAC que el mensaje lleva en `field`, sin mirar el otro
+    /// campo.
+    ///
+    /// Es la variante que usa el switch cuando ya decidió, según los campos
+    /// presentes, si el MAC debe estar en P-64 o en S-128. Si `field` no está
+    /// en el mensaje devuelve [`HsmError::MissingMac`], aunque el otro campo
+    /// tenga un valor: ese valor no cubre la cobertura esperada.
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`verify`](Self::verify), salvo
+    /// [`HsmError::AmbiguousMac`], que sólo tiene sentido cuando el llamador no
+    /// eligió el campo.
+    pub fn verify_in(&self, message: &Message, field: MacField) -> Result<bool, HsmError> {
         let number = field.number();
         let value = message.field(number).ok_or(HsmError::MissingMac)?;
         let stored = Mac::parse_field(value).ok_or(HsmError::MalformedMac { field: number })?;
@@ -183,6 +213,28 @@ mod tests {
         assert!(message.field(64).is_none());
         assert!(message.field(128).is_some());
         assert!(hsm.verify(&message).unwrap());
+    }
+
+    #[test]
+    fn field_selection_depends_on_the_highest_field() {
+        let mut message = purchase();
+        assert_eq!(MacField::for_message(&message), MacField::Primary);
+
+        message.set_field(70, "001").unwrap();
+        assert_eq!(MacField::for_message(&message), MacField::Secondary);
+    }
+
+    #[test]
+    fn verify_in_does_not_accept_the_wrong_mac_field() {
+        let hsm = SimulatedHsm::default();
+        let mut message = purchase();
+        hsm.authenticate(&mut message, MacField::Secondary).unwrap();
+
+        assert!(hsm.verify_in(&message, MacField::Secondary).unwrap());
+        assert!(matches!(
+            hsm.verify_in(&message, MacField::Primary),
+            Err(HsmError::MissingMac)
+        ));
     }
 
     #[test]

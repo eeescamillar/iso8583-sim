@@ -84,9 +84,11 @@ fn rejection_code(rejection: &Rejection) -> ResponseCode {
         // Todavía no se usan los estados 196–199: la documentación no confirma
         // que sean códigos de P-39. Hasta entonces, un problema de secuencia es
         // un error de formato.
-        Rejection::MissingAdministrativeField(_) | Rejection::KeySequence => {
-            ResponseCode::FormatError
-        }
+        Rejection::MissingAdministrativeField(_)
+        | Rejection::KeySequence
+        | Rejection::MissingMac
+        | Rejection::InvalidMac
+        | Rejection::UnexpectedMac => ResponseCode::FormatError,
     }
 }
 
@@ -101,7 +103,15 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 mod tests {
     use super::{Rejection, authorize, authorize_with_state, error_response, rejection_code};
     use crate::switch::KeyStore;
-    use crate::{Message, ResponseCode, SemanticError};
+    use crate::{MacField, Message, ResponseCode, SemanticError, SimulatedHsm};
+
+    fn signed(mut request: Message) -> Message {
+        let field = MacField::for_message(&request);
+        SimulatedHsm::default()
+            .authenticate(&mut request, field)
+            .unwrap();
+        request
+    }
 
     fn purchase(amount: &str, code: &str) -> Message {
         let mut msg = Message::new("0200").unwrap();
@@ -127,7 +137,7 @@ mod tests {
 
     #[test]
     fn approves_a_normal_purchase() {
-        let response = authorize(&purchase("000000010000", "000000")).unwrap();
+        let response = authorize(&signed(purchase("000000010000", "000000"))).unwrap();
 
         assert_eq!(response.mti(), "0210");
         assert_eq!(response.field(39), Some("00"));
@@ -137,8 +147,23 @@ mod tests {
 
     #[test]
     fn declines_over_the_limit() {
-        let response = authorize(&purchase("000000060000", "000000")).unwrap();
+        let response = authorize(&signed(purchase("000000060000", "000000"))).unwrap();
         assert_eq!(response.field(39), Some("51"));
+    }
+
+    #[test]
+    fn rejects_a_purchase_without_mac() {
+        let response = authorize(&purchase("000000010000", "000000")).unwrap();
+        assert_eq!(response.field(39), Some("30"));
+    }
+
+    #[test]
+    fn rejects_a_tampered_purchase() {
+        let mut request = signed(purchase("000000010000", "000000"));
+        request.set_field(4, "000000020000").unwrap();
+
+        let response = authorize(&request).unwrap();
+        assert_eq!(response.field(39), Some("30"));
     }
 
     #[test]
@@ -147,6 +172,7 @@ mod tests {
         request.set_field(3, "000000").unwrap();
         request.set_field(4, "000000010000").unwrap();
         request.set_field(11, "000001").unwrap();
+        let request = signed(request);
 
         let response = authorize(&request).unwrap();
         assert_eq!(response.field(39), Some("30"));
@@ -154,7 +180,7 @@ mod tests {
 
     #[test]
     fn rejects_an_unsupported_processing_code() {
-        let response = authorize(&purchase("000000010000", "123456")).unwrap();
+        let response = authorize(&signed(purchase("000000010000", "123456"))).unwrap();
         assert_eq!(response.field(39), Some("12"));
     }
 
@@ -202,6 +228,18 @@ mod tests {
             rejection_code(&Rejection::KeySequence),
             ResponseCode::FormatError
         );
+        assert_eq!(
+            rejection_code(&Rejection::MissingMac),
+            ResponseCode::FormatError
+        );
+        assert_eq!(
+            rejection_code(&Rejection::InvalidMac),
+            ResponseCode::FormatError
+        );
+        assert_eq!(
+            rejection_code(&Rejection::UnexpectedMac),
+            ResponseCode::FormatError
+        );
     }
 
     #[test]
@@ -210,6 +248,7 @@ mod tests {
         request
             .set_field(48, "030MERCH001           GR1 R1  ")
             .unwrap();
+        let request = signed(request);
 
         let response = authorize(&request).unwrap();
         assert_eq!(response.field(39), Some("30"));

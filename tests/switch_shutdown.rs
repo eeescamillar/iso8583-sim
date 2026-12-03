@@ -6,9 +6,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
 use iso8583_sim::switch::Server;
+use iso8583_sim::{MacField, Message, SimulatedHsm};
 
 fn purchase(amount: &str, stan: &str) -> Message {
     let mut request = Message::new("0200").unwrap();
@@ -16,6 +16,10 @@ fn purchase(amount: &str, stan: &str) -> Message {
     request.set_field(4, amount).unwrap();
     request.set_field(11, stan).unwrap();
     request.set_field(41, "TERM0001").unwrap();
+    let field = MacField::for_message(&request);
+    SimulatedHsm::default()
+        .authenticate(&mut request, field)
+        .unwrap();
     request
 }
 

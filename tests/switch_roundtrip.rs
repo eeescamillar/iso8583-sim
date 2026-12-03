@@ -1,8 +1,8 @@
 use std::net::{TcpListener, TcpStream};
 
-use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
 use iso8583_sim::switch::Server;
+use iso8583_sim::{MacField, Message, SimulatedHsm};
 
 fn purchase(amount: &str, stan: &str) -> Message {
     let mut request = Message::new("0200").unwrap();
@@ -11,6 +11,14 @@ fn purchase(amount: &str, stan: &str) -> Message {
     request.set_field(11, stan).unwrap();
     request.set_field(41, "TERM0001").unwrap();
     request.set_field(42, "MERCHANT0001").unwrap();
+    request
+}
+
+fn signed(mut request: Message) -> Message {
+    let field = MacField::for_message(&request);
+    SimulatedHsm::default()
+        .authenticate(&mut request, field)
+        .unwrap();
     request
 }
 
@@ -32,7 +40,7 @@ fn send(request: &Message) -> Option<Message> {
 }
 
 fn roundtrip(amount: &str, stan: &str) -> Message {
-    send(&purchase(amount, stan)).expect("el switch debería responder")
+    send(&signed(purchase(amount, stan))).expect("el switch debería responder")
 }
 
 #[test]
@@ -51,7 +59,7 @@ fn declines_over_the_limit_end_to_end() {
 
 #[test]
 fn rejects_an_unsupported_mti_end_to_end() {
-    let request = purchase("000000010000", "000003");
+    let request = signed(purchase("000000010000", "000003"));
     // Reemplazamos el MTI sin pasar por `Message::new` para simular un peer
     // que envía un mensaje que este switch no autoriza.
     let mut bytes = request.encode().unwrap();
@@ -155,6 +163,40 @@ fn rejects_a_field_that_breaks_the_profile_rules_end_to_end() {
     request
         .set_field(48, "030MERCH001           GR1 R1  ")
         .unwrap();
+    let request = signed(request);
+
+    let response = send(&request).expect("el switch debería responder");
+    assert_eq!(response.mti(), "0210");
+    assert_eq!(response.field(39), Some("30"));
+}
+
+#[test]
+fn purchase_with_secondary_mac_is_accepted_end_to_end() {
+    let mut request = purchase("000000010000", "000007");
+    request.set_field(123, "CSM(SIM/OK)").unwrap();
+    request.set_field(124, "001001001").unwrap();
+    let request = signed(request);
+
+    assert!(request.field(64).is_none());
+    assert!(request.field(128).is_some());
+
+    let response = send(&request).expect("el switch debería responder");
+    assert_eq!(response.mti(), "0210");
+    assert_eq!(response.field(39), Some("00"));
+}
+
+#[test]
+fn purchase_without_mac_is_rejected_end_to_end() {
+    let response = send(&purchase("000000010000", "000005")).expect("el switch debería responder");
+
+    assert_eq!(response.mti(), "0210");
+    assert_eq!(response.field(39), Some("30"));
+}
+
+#[test]
+fn tampered_signed_purchase_is_rejected_end_to_end() {
+    let mut request = signed(purchase("000000010000", "000006"));
+    request.set_field(4, "000000020000").unwrap();
 
     let response = send(&request).expect("el switch debería responder");
     assert_eq!(response.mti(), "0210");

@@ -4,9 +4,9 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
 use iso8583_sim::switch::{Server, serve_with_workers};
+use iso8583_sim::{MacField, Message, SimulatedHsm};
 
 /// Arranca un switch en segundo plano y devuelve el servidor y su dirección.
 ///
@@ -26,6 +26,10 @@ fn purchase(amount: &str, stan: &str) -> Message {
     request.set_field(4, amount).unwrap();
     request.set_field(11, stan).unwrap();
     request.set_field(41, "TERM0001").unwrap();
+    let field = MacField::for_message(&request);
+    SimulatedHsm::default()
+        .authenticate(&mut request, field)
+        .unwrap();
     request
 }
 
