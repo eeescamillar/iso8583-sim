@@ -106,6 +106,29 @@ impl Message {
         Ok(())
     }
 
+    /// Inserta un valor ya canónico usando el perfil por defecto.
+    ///
+    /// Es el camino que usa `response()` al hacer eco: el valor ya pasó por
+    /// `set_field`, así que no hay que volver a validarlo como entrada del
+    /// usuario. En particular, un `AN` fijo puede traer espacios de padding.
+    pub(crate) fn set_wire_field(&mut self, field: u8, wire: &str) -> Result<(), MessageError> {
+        let spec = spec(field).ok_or(MessageError::UnknownField(field))?;
+        self.insert_wire(field, spec, wire)
+    }
+
+    /// Como [`Message::set_wire_field`], con un perfil propio.
+    pub(crate) fn set_wire_field_with(
+        &mut self,
+        profile: &Profile,
+        field: u8,
+        wire: &str,
+    ) -> Result<(), MessageError> {
+        let spec = profile
+            .spec(field)
+            .ok_or(MessageError::UnknownField(field))?;
+        self.insert_wire(field, spec, wire)
+    }
+
     /// Inserta un valor tal como viene en la trama (ya con su padding).
     /// Aquí los espacios de un `AN` fijo son relleno, no datos: se permiten,
     /// incluido el caso de un campo completamente en blanco. `canonical` es

@@ -15,7 +15,8 @@ producción; está pensado para aprender y para probar integraciones con datos
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
   forma ordenada.
 - POS síncrono con `--amount`, `--stan` y `--addr`.
-- Reglas semánticas para los campos 48, 53, 123 y 125.
+- Reglas semánticas para los campos 48, 53, 123 y 125 del perfil de simulación
+  (no son reglas universales de ISO 8583).
 - Pruebas de propiedad con `proptest`: codec, framing, masking y robustez del
   decoder ante bytes arbitrarios.
 
@@ -153,6 +154,11 @@ security  (sólo enmascarado)
   53, 123 y 125; si fallan, responde `39 = 30`.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
+- `response()` usa el perfil del simulador; `response_with(&Profile)` conserva
+  las reglas del perfil con el que se construyó la petición al copiar los campos
+  de eco.
+- `Profile` describe la **estructura** de campos; las reglas semánticas viven en
+  `semantic` y son específicas del simulador.
 - `Profile::with_field` rechaza `Fixed(0)`, `LlVar` fuera de `1..=99`, `LllVar`
   fuera de `1..=999`, `min_len` mayor que el máximo y campos fuera de `2..=128`.
   Es un cambio de API: ahora devuelve `Result`.

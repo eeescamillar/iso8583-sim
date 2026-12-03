@@ -1,4 +1,7 @@
-//! Reglas semánticas del perfil, separadas de la sintaxis del wire.
+//! Reglas semánticas del perfil de simulación, separadas de la sintaxis del wire.
+//!
+//! No son reglas universales de ISO 8583. Valores como `SW1 ` en el campo 125
+//! son decisiones de este simulador; otro perfil podría definir otras reglas.
 
 use crate::{Message, SemanticError};
 
