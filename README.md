@@ -11,7 +11,8 @@ producción; está pensado para aprender y para probar integraciones con datos
   el bitmap o en el prefijo de longitud.
 - MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
 - Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
-- Switch TCP con framing `[u16 big-endian][mensaje]` y pool de workers.
+- Switch TCP con framing `[u16 big-endian][mensaje]`, pool de workers y cola
+  acotada (`DEFAULT_QUEUE_CAPACITY = 16`).
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
   forma ordenada.
 - POS síncrono con `--amount`, `--stan` y `--addr`.
@@ -122,7 +123,7 @@ src/
 ├─ switch/
 │  ├─ validation.rs            # reglas de la petición
 │  ├─ authorization.rs         # reglas puras de autorización
-│  └─ server.rs                # accept + pool de workers
+│  └─ server.rs                # accept + pool + cola acotada
 └─ bin/
    ├─ switch.rs                # wrapper del servidor
    ├─ pos.rs                   # cliente síncrono
@@ -189,8 +190,12 @@ track 2, PIN block y MAC no se filtran en logs.
 
 ## Limitaciones conocidas
 
-- El pool tiene un tamaño fijo (`DEFAULT_WORKERS = 4`); no hay backpressure
-  más allá de la cola del canal ni un límite de conexiones por cliente.
+- El pool es fijo (`DEFAULT_WORKERS = 4`) y la cola de conexiones está acotada
+  (`DEFAULT_QUEUE_CAPACITY = 16`): si se llena, el `accept` deja de aceptar
+  hasta que un worker quede libre. No hay un límite de conexiones por cliente.
+- El apagado espera a las conexiones activas; un cliente conectado y callado
+  puede retrasarlo hasta el timeout de lectura de 60 s. Las conexiones que aún
+  están en la cola se descartan al apagar.
 - Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
 
 ## Licencia

@@ -16,6 +16,13 @@ use super::{authorize, error_response};
 /// Hilos que atienden conexiones cuando no se indica otra cosa.
 pub const DEFAULT_WORKERS: usize = 4;
 
+/// Conexiones que pueden esperar a que un worker quede libre.
+///
+/// Cuando la cola se llena, el `accept` deja de aceptar y las conexiones
+/// nuevas esperan en el backlog del sistema operativo. Es backpressure real:
+/// no acumulamos sockets sin límite en memoria.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 16;
+
 /// Un cliente que no termina de enviar una trama no bloquea al worker para
 /// siempre.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -67,7 +74,11 @@ fn handle(mut stream: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 /// Bucle de un worker: saca conexiones de la cola y las atiende hasta terminarlas.
-fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>) {
+///
+/// Al apagar el servidor, las conexiones que aún esperan en la cola se
+/// descartan en vez de atenderse: no tiene sentido empezar a esperar 60 s por
+/// un cliente que ya debería haberse ido.
+fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>, stop: Arc<AtomicBool>) {
     loop {
         // Sólo se sujeta el mutex mientras se espera una conexión. Al soltarlo,
         // otro worker puede recoger la siguiente mientras éste atiende la suya.
@@ -80,6 +91,11 @@ fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>) {
 
         match received {
             Ok(stream) => {
+                if stop.load(Ordering::SeqCst) {
+                    drop(stream);
+                    break;
+                }
+
                 if let Err(error) = handle(stream) {
                     eprintln!("error al atender la conexión: {error}");
                 }
@@ -123,6 +139,8 @@ pub fn serve(listener: TcpListener) -> io::Result<()> {
 ///
 /// Cada conexión completa (varias tramas) la atiende un único worker, así que
 /// el framing sigue siendo persistente. El `accept` lo hace el hilo llamante.
+/// Las conexiones esperan en una cola de [`DEFAULT_QUEUE_CAPACITY`]; si se
+/// llena, el `accept` se bloquea hasta que un worker quede libre.
 ///
 /// # Errors
 ///
@@ -183,7 +201,8 @@ impl Server {
     ///
     /// Las conexiones en curso terminan su trama actual; si un cliente sigue
     /// conectado y callado, la espera puede llegar hasta el timeout de lectura
-    /// del servidor (60 s).
+    /// del servidor (60 s). Las conexiones que aún esperan en la cola se
+    /// descartan.
     ///
     /// # Errors
     ///
@@ -223,16 +242,17 @@ fn serve_with_stop(listener: TcpListener, workers: usize, stop: Arc<AtomicBool>)
         ));
     }
 
-    let (sender, receiver) = mpsc::channel::<TcpStream>();
+    let (sender, receiver) = mpsc::sync_channel::<TcpStream>(DEFAULT_QUEUE_CAPACITY);
     let receiver = Arc::new(Mutex::new(receiver));
 
     let mut handles = Vec::with_capacity(workers);
     for index in 0..workers {
         let receiver = Arc::clone(&receiver);
+        let worker_stop = Arc::clone(&stop);
         handles.push(
             thread::Builder::new()
                 .name(format!("switch-worker-{index}"))
-                .spawn(move || worker_loop(receiver))?,
+                .spawn(move || worker_loop(receiver, worker_stop))?,
         );
     }
 
@@ -306,5 +326,32 @@ mod tests {
         sender.send(()).unwrap();
         assert!(join_workers(vec![bad, good]).is_err());
         assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn worker_drops_a_queued_connection_when_stopping() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(server_stream).unwrap();
+        drop(sender);
+
+        let receiver = Arc::new(Mutex::new(receiver));
+        let stop = Arc::new(AtomicBool::new(true));
+        let (done_sender, done_receiver) = mpsc::channel();
+
+        let worker = thread::spawn(move || {
+            worker_loop(receiver, stop);
+            done_sender.send(()).unwrap();
+        });
+
+        assert!(
+            done_receiver.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "el worker debería descartar la conexión en cola y salir"
+        );
+        worker.join().unwrap();
+        drop(client);
     }
 }
