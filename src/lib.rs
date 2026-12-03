@@ -12,7 +12,7 @@ mod message;
 mod security;
 mod transport;
 
-pub use error::{DecodeError, MessageError, SemanticError};
+pub use error::{DecodeError, MessageError, ProfileError, SemanticError};
 pub use field::{FieldSpec, Kind, Length, Profile, spec};
 pub use message::{Message, Mti, ResponseCode};
 pub use security::mask_field;

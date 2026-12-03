@@ -7,8 +7,8 @@ use crate::MessageError;
 /// `AN`/`ANS` fijo en blanco es sólo padding. Los numéricos fijos siguen
 /// exigiendo un valor.
 pub(crate) fn allows_empty(spec: FieldSpec) -> bool {
-    matches!(spec.kind, Kind::AN | Kind::ANS)
-        || matches!(spec.length, Length::LlVar(_) | Length::LllVar(_))
+    matches!(spec.kind(), Kind::AN | Kind::ANS)
+        || matches!(spec.length(), Length::LlVar(_) | Length::LllVar(_))
 }
 
 /// Check characters first, then length, so a non-ASCII value fails with a
@@ -18,7 +18,7 @@ pub(crate) fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<
         return Err(MessageError::EmptyField(field));
     }
 
-    let invalid = value.chars().find(|character| match spec.kind {
+    let invalid = value.chars().find(|character| match spec.kind() {
         Kind::N => !character.is_ascii_digit(),
         Kind::AN => !character.is_ascii_alphanumeric(),
         Kind::ANS => !character.is_ascii_graphic() && *character != ' ',
@@ -30,12 +30,12 @@ pub(crate) fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<
         return Err(MessageError::InvalidCharacter {
             field,
             character,
-            kind: spec.kind,
+            kind: spec.kind(),
         });
     }
 
     let actual = value.chars().count();
-    let max = match spec.length {
+    let max = match spec.length() {
         Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
     };
     if actual > max {

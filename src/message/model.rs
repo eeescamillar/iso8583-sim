@@ -111,7 +111,7 @@ impl Message {
     /// incluido el caso de un campo completamente en blanco. `canonical` es
     /// idempotente, así que guardar la forma de cable no rompe el round-trip.
     fn insert_wire(&mut self, field: u8, spec: FieldSpec, wire: &str) -> Result<(), MessageError> {
-        let max = match spec.length {
+        let max = match spec.length() {
             Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
         };
         let actual = wire.chars().count();
@@ -123,7 +123,7 @@ impl Message {
             return Err(MessageError::EmptyField(field));
         }
 
-        let invalid = wire.chars().find(|character| match spec.kind {
+        let invalid = wire.chars().find(|character| match spec.kind() {
             Kind::N => !character.is_ascii_digit(),
             // En la trama un AN puede traer espacios de padding (o estar vacío).
             Kind::AN => !character.is_ascii_alphanumeric() && *character != ' ',
@@ -135,7 +135,7 @@ impl Message {
             return Err(MessageError::InvalidCharacter {
                 field,
                 character,
-                kind: spec.kind,
+                kind: spec.kind(),
             });
         }
 

@@ -6,7 +6,9 @@ producción; está pensado para aprender y para probar integraciones con datos
 **sintéticos**.
 
 - Perfil único de simulación con bitmap primario y secundario.
-- `Profile` configurable para describir campos propios y codificar con ellos.
+- `Profile` configurable para describir campos propios y codificar con ellos;
+  `with_field` valida la especificación y devuelve `ProfileError` si no cabe en
+  el bitmap o en el prefijo de longitud.
 - MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
 - Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
 - Switch TCP con framing `[u16 big-endian][mensaje]` y pool de workers.
@@ -151,6 +153,9 @@ security  (sólo enmascarado)
   53, 123 y 125; si fallan, responde `39 = 30`.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
+- `Profile::with_field` rechaza `Fixed(0)`, `LlVar` fuera de `1..=99`, `LllVar`
+  fuera de `1..=999`, `min_len` mayor que el máximo y campos fuera de `2..=128`.
+  Es un cambio de API: ahora devuelve `Result`.
 
 ## Verificación
 

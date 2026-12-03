@@ -175,7 +175,7 @@ mod tests {
     fn the_largest_possible_message_fits_in_max_frame() {
         let fields: usize = (0..=u8::MAX)
             .filter_map(spec)
-            .map(|field| match field.length {
+            .map(|field| match field.length() {
                 Length::Fixed(n) => n,
                 Length::LlVar(n) => n + 2,
                 Length::LllVar(n) => n + 3,

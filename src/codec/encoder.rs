@@ -5,18 +5,18 @@ use crate::field::{FieldSpec, Kind, Length};
 /// Value as it travels on the wire, without the LL/LLL prefix.
 /// Idempotent: applying it twice produces the same string.
 pub(crate) fn canonical(spec: FieldSpec, value: &str) -> String {
-    match spec.length {
+    match spec.length() {
         Length::Fixed(n) => {
             // Algunos campos ANS tienen un ancho mínimo que se rellena con
             // ceros a la izquierda antes del padding normal (p. ej. el 41).
             // La regla vive en la spec, no en esta función.
-            let value = if spec.min_len > value.len() {
-                format!("{value:0>min$}", min = spec.min_len)
+            let value = if spec.min_len() > value.len() {
+                format!("{value:0>min$}", min = spec.min_len())
             } else {
                 value.to_string()
             };
 
-            match spec.kind {
+            match spec.kind() {
                 Kind::N => format!("{value:0>n$}"),
                 Kind::Hex => format!("{value:0<n$}"),
                 _ => format!("{value:<n$}"),
@@ -30,7 +30,7 @@ pub(crate) fn canonical(spec: FieldSpec, value: &str) -> String {
 /// their padding; variable fields get an LL (2 digits) or LLL (3 digits) prefix.
 pub(crate) fn encode_field(spec: FieldSpec, value: &str) -> Vec<u8> {
     let body = canonical(spec, value);
-    let prefix = match spec.length {
+    let prefix = match spec.length() {
         Length::Fixed(_) => String::new(),
         Length::LlVar(_) => format!("{:02}", body.len()),
         Length::LllVar(_) => format!("{:03}", body.len()),

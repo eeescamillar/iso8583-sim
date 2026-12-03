@@ -20,13 +20,17 @@ pub enum Length {
     LllVar(usize),
 }
 
+/// Especificación de un campo.
+///
+/// Los campos son privados a propósito: una `FieldSpec` sólo entra en un
+/// [`Profile`](super::Profile) pasando por
+/// [`Profile::with_field`](super::Profile::with_field), que valida que la
+/// longitud y el ancho mínimo sean compatibles con el wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldSpec {
-    pub kind: Kind,
-    pub length: Length,
-    /// Ancho mínimo que se rellena con ceros a la izquierda antes del padding
-    /// normal. `0` significa "sin mínimo".
-    pub min_len: usize,
+    kind: Kind,
+    length: Length,
+    min_len: usize,
 }
 
 impl FieldSpec {
@@ -47,5 +51,21 @@ impl FieldSpec {
             length,
             min_len,
         }
+    }
+
+    /// Tipo de dato del campo.
+    pub const fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// Longitud declarada del campo.
+    pub const fn length(&self) -> Length {
+        self.length
+    }
+
+    /// Ancho mínimo que se rellena con ceros antes del padding normal.
+    /// `0` significa "sin mínimo".
+    pub const fn min_len(&self) -> usize {
+        self.min_len
     }
 }

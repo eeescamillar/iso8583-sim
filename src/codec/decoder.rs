@@ -32,7 +32,7 @@ pub(crate) fn decode_field(
     bytes: &[u8],
     pos: usize,
 ) -> Result<(String, usize), DecodeError> {
-    let (length, body_start) = match spec.length {
+    let (length, body_start) = match spec.length() {
         Length::Fixed(n) => (n, pos),
         Length::LlVar(max) => {
             let length = decode_prefix(field, bytes, pos, 2)?;

@@ -2,6 +2,35 @@
 
 use crate::Kind;
 
+/// Errores al añadir un campo a un [`Profile`](crate::Profile).
+///
+/// El perfil no acepta especificaciones que el codec no pueda representar:
+/// una longitud variable fuera de su prefijo o un `min_len` mayor que el
+/// máximo producirían tramas que el decoder leería mal.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ProfileError {
+    #[error("campo {field}: fuera del rango 2..=128 del bitmap")]
+    InvalidFieldNumber { field: u8 },
+
+    #[error("campo {field}: `Fixed(0)` no es una longitud válida")]
+    ZeroFixedLength { field: u8 },
+
+    #[error("campo {field}: `LlVar({max})` fuera del rango 1..=99")]
+    InvalidLlVarLength { field: u8, max: usize },
+
+    #[error("campo {field}: `LllVar({max})` fuera del rango 1..=999")]
+    InvalidLllVarLength { field: u8, max: usize },
+
+    #[error(
+        "campo {field}: min_len {min_len} supera la longitud máxima {max} de la especificación"
+    )]
+    MinLenTooLarge {
+        field: u8,
+        min_len: usize,
+        max: usize,
+    },
+}
+
 /// Errores de las reglas semánticas del perfil.
 ///
 /// La sintaxis del wire se valida en el codec; estas reglas miran el

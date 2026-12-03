@@ -98,8 +98,8 @@ mod tests {
 
     #[test]
     fn field_41_minimum_width_lives_in_the_spec() {
-        assert_eq!(spec(41).unwrap().min_len, 8);
-        assert_eq!(spec(42).unwrap().min_len, 0);
+        assert_eq!(spec(41).unwrap().min_len(), 8);
+        assert_eq!(spec(42).unwrap().min_len(), 0);
     }
 
     #[test]
@@ -120,7 +120,7 @@ mod tests {
     fn table_lengths_fit_their_prefix() {
         for field in 0..=u8::MAX {
             if let Some(spec) = spec(field) {
-                match spec.length {
+                match spec.length() {
                     Length::LlVar(max) => assert!(max <= 99, "field {field}: LlVar({max})"),
                     Length::LllVar(max) => assert!(max <= 999, "field {field}: LllVar({max})"),
                     Length::Fixed(_) => {}

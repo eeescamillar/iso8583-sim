@@ -145,8 +145,9 @@ mod tests {
         // Con el perfil por defecto el campo 4 es N y rechazaría "12X" al
         // construirlo. Un perfil que lo declare AN permite ejercitar la rama
         // defensiva: el switch nunca debe leer un monto inválido como cero.
-        let profile =
-            Profile::simulator().with_field(4, FieldSpec::new(Kind::AN, Length::Fixed(12)));
+        let profile = Profile::simulator()
+            .with_field(4, FieldSpec::new(Kind::AN, Length::Fixed(12)))
+            .unwrap();
 
         let mut request = Message::new("0200").unwrap();
         request.set_field_with(&profile, 3, "000000").unwrap();
