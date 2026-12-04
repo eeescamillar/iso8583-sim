@@ -238,6 +238,66 @@ mod tests {
     }
 
     #[test]
+    fn known_answer_vectors_with_zero_blocks() {
+        // KAT clásicos de DES; reproducidos con OpenSSL 3 (DES-ECB, sin relleno).
+        let all_zero = key(hex("0000000000000000"));
+        assert_eq!(
+            all_zero.encrypt(hex("0000000000000000")),
+            hex("8CA64DE9C1B123A7")
+        );
+
+        let des = key(hex("0123456789ABCDEF"));
+        assert_eq!(
+            des.encrypt(hex("0000000000000000")),
+            hex("D5D44FF720683D0D")
+        );
+    }
+
+    #[test]
+    fn known_answer_vectors_with_ones_blocks() {
+        // KAT clásicos de DES; reproducidos con OpenSSL 3 (DES-ECB, sin relleno).
+        let all_ones = key(hex("FFFFFFFFFFFFFFFF"));
+        assert_eq!(
+            all_ones.encrypt(hex("FFFFFFFFFFFFFFFF")),
+            hex("7359B2163E4EDC58")
+        );
+
+        let des = key(hex("0123456789ABCDEF"));
+        assert_eq!(
+            des.encrypt(hex("FFFFFFFFFFFFFFFF")),
+            hex("59732356F36FDE06")
+        );
+    }
+
+    #[test]
+    fn fips_81_cbc_example() {
+        // FIPS 81, ejemplo CBC: clave 0123456789ABCDEF, IV 1234567890ABCDEF y
+        // el texto "Now is the time for all ". Se comprueban los tres bloques.
+        let des = key(hex("0123456789ABCDEF"));
+        let mut chain = hex("1234567890ABCDEF");
+
+        let plaintext = [
+            hex("4E6F772069732074"),
+            hex("68652074696D6520"),
+            hex("666F7220616C6C20"),
+        ];
+        let expected = [
+            hex("E5C7CDDE872BF27C"),
+            hex("43E934008C389C0F"),
+            hex("683788499A7C05F6"),
+        ];
+
+        for (block, expected) in plaintext.iter().zip(expected) {
+            let mut input = *block;
+            for (byte, previous) in input.iter_mut().zip(chain) {
+                *byte ^= previous;
+            }
+            chain = des.encrypt(input);
+            assert_eq!(chain, expected);
+        }
+    }
+
+    #[test]
     fn decrypt_reverses_encrypt() {
         let des = key(hex("0123456789ABCDEF"));
         for block in [
@@ -252,14 +312,23 @@ mod tests {
 
     #[test]
     fn key_parity_bits_do_not_change_the_result() {
-        let plain = hex("0123456789ABCDEF");
         let mut with_parity = hex("0123456789ABCDEF");
-        // Alterar los bits de paridad de cada octeto no debe cambiar el cifrado.
+        // Alterar el bit de paridad de cada octeto no debe cambiar el cifrado.
         for byte in &mut with_parity {
             *byte ^= 0x01;
         }
-        let first = key(hex("0123456789ABCDEF")).encrypt(plain);
-        let second = key(with_parity).encrypt(plain);
-        assert_eq!(first, second);
+        assert_eq!(with_parity, hex("0022446688AACCEE"));
+
+        let normal = key(hex("0123456789ABCDEF"));
+        let parity = key(with_parity);
+
+        for plain in [
+            hex("0000000000000000"),
+            hex("FFFFFFFFFFFFFFFF"),
+            hex("4E6F772069732074"),
+            hex("0123456789ABCDEF"),
+        ] {
+            assert_eq!(normal.encrypt(plain), parity.encrypt(plain));
+        }
     }
 }

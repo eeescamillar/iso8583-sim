@@ -243,6 +243,10 @@ cargo clippy --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
+Los vectores criptográficos, su fuente, llaves, IV, relleno y comandos de
+OpenSSL para reproducirlos están en
+[`docs/crypto-vectors.md`](docs/crypto-vectors.md).
+
 Prueba de humo con el ejemplo en crudo:
 
 ```sh

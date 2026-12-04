@@ -171,7 +171,20 @@ mod tests {
     #[test]
     fn empty_message_uses_one_zero_block() {
         let key = key("0123456789ABCDEF");
+
+        // Convención del proyecto: el mensaje vacío se trata como un bloque
+        // de ocho ceros. Por eso ambos valores producen el mismo MAC.
         assert_eq!(compute_mac(&key, b""), compute_mac(&key, &[0u8; BLOCK_LEN]));
+    }
+
+    #[test]
+    fn two_zero_blocks_are_not_the_empty_message() {
+        let key = key("0123456789ABCDEF");
+
+        assert_ne!(
+            compute_mac(&key, b""),
+            compute_mac(&key, &[0u8; 2 * BLOCK_LEN])
+        );
     }
 
     #[test]
