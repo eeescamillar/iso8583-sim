@@ -186,6 +186,13 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
 - `authorize` no conserva estado entre llamadas. Para mantener una secuencia
   `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
   servidor comparte uno internamente.
+- La rotación MAC es simulada y usa dos llaves fijas: `SIMKEY01` al inicio y
+  `SIMKEY02` tras completar la secuencia. Sólo las ranuras MAC (`01xx` de P-53)
+  avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC. El
+  `164` que completa la rotación se verifica y su `0810` se firma con la llave
+  vieja; `SIMKEY02` entra en vigor para el siguiente mensaje. Repetir `163` o
+  `164` después de completar no vuelve a rotar. Un mensaje sin P-53 usa la
+  última ranura MAC completada.
 - El MAC viaja en P-64 o S-128 como 16 caracteres hexadecimales: 8 del MAC y 8
   ceros de relleno. La cobertura usa P-64 si todos los campos son `<= 64`, y
   S-128 en cuanto aparece un campo mayor que 64; en ese caso P-64 se ignora.
@@ -243,14 +250,15 @@ real y `mask_field` no cifra ni impide el acceso. Los logs deben imprimir el
 mensaje completo o pasar cada valor por `mask_field`.
 
 El HSM de `security` es igualmente simulado. Sus llaves son constantes del
-código (`SIMKEY01` por defecto), no hay hardware seguro, no hay gestión real de
-secretos y el cifrado de bloque es un Feistel didáctico, no DES. El MAC de 32
+código (`SIMKEY01` por defecto y `SIMKEY02` como llave posterior a la rotación),
+no hay hardware seguro, no hay gestión real de secretos y el cifrado de bloque
+es un Feistel didáctico, no DES. El MAC de 32
 bits imita la forma de un CBC-MAC y se representa como P-64/S-128, pero no es
 compatible con ANSI X9.9 ni con una red real. La comparación es por igualdad
-normal, no en tiempo constante. El POS y el switch comparten la misma llave
-fija, así que la firma de respuestas demuestra el flujo, no una autenticación
-real entre entidades. No uses este material ni este MAC para proteger
-transacciones reales.
+normal, no en tiempo constante. El POS y el switch comparten las mismas dos
+llaves fijas, así que la rotación y la firma de respuestas demuestran el flujo,
+no una autenticación real entre entidades. No uses este material ni este MAC
+para proteger transacciones reales.
 
 ## Limitaciones conocidas
 

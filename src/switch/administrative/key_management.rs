@@ -52,6 +52,12 @@ pub(crate) enum KeyRotationStatus {
 #[derive(Debug, Default)]
 pub struct KeyStore {
     slots: BTreeMap<String, KeyRotationStatus>,
+    /// Generación de llave MAC por ranura. Es sólo un contador: el material
+    /// criptográfico y su selección viven en el switch y en el HSM.
+    mac_generations: BTreeMap<String, u8>,
+    /// Última ranura MAC cuya rotación terminó. Sirve de llave activa para los
+    /// mensajes que no traen P-53.
+    active_mac_slot: Option<String>,
 }
 
 impl KeyStore {
@@ -70,6 +76,38 @@ impl KeyStore {
     fn set_status(&mut self, slot: &str, status: KeyRotationStatus) {
         self.slots.insert(slot.to_string(), status);
     }
+
+    /// Generación MAC activa de una ranura concreta (0 si nunca rotó).
+    pub(crate) fn mac_generation(&self, slot: &str) -> u8 {
+        self.mac_generations.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Generación MAC de la última ranura que completó una rotación.
+    pub(crate) fn active_mac_generation(&self) -> u8 {
+        self.active_mac_slot
+            .as_deref()
+            .map(|slot| self.mac_generation(slot))
+            .unwrap_or(0)
+    }
+
+    /// Registra que una ranura MAC completó una rotación.
+    ///
+    /// Las ranuras PIN (`00xx`) no cambian la llave MAC. La generación es
+    /// monótona; el switch decide a qué llave de prueba corresponde.
+    fn complete_mac_rotation(&mut self, slot: &str) {
+        if !is_mac_slot(slot) {
+            return;
+        }
+
+        let generation = self.mac_generations.entry(slot.to_string()).or_insert(0);
+        *generation = generation.saturating_add(1);
+        self.active_mac_slot = Some(slot.to_string());
+    }
+}
+
+/// ¿La ranura P-53 es de tipo MAC (`01xx`)?
+pub(crate) fn is_mac_slot(slot: &str) -> bool {
+    slot.get(..2) == Some("01")
 }
 
 /// Motivo por el que un mensaje de cambio de llaves no es aceptable.
@@ -139,7 +177,11 @@ fn transition(
                     KeyRotationStatus::Completed,
                 ],
             )?;
-            store.set_status(slot, KeyRotationStatus::NewKeyReceived);
+            // Repetir una llave ya confirmada no reabre la rotación: si la
+            // ranura estaba Completed, se queda Completed.
+            if store.status(slot) != KeyRotationStatus::Completed {
+                store.set_status(slot, KeyRotationStatus::NewKeyReceived);
+            }
         }
         KEY_VERIFICATION => {
             require(request, 120)?;
@@ -151,7 +193,13 @@ fn transition(
                     KeyRotationStatus::Completed,
                 ],
             )?;
+            let was_completed = store.status(slot) == KeyRotationStatus::Completed;
             store.set_status(slot, KeyRotationStatus::Completed);
+            // Sólo la transición NewKeyReceived -> Completed instala la llave.
+            // Un 164 repetido sobre una ranura ya completada no vuelve a rotar.
+            if !was_completed {
+                store.complete_mac_rotation(slot);
+            }
         }
         _ => unreachable!("is_key_code debe filtrar {code}"),
     }
@@ -200,8 +248,32 @@ mod tests {
         message(code, "0001000000000000", with_120, with_123)
     }
 
+    fn mac_slot_message(code: &str, with_120: bool, with_123: bool) -> Message {
+        message(code, "0103000000000000", with_120, with_123)
+    }
+
+    fn complete_mac_rotation(store: &mut KeyStore) {
+        check(
+            CHANGE_REQUEST,
+            &mac_slot_message(CHANGE_REQUEST, false, true),
+            store,
+        )
+        .unwrap();
+        check(NEW_KEY, &mac_slot_message(NEW_KEY, true, true), store).unwrap();
+        check(
+            KEY_VERIFICATION,
+            &mac_slot_message(KEY_VERIFICATION, true, false),
+            store,
+        )
+        .unwrap();
+    }
+
     fn status(store: &KeyStore) -> KeyRotationStatus {
         store.status("0001")
+    }
+
+    fn mac_status(store: &KeyStore) -> KeyRotationStatus {
+        store.status("0103")
     }
 
     #[test]
@@ -294,6 +366,71 @@ mod tests {
         .unwrap();
 
         assert_eq!(status(&store), KeyRotationStatus::Completed);
+    }
+
+    #[test]
+    fn completed_mac_rotation_advances_the_generation() {
+        let mut store = KeyStore::new();
+        assert_eq!(store.mac_generation("0103"), 0);
+        assert_eq!(store.active_mac_generation(), 0);
+
+        complete_mac_rotation(&mut store);
+
+        assert_eq!(mac_status(&store), KeyRotationStatus::Completed);
+        assert_eq!(store.mac_generation("0103"), 1);
+        assert_eq!(store.active_mac_generation(), 1);
+    }
+
+    #[test]
+    fn pin_rotation_does_not_change_the_mac_generation() {
+        let mut store = KeyStore::new();
+        check(
+            CHANGE_REQUEST,
+            &slot_message(CHANGE_REQUEST, false, true),
+            &mut store,
+        )
+        .unwrap();
+        check(NEW_KEY, &slot_message(NEW_KEY, true, true), &mut store).unwrap();
+        check(
+            KEY_VERIFICATION,
+            &slot_message(KEY_VERIFICATION, true, false),
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(store.mac_generation("0001"), 0);
+        assert_eq!(store.active_mac_generation(), 0);
+    }
+
+    #[test]
+    fn repeated_verification_does_not_advance_the_generation_again() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation(&mut store);
+
+        check(
+            KEY_VERIFICATION,
+            &mac_slot_message(KEY_VERIFICATION, true, false),
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(store.mac_generation("0103"), 1);
+    }
+
+    #[test]
+    fn repetition_after_completion_keeps_the_slot_completed() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation(&mut store);
+
+        check(
+            KEY_REPETITION,
+            &mac_slot_message(KEY_REPETITION, true, true),
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(mac_status(&store), KeyRotationStatus::Completed);
+        assert_eq!(store.mac_generation("0103"), 1);
     }
 
     #[test]

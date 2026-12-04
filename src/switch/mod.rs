@@ -2,6 +2,7 @@
 
 mod administrative;
 mod authorization;
+mod mac_keys;
 mod server;
 mod validation;
 

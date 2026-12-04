@@ -1,9 +1,10 @@
 //! Decisión de autorización: traduce el resultado de las reglas a un código.
 
-use crate::security::{MacField, SimulatedHsm};
+use crate::security::{MacField, TestKey};
 use crate::{Message, MessageError, ResponseCode};
 
 use super::administrative::key_management::KeyStore;
+use super::mac_keys;
 use super::validation::{self, MacKeyManagementPolicy, MacRule, Rejection};
 
 /// Campos administrativos que se devuelven en el `0810` para que el cliente
@@ -53,7 +54,11 @@ pub fn authorize_with_state_and_policy(
     key_store: &mut KeyStore,
     key_mac_policy: MacKeyManagementPolicy,
 ) -> Result<Message, MessageError> {
-    let sign_response = authenticated_mac(request, key_mac_policy);
+    // La llave se elige antes de validar: un 164 que completa la rotación se
+    // autentica (y su respuesta se firma) con la llave vieja. La generación
+    // nueva queda activa para el siguiente mensaje.
+    let request_key = mac_keys::key_for_request(key_store, request);
+    let sign_response = authenticated_mac(request, key_mac_policy, request_key);
     let mut response = request.response()?;
     let code = match validation::check_with_state_and_policy(request, key_store, key_mac_policy) {
         Ok(()) => ResponseCode::Approved,
@@ -64,7 +69,7 @@ pub fn authorize_with_state_and_policy(
 
     if sign_response.is_some() {
         let field = MacField::for_message(&response);
-        SimulatedHsm::default().sign(&mut response, field)?;
+        mac_keys::hsm_for_key(request_key).sign(&mut response, field)?;
     }
 
     Ok(response)
@@ -77,6 +82,7 @@ pub fn authorize_with_state_and_policy(
 fn authenticated_mac(
     request: &Message,
     key_mac_policy: MacKeyManagementPolicy,
+    key: TestKey,
 ) -> Option<MacField> {
     let rule = validation::mac_rule_with_policy(request, key_mac_policy);
     if rule == MacRule::Forbidden {
@@ -95,7 +101,7 @@ fn authenticated_mac(
     }
 
     let field = MacField::for_message(request);
-    let valid = SimulatedHsm::default().verify_in(request, field).ok()?;
+    let valid = mac_keys::hsm_for_key(key).verify_in(request, field).ok()?;
 
     valid.then_some(field)
 }

@@ -4,11 +4,12 @@
 //! qué*. Traducir ese motivo a un [`ResponseCode`] es trabajo de
 //! [`authorize`](super::authorize).
 
-use crate::security::{HsmError, MacField, SimulatedHsm};
+use crate::security::{HsmError, MacField};
 use crate::{Message, SemanticError, semantic};
 
 use super::administrative::key_management::{KeyManagementError, KeyStore};
 use super::administrative::{self, AdministrativeError};
+use super::mac_keys;
 
 /// Límite de aprobación en centavos (50.000 = 500,00).
 pub(crate) const APPROVAL_LIMIT: u64 = 50_000;
@@ -128,7 +129,7 @@ pub(crate) fn check_with_state_and_policy(
 
     // Un 0800 es administrativo: no hay monto que autorizar.
     if request.mti() == "0800" {
-        check_mac(request, key_mac_policy)?;
+        check_mac(request, key_mac_policy, key_store)?;
         return administrative::check(request, key_store).map_err(admin_rejection);
     }
 
@@ -139,7 +140,7 @@ pub(crate) fn check_with_state_and_policy(
 
     // El MAC se comprueba antes que las reglas de negocio: una petición sin
     // autenticar no debe llegar a la decisión de autorización.
-    check_mac(request, key_mac_policy)?;
+    check_mac(request, key_mac_policy, key_store)?;
 
     // Sin estos campos no hay suficiente información para autorizar.
     if REQUIRED_0200
@@ -190,13 +191,17 @@ pub(crate) fn mac_rule_with_policy(
 }
 
 /// Aplica [`mac_rule`] al mensaje.
-fn check_mac(request: &Message, key_mac_policy: MacKeyManagementPolicy) -> Result<(), Rejection> {
+fn check_mac(
+    request: &Message,
+    key_mac_policy: MacKeyManagementPolicy,
+    key_store: &KeyStore,
+) -> Result<(), Rejection> {
     let has_mac = request.field(64).is_some() || request.field(128).is_some();
     let rule = mac_rule_with_policy(request, key_mac_policy);
 
     match rule {
-        MacRule::Required => verify_mac(request),
-        MacRule::Optional if has_mac => verify_mac(request),
+        MacRule::Required => verify_mac(request, key_store),
+        MacRule::Optional if has_mac => verify_mac(request, key_store),
         MacRule::Optional | MacRule::Ignored => Ok(()),
         MacRule::Forbidden if has_mac => Err(Rejection::UnexpectedMac),
         MacRule::Forbidden => Ok(()),
@@ -204,8 +209,8 @@ fn check_mac(request: &Message, key_mac_policy: MacKeyManagementPolicy) -> Resul
 }
 
 /// Recalcula el MAC en el campo que corresponde a la cobertura del mensaje.
-fn verify_mac(request: &Message) -> Result<(), Rejection> {
-    let hsm = SimulatedHsm::default();
+fn verify_mac(request: &Message, key_store: &KeyStore) -> Result<(), Rejection> {
+    let hsm = mac_keys::hsm_for_request(key_store, request);
     let field = MacField::for_message(request);
 
     match hsm.verify_in(request, field) {

@@ -27,6 +27,14 @@ impl TestKey {
         Self(*b"SIMKEY01")
     }
 
+    /// Llave sintética que instala una rotación MAC completada.
+    ///
+    /// Sigue siendo material fijo de prueba: la rotación es simulada, no hay
+    /// intercambio real de secretos.
+    pub const fn synthetic_rotated() -> Self {
+        Self(*b"SIMKEY02")
+    }
+
     /// Bytes de la llave.
     pub const fn as_bytes(&self) -> &[u8; TEST_KEY_LEN] {
         &self.0
@@ -66,6 +74,11 @@ impl TestKeyStore {
         Self::new(TestKey::synthetic())
     }
 
+    /// Almacén con la llave sintética posterior a una rotación.
+    pub const fn synthetic_rotated() -> Self {
+        Self::new(TestKey::synthetic_rotated())
+    }
+
     /// Llave de MAC de prueba.
     pub const fn mac(&self) -> TestKey {
         self.mac
@@ -79,7 +92,16 @@ mod tests {
     #[test]
     fn synthetic_key_is_fixed() {
         assert_eq!(TestKey::synthetic().as_bytes(), b"SIMKEY01");
+        assert_eq!(
+            TestKey::synthetic_rotated().as_bytes(),
+            b"SIMKEY02",
+            "la rotación simulada usa una segunda llave fija"
+        );
         assert_eq!(TestKeyStore::default().mac(), TestKey::synthetic());
+        assert_eq!(
+            TestKeyStore::synthetic_rotated().mac(),
+            TestKey::synthetic_rotated()
+        );
     }
 
     #[test]
