@@ -35,6 +35,9 @@ cargo run --quiet --bin pos -- --amount 10000 --stan 1
 
 # compra por encima del límite (50.000 centavos)
 cargo run --quiet --bin pos -- --amount 60000 --stan 2
+
+# rotación MAC completa (161 -> 162 -> 164) y compra con la llave nueva
+cargo run --quiet --bin pos -- --amount 10000 --stan 3 --rotate
 ```
 
 Ambos binarios aceptan `--addr` para usar otro puerto:
@@ -193,6 +196,11 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   vieja; `SIMKEY02` entra en vigor para el siguiente mensaje. Repetir `163` o
   `164` después de completar no vuelve a rotar. Un mensaje sin P-53 usa la
   última ranura MAC completada.
+- El POS mantiene su llave activa en memoria. Con `--rotate` ejecuta
+  `161 → 162 → 164`, verifica cada `0810` con la llave vigente y activa
+  `SIMKEY02` sólo tras aprobar el `164`; la compra siguiente se firma con la
+  llave nueva. La llave no se guarda en disco: cada ejecución nueva del POS
+  vuelve a empezar con `SIMKEY01`.
 - El MAC viaja en P-64 o S-128 como 16 caracteres hexadecimales: 8 del MAC y 8
   ceros de relleno. La cobertura usa P-64 si todos los campos son `<= 64`, y
   S-128 en cuanto aparece un campo mayor que 64; en ese caso P-64 se ignora.
