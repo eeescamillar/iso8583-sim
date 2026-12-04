@@ -1,31 +1,32 @@
-//! MAC didáctico del perfil simulado.
+//! MAC CBC de DES conforme a ANSI X9.9.
 //!
-//! La estructura imita un CBC-MAC: se parte el mensaje en bloques de 8 bytes,
-//! se encadenan con XOR y se cifra cada bloque, y del bloque final se toman los
-//! primeros 4 bytes (32 bits). El resultado se representa como 16 caracteres
-//! hexadecimales en P-64/S-128: 8 del MAC y 8 ceros de relleno.
+//! El mensaje se parte en bloques de 8 bytes, el último se rellena con ceros, y
+//! cada bloque se encadena con XOR y se cifra con DES usando IV = 0. El MAC es
+//! el último bloque cifrado, de 64 bits, y se representa como 16 caracteres
+//! hexadecimales en P-64/S-128.
 //!
-//! **No es DES ni ANSI X9.9.** El cifrado de bloque es un Feistel didáctico de
-//! 16 rondas pensado para que el flujo sea reproducible y fácil de leer. No
-//! tiene resistencia criptográfica y no debe usarse fuera del simulador.
+//! La construcción sigue ANSI X9.9 / FIPS 113 en su opción binaria. La
+//! cobertura del mensaje (qué bytes entran) y las llaves siguen siendo las del
+//! simulador: esto **no** es una implementación bancaria completa ni una
+//! biblioteca criptográfica de producción. DES ignora los bits de paridad de la
+//! llave.
 
 use std::fmt;
 
+use super::des::{BLOCK_LEN, DesKey};
+
 /// Bytes que ocupa el MAC antes de representarlo en hexadecimal.
-pub const MAC_LEN: usize = 4;
+pub const MAC_LEN: usize = 8;
 
 /// Longitud del campo P-64/S-128 en el wire: 16 caracteres hexadecimales.
 pub const MAC_FIELD_LEN: usize = 16;
 
-const BLOCK_LEN: usize = 8;
-const ROUNDS: u32 = 16;
-
-/// MAC de 32 bits.
+/// MAC X9.9 de 64 bits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mac([u8; MAC_LEN]);
 
 impl Mac {
-    /// Crea un MAC a partir de sus 4 bytes.
+    /// Crea un MAC a partir de sus 8 bytes.
     pub const fn from_bytes(bytes: [u8; MAC_LEN]) -> Self {
         Self(bytes)
     }
@@ -35,31 +36,26 @@ impl Mac {
         self.0
     }
 
-    /// Representación hexadecimal de 8 caracteres en mayúsculas.
+    /// Representación hexadecimal de 16 caracteres en mayúsculas.
     pub fn to_hex(self) -> String {
-        format!("{:08X}", u32::from_be_bytes(self.0))
+        format!("{:016X}", u64::from_be_bytes(self.0))
     }
 
-    /// Valor que viaja en P-64/S-128: MAC a la izquierda y ceros de relleno.
+    /// Valor que viaja en P-64/S-128: los 16 caracteres hexadecimales del MAC.
     pub fn to_field_value(self) -> String {
-        format!("{}00000000", self.to_hex())
+        self.to_hex()
     }
 
     /// Lee un P-64/S-128 ya canónico.
     ///
-    /// Exige 16 caracteres, los 8 primeros hexadecimales y los 8 últimos a
-    /// cero, que es el formato de este perfil.
+    /// Exige exactamente 16 caracteres hexadecimales; el MAC ocupa todo el
+    /// campo y no lleva relleno.
     pub fn parse_field(value: &str) -> Option<Self> {
-        let bytes = value.as_bytes();
-        if bytes.len() != MAC_FIELD_LEN
-            || bytes[..8].iter().any(|byte| !byte.is_ascii_hexdigit())
-            || bytes[8..].iter().any(|byte| *byte != b'0')
-        {
+        if value.len() != MAC_FIELD_LEN || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
 
-        let hex = value.get(..8)?;
-        let bytes = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+        let bytes = u64::from_str_radix(value, 16).ok()?.to_be_bytes();
         Some(Self(bytes))
     }
 }
@@ -76,7 +72,7 @@ impl fmt::Display for Mac {
     }
 }
 
-/// Calcula el MAC de `data` con una llave de 8 bytes.
+/// Calcula el MAC X9.9 de `data` con una llave DES de 8 bytes.
 ///
 /// `data` es el mensaje desde el MTI, con el bitmap, pero sin los valores de
 /// P-64/S-128. El llamador decide qué bytes excluye; [`SimulatedHsm`] lo hace
@@ -84,62 +80,72 @@ impl fmt::Display for Mac {
 ///
 /// [`SimulatedHsm`]: crate::security::SimulatedHsm
 pub fn compute_mac(key: &[u8; 8], data: &[u8]) -> Mac {
-    let mut chain = 0u64;
+    let des = DesKey::new(key);
+    let mut chain = [0u8; BLOCK_LEN];
     let mut chunks = data.chunks_exact(BLOCK_LEN);
 
     for chunk in &mut chunks {
-        let block = u64::from_be_bytes(
-            chunk
-                .try_into()
-                .expect("chunks_exact garantiza bloques de 8 bytes"),
-        );
-        chain = encrypt_block(key, block ^ chain);
+        let mut block = [0u8; BLOCK_LEN];
+        block.copy_from_slice(chunk);
+        xor_into(&mut block, &chain);
+        chain = des.encrypt(block);
     }
 
+    // El último bloque parcial se rellena con ceros a la derecha. Un mensaje
+    // vacío se trata como un bloque cero.
     let remainder = chunks.remainder();
     if !remainder.is_empty() || data.is_empty() {
         let mut block = [0u8; BLOCK_LEN];
         block[..remainder.len()].copy_from_slice(remainder);
-        chain = encrypt_block(key, u64::from_be_bytes(block) ^ chain);
+        xor_into(&mut block, &chain);
+        chain = des.encrypt(block);
     }
 
-    let bytes = chain.to_be_bytes();
-    Mac([bytes[0], bytes[1], bytes[2], bytes[3]])
+    Mac(chain)
 }
 
-/// Cifrado de bloque didáctico: Feistel de 16 rondas sobre dos mitades de 32 bits.
-fn encrypt_block(key: &[u8; 8], block: u64) -> u64 {
-    let key = u64::from_be_bytes(*key);
-    let mut left = (block >> 32) as u32;
-    let mut right = block as u32;
-
-    for round in 0..ROUNDS {
-        let subkey = round_key(key, round) as u32;
-        let mixed = right.rotate_left(5) ^ subkey;
-        let next = left ^ mixed;
-        left = right;
-        right = next;
+fn xor_into(block: &mut [u8; BLOCK_LEN], chain: &[u8; BLOCK_LEN]) {
+    for (byte, previous) in block.iter_mut().zip(chain) {
+        *byte ^= previous;
     }
-
-    (u64::from(left) << 32) | u64::from(right)
-}
-
-fn round_key(key: u64, round: u32) -> u64 {
-    mix(key ^ u64::from(round).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-}
-
-/// Mezcla de 64 bits inspirada en el finalizador de SplitMix64.
-fn mix(mut value: u64) -> u64 {
-    value ^= value >> 30;
-    value = value.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    value ^= value >> 27;
-    value = value.wrapping_mul(0x94D0_49BB_1331_11EB);
-    value ^ (value >> 31)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(hex: &str) -> [u8; 8] {
+        hex_bytes(hex)
+    }
+
+    fn hex_bytes(hex: &str) -> [u8; 8] {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect();
+        bytes.try_into().unwrap()
+    }
+
+    #[test]
+    fn x99_vector_uses_the_full_64_bit_mac() {
+        // Vector de FIPS 81 / ANSI X9.9 con IV = 0. La mitad izquierda
+        // (70A30640) coincide con el vector publicado de ISO 9797-1.
+        let mac = compute_mac(&key("0123456789ABCDEF"), b"Now is the time for all ");
+        assert_eq!(mac, Mac::from_bytes(hex_bytes("70A30640CC76DD8B")));
+        assert_eq!(&mac.to_hex()[..8], "70A30640");
+    }
+
+    #[test]
+    fn padded_message_vector() {
+        let mac = compute_mac(&key("0123456789ABCDEF"), b"1234567890");
+        assert_eq!(mac, Mac::from_bytes(hex_bytes("EFEE296AA6269548")));
+    }
+
+    #[test]
+    fn empty_message_uses_one_zero_block() {
+        let key = key("0123456789ABCDEF");
+        assert_eq!(compute_mac(&key, b""), compute_mac(&key, &[0u8; BLOCK_LEN]));
+    }
 
     #[test]
     fn mac_is_deterministic_and_key_dependent() {
@@ -151,17 +157,25 @@ mod tests {
     }
 
     #[test]
-    fn field_value_is_left_justified_and_zero_filled() {
-        let mac = Mac::from_bytes([0x78, 0xAF, 0xAF, 0x68]);
-        assert_eq!(mac.to_field_value(), "78AFAF6800000000");
-        assert_eq!(Mac::parse_field("78AFAF6800000000"), Some(mac));
-        assert_eq!(Mac::parse_field("78afaf6800000000"), Some(mac));
+    fn field_value_is_the_full_mac() {
+        let mac = Mac::from_bytes(hex_bytes("70A30640CC76DD8B"));
+        assert_eq!(mac.to_field_value(), "70A30640CC76DD8B");
+        assert_eq!(
+            Mac::parse_field("70A30640CC76DD8B"),
+            Some(mac),
+            "acepta mayúsculas"
+        );
+        assert_eq!(
+            Mac::parse_field("70a30640cc76dd8b"),
+            Some(mac),
+            "acepta minúsculas"
+        );
     }
 
     #[test]
-    fn parse_rejects_wrong_length_trailing_data_or_non_hex() {
-        assert_eq!(Mac::parse_field("78AFAF68"), None);
-        assert_eq!(Mac::parse_field("78AFAF6800000001"), None);
-        assert_eq!(Mac::parse_field("ZZZZZZZZ00000000"), None);
+    fn parse_rejects_wrong_length_or_non_hex() {
+        assert_eq!(Mac::parse_field("70A30640"), None);
+        assert_eq!(Mac::parse_field("70A30640CC76DD8B00"), None);
+        assert_eq!(Mac::parse_field("ZZZZZZZZZZZZZZZZ"), None);
     }
 }

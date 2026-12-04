@@ -11,8 +11,8 @@ producción; está pensado para aprender y para probar integraciones con datos
   el bitmap o en el prefijo de longitud.
 - MTI de 4 dígitos ASCII, campos ASCII y prefijos de longitud `LL`/`LLL`.
 - Enmascarado seguro de track 2, PIN block y MAC en `Debug`/`Display`.
-- HSM simulado con llaves fijas de prueba y MAC didáctico de 32 bits (no es
-  DES ni ANSI X9.9), con verificación por recálculo.
+- HSM simulado con llaves fijas de prueba y MAC CBC de DES conforme a ANSI
+  X9.9 (64 bits), con verificación por recálculo.
 - Switch TCP con framing `[u16 big-endian][mensaje]`, pool de workers y cola
   acotada (`DEFAULT_QUEUE_CAPACITY = 16`).
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
@@ -123,7 +123,8 @@ src/
 │  └─ response_code.rs         # ResponseCode del campo 39
 ├─ security/
 │  ├─ masking.rs               # SAFE_FIELDS + mask_field
-│  ├─ mac.rs                   # MAC didáctico + formato de P-64/S-128
+│  ├─ des.rs                   # DES de FIPS 46 para el CBC-MAC
+│  ├─ mac.rs                   # MAC ANSI X9.9 + formato de P-64/S-128
 │  ├─ key_management.rs        # llaves fijas de prueba
 │  └─ simulated_hsm.rs         # calcular/verificar MAC sobre un mensaje
 ├─ semantic/mod.rs             # reglas de perfil (48/53/123/125)
@@ -201,13 +202,15 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   `SIMKEY02` sólo tras aprobar el `164`; la compra siguiente se firma con la
   llave nueva. La llave no se guarda en disco: cada ejecución nueva del POS
   vuelve a empezar con `SIMKEY01`.
-- El MAC viaja en P-64 o S-128 como 16 caracteres hexadecimales: 8 del MAC y 8
-  ceros de relleno. La cobertura usa P-64 si todos los campos son `<= 64`, y
-  S-128 en cuanto aparece un campo mayor que 64; en ese caso P-64 se ignora.
-  `SimulatedHsm::authenticate` calcula sobre el MTI, el bitmap y los demás
-  campos, y excluye el valor del propio P-64/S-128. `SimulatedHsm::verify_in`
-  recalcula y compara el campo que corresponde; no basta con comprobar que
-  tenga 16 caracteres.
+- El MAC viaja en P-64 o S-128 como los 16 caracteres hexadecimales del MAC
+  completo de 64 bits. Es un CBC-MAC de DES (ANSI X9.9): bloques de 8 bytes,
+  último bloque relleno con ceros a la derecha, encadenado con XOR e IV = 0. La
+  cobertura usa P-64 si todos los campos son `<= 64`, y S-128 en cuanto aparece
+  un campo mayor que 64; en ese caso P-64 se ignora. `SimulatedHsm::authenticate`
+  calcula sobre el MTI, el bitmap y los demás campos, y excluye el valor del
+  propio P-64/S-128. `SimulatedHsm::verify_in` recalcula y compara el campo que
+  corresponde; no basta con comprobar que tenga 16 caracteres. Las llaves
+  `SIMKEY01`/`SIMKEY02` son ASCII de 8 bytes y DES ignora sus bits de paridad.
 - Las compras `0200` exigen MAC: sin MAC, con formato inválido o con un mensaje
   alterado, el switch responde `39 = 30` antes de evaluar el monto. El POS firma
   su petición con el HSM por defecto. El MAC de `161`–`164` es configurable:
@@ -259,14 +262,16 @@ mensaje completo o pasar cada valor por `mask_field`.
 
 El HSM de `security` es igualmente simulado. Sus llaves son constantes del
 código (`SIMKEY01` por defecto y `SIMKEY02` como llave posterior a la rotación),
-no hay hardware seguro, no hay gestión real de secretos y el cifrado de bloque
-es un Feistel didáctico, no DES. El MAC de 32
-bits imita la forma de un CBC-MAC y se representa como P-64/S-128, pero no es
-compatible con ANSI X9.9 ni con una red real. La comparación es por igualdad
-normal, no en tiempo constante. El POS y el switch comparten las mismas dos
-llaves fijas, así que la rotación y la firma de respuestas demuestran el flujo,
-no una autenticación real entre entidades. No uses este material ni este MAC
-para proteger transacciones reales.
+no hay hardware seguro ni gestión real de secretos. El cálculo del MAC sí es el
+algoritmo de ANSI X9.9: CBC-MAC de DES con IV = 0, 64 bits y llave de 8 bytes.
+La implementación de DES (`security::des`) es didáctica y en Rust seguro, pero
+no está endurecida contra ataques de canal lateral ni sustituye a una biblioteca
+criptográfica revisada. La cobertura del mensaje es la del simulador, no una
+normalización bancaria completa. La comparación es por igualdad normal, no en
+tiempo constante. El POS y el switch comparten las mismas dos llaves fijas, así
+que la rotación y la firma de respuestas demuestran el flujo, no una
+autenticación real entre entidades. No uses este material ni este MAC para
+proteger transacciones reales.
 
 ## Limitaciones conocidas
 
@@ -276,10 +281,11 @@ para proteger transacciones reales.
 - El apagado espera a las conexiones activas; un cliente conectado y callado
   puede retrasarlo hasta el timeout de lectura de 60 s. Las conexiones que aún
   están en la cola se descartan al apagar.
-- Es un simulador: no implementa MAC real, cifrado ni reglas de una red real.
-  El HSM usa llaves fijas y un Feistel didáctico. El switch valida el MAC de las
-  compras y firma las respuestas de peticiones autenticadas, pero todavía no hay
-  DES/X9.9.
+- Es un simulador: no hay HSM hardware, gestión real de secretos ni reglas de
+  una red real. El cálculo del MAC sí sigue ANSI X9.9 (CBC-MAC de DES), pero el
+  DES es didáctico y no está endurecido, las llaves son fijas y la cobertura del
+  mensaje es la del perfil. El switch valida el MAC de las compras y firma las
+  respuestas de peticiones autenticadas.
 
 ## Licencia
 

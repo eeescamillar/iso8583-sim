@@ -1,5 +1,6 @@
 //! Utilidades de seguridad: enmascarado, llaves de prueba, MAC y HSM simulado.
 
+mod des;
 mod key_management;
 mod mac;
 mod masking;
