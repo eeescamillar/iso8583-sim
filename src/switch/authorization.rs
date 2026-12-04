@@ -4,7 +4,7 @@ use crate::security::{MacField, SimulatedHsm};
 use crate::{Message, MessageError, ResponseCode};
 
 use super::administrative::key_management::KeyStore;
-use super::validation::{self, MacRule, Rejection};
+use super::validation::{self, MacKeyManagementPolicy, MacRule, Rejection};
 
 /// Campos administrativos que se devuelven en el `0810` para que el cliente
 /// pueda correlacionar la respuesta. El 123 (CSM) no se copia: contiene el
@@ -43,9 +43,19 @@ pub fn authorize_with_state(
     request: &Message,
     key_store: &mut KeyStore,
 ) -> Result<Message, MessageError> {
-    let sign_response = authenticated_mac(request);
+    authorize_with_state_and_policy(request, key_store, MacKeyManagementPolicy::Optional)
+}
+
+/// Como [`authorize_with_state`], pero permite fijar la política MAC de
+/// `161`–`164`.
+pub fn authorize_with_state_and_policy(
+    request: &Message,
+    key_store: &mut KeyStore,
+    key_mac_policy: MacKeyManagementPolicy,
+) -> Result<Message, MessageError> {
+    let sign_response = authenticated_mac(request, key_mac_policy);
     let mut response = request.response()?;
-    let code = match validation::check_with_state(request, key_store) {
+    let code = match validation::check_with_state_and_policy(request, key_store, key_mac_policy) {
         Ok(()) => ResponseCode::Approved,
         Err(rejection) => rejection_code(&rejection),
     };
@@ -64,8 +74,12 @@ pub fn authorize_with_state(
 ///
 /// La respuesta se firma únicamente si la petición venía autenticada. No se
 /// firma una respuesta a un MAC ausente, inválido o prohibido.
-fn authenticated_mac(request: &Message) -> Option<MacField> {
-    if validation::mac_rule(request) == MacRule::Forbidden {
+fn authenticated_mac(
+    request: &Message,
+    key_mac_policy: MacKeyManagementPolicy,
+) -> Option<MacField> {
+    let rule = validation::mac_rule_with_policy(request, key_mac_policy);
+    if rule == MacRule::Forbidden {
         return None;
     }
 
@@ -74,12 +88,16 @@ fn authenticated_mac(request: &Message) -> Option<MacField> {
         return None;
     }
 
+    // En Disabled, un MAC presente en 161-164 se ignora a efectos de negocio y
+    // por eso tampoco dispara la firma de la respuesta.
+    if rule == MacRule::Ignored {
+        return None;
+    }
+
     let field = MacField::for_message(request);
-    SimulatedHsm::default()
-        .verify_in(request, field)
-        .ok()
-        .filter(|valid| *valid)
-        .map(|_| field)
+    let valid = SimulatedHsm::default().verify_in(request, field).ok()?;
+
+    valid.then_some(field)
 }
 
 /// Copia los campos administrativos que sí pueden volver en el `0810`.
@@ -131,7 +149,10 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 
 #[cfg(test)]
 mod tests {
-    use super::{Rejection, authorize, authorize_with_state, error_response, rejection_code};
+    use super::{
+        MacKeyManagementPolicy, Rejection, authorize, authorize_with_state,
+        authorize_with_state_and_policy, error_response, rejection_code,
+    };
     use crate::switch::KeyStore;
     use crate::{MacField, Message, ResponseCode, SemanticError, SimulatedHsm};
 
@@ -225,6 +246,45 @@ mod tests {
         assert!(response.field(64).is_none());
         assert!(response.field(128).is_some());
 
+        let field = MacField::for_message(&response);
+        assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
+    }
+
+    #[test]
+    fn policy_required_rejects_an_unsigned_key_message() {
+        let mut store = KeyStore::new();
+        let request = key_message("161", false, true);
+        let response =
+            authorize_with_state_and_policy(&request, &mut store, MacKeyManagementPolicy::Required)
+                .unwrap();
+
+        assert_eq!(response.field(39), Some("30"));
+        assert!(response.field(64).is_none());
+        assert!(response.field(128).is_none());
+    }
+
+    #[test]
+    fn policy_disabled_accepts_and_does_not_sign_an_unsigned_key_message() {
+        let mut store = KeyStore::new();
+        let request = key_message("161", false, true);
+        let response =
+            authorize_with_state_and_policy(&request, &mut store, MacKeyManagementPolicy::Disabled)
+                .unwrap();
+
+        assert_eq!(response.field(39), Some("00"));
+        assert!(response.field(64).is_none());
+        assert!(response.field(128).is_none());
+    }
+
+    #[test]
+    fn policy_optional_keeps_the_current_signed_key_flow() {
+        let mut store = KeyStore::new();
+        let request = signed(key_message("161", false, true));
+        let response =
+            authorize_with_state_and_policy(&request, &mut store, MacKeyManagementPolicy::Optional)
+                .unwrap();
+
+        assert_eq!(response.field(39), Some("00"));
         let field = MacField::for_message(&response);
         assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
     }

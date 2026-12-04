@@ -195,8 +195,10 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   tenga 16 caracteres.
 - Las compras `0200` exigen MAC: sin MAC, con formato inválido o con un mensaje
   alterado, el switch responde `39 = 30` antes de evaluar el monto. El POS firma
-  su petición con el HSM por defecto. Los `161`–`164` verifican el MAC si viene,
-  pero todavía no lo exigen; la condición exacta de ese flujo está pendiente.
+  su petición con el HSM por defecto. El MAC de `161`–`164` es configurable:
+  `MacKeyManagementPolicy::Optional` (por defecto) lo verifica si viene,
+  `Required` lo exige y `Disabled` lo ignora. La condición no es una regla
+  universal del protocolo.
 - Si la petición venía con un MAC válido, el switch firma la respuesta
   `0210`/`0810` con la misma llave y el campo que corresponda a la cobertura de
   la respuesta. El POS verifica ese MAC antes de mostrar el resultado. Si el MAC

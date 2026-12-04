@@ -7,5 +7,6 @@ mod validation;
 
 pub use administrative::key_management::KeyStore;
 pub(crate) use authorization::error_response;
-pub use authorization::{authorize, authorize_with_state};
+pub use authorization::{authorize, authorize_with_state, authorize_with_state_and_policy};
 pub use server::{DEFAULT_QUEUE_CAPACITY, DEFAULT_WORKERS, Server, serve, serve_with_workers};
+pub use validation::MacKeyManagementPolicy;
