@@ -267,8 +267,10 @@ algoritmo de ANSI X9.9: CBC-MAC de DES con IV = 0, 64 bits y llave de 8 bytes.
 La implementación de DES (`security::des`) es didáctica y en Rust seguro, pero
 no está endurecida contra ataques de canal lateral ni sustituye a una biblioteca
 criptográfica revisada. La cobertura del mensaje es la del simulador, no una
-normalización bancaria completa. La comparación es por igualdad normal, no en
-tiempo constante. El POS y el switch comparten las mismas dos llaves fijas, así
+normalización bancaria completa. La comparación del MAC recorre siempre los 8
+bytes y acumula las diferencias, sin cortar en el primer byte distinto; eso
+reduce el canal temporal de la comparación, pero no elimina otros canales
+laterales. El POS y el switch comparten las mismas dos llaves fijas, así
 que la rotación y la firma de respuestas demuestran el flujo, no una
 autenticación real entre entidades. No uses este material ni este MAC para
 proteger transacciones reales.

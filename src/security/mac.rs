@@ -104,6 +104,24 @@ pub fn compute_mac(key: &[u8; 8], data: &[u8]) -> Mac {
     Mac(chain)
 }
 
+/// Compara dos MAC sin cortar en el primer byte distinto.
+///
+/// Recorre siempre los [`MAC_LEN`] bytes y acumula las diferencias con OR, de
+/// modo que el tiempo no depende de cuántos bytes coinciden. No pretende
+/// eliminar otros canales laterales (caché, microcódigo, etc.); solo evita la
+/// comparación temprana byte por byte.
+#[must_use]
+pub fn constant_time_eq(left: &[u8; MAC_LEN], right: &[u8; MAC_LEN]) -> bool {
+    let mut difference = 0u8;
+
+    for (left_byte, right_byte) in left.iter().zip(right) {
+        difference |= left_byte ^ right_byte;
+    }
+
+    // `black_box` dificulta que el optimizador reintroduzca un corte temprano.
+    std::hint::black_box(difference) == 0
+}
+
 fn xor_into(block: &mut [u8; BLOCK_LEN], chain: &[u8; BLOCK_LEN]) {
     for (byte, previous) in block.iter_mut().zip(chain) {
         *byte ^= previous;
@@ -177,5 +195,39 @@ mod tests {
         assert_eq!(Mac::parse_field("70A30640"), None);
         assert_eq!(Mac::parse_field("70A30640CC76DD8B00"), None);
         assert_eq!(Mac::parse_field("ZZZZZZZZZZZZZZZZ"), None);
+    }
+
+    #[test]
+    fn constant_time_eq_accepts_only_the_same_bytes() {
+        let mac = hex_bytes("70A30640CC76DD8B");
+
+        assert!(constant_time_eq(&mac, &mac));
+        assert!(constant_time_eq(&[0u8; MAC_LEN], &[0u8; MAC_LEN]));
+
+        // Cambiar cualquier bit de cualquier byte debe romper la igualdad.
+        for index in 0..MAC_LEN {
+            for bit in 0..8 {
+                let mut other = mac;
+                other[index] ^= 1 << bit;
+                assert!(
+                    !constant_time_eq(&mac, &other),
+                    "no detectó el cambio del bit {bit} del byte {index}"
+                );
+            }
+        }
+
+        assert!(!constant_time_eq(&mac, &[0u8; MAC_LEN]));
+        assert!(!constant_time_eq(&mac, &[0xFF; MAC_LEN]));
+    }
+
+    #[test]
+    fn constant_time_eq_is_symmetric() {
+        let left = hex_bytes("70A30640CC76DD8B");
+        let right = hex_bytes("70A30640CC76DD8C");
+
+        assert_eq!(
+            constant_time_eq(&left, &right),
+            constant_time_eq(&right, &left)
+        );
     }
 }

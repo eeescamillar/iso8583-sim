@@ -8,7 +8,7 @@ use crate::Message;
 use crate::MessageError;
 
 use super::key_management::TestKeyStore;
-use super::mac::{Mac, compute_mac};
+use super::mac::{Mac, compute_mac, constant_time_eq};
 
 /// Campo donde viaja el MAC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,8 +176,9 @@ impl SimulatedHsm {
         let number = field.number();
         let value = message.field(number).ok_or(HsmError::MissingMac)?;
         let stored = Mac::parse_field(value).ok_or(HsmError::MalformedMac { field: number })?;
+        let computed = self.compute(message)?;
 
-        Ok(self.compute(message)? == stored)
+        Ok(constant_time_eq(&computed.as_bytes(), &stored.as_bytes()))
     }
 }
 
@@ -290,6 +291,29 @@ mod tests {
         message.set_field(64, ZERO_MAC_FIELD).unwrap();
 
         assert!(!hsm.verify(&message).unwrap());
+    }
+
+    #[test]
+    fn verify_rejects_a_change_in_any_mac_nibble() {
+        let hsm = SimulatedHsm::default();
+        let mut message = purchase();
+        let original = hsm
+            .authenticate(&mut message, MacField::Primary)
+            .unwrap()
+            .to_field_value();
+
+        for index in 0..original.len() {
+            let mut altered = original.clone().into_bytes();
+            altered[index] = if altered[index] == b'0' { b'1' } else { b'0' };
+            message
+                .set_field(64, &String::from_utf8(altered).unwrap())
+                .unwrap();
+
+            assert!(!hsm.verify(&message).unwrap(), "nibble {index}");
+        }
+
+        message.set_field(64, &original).unwrap();
+        assert!(hsm.verify(&message).unwrap());
     }
 
     #[test]
