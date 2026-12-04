@@ -266,7 +266,10 @@ no hay hardware seguro ni gestión real de secretos. El cálculo del MAC sí es 
 algoritmo de ANSI X9.9: CBC-MAC de DES con IV = 0, 64 bits y llave de 8 bytes.
 La implementación de DES (`security::des`) es didáctica y en Rust seguro, pero
 no está endurecida contra ataques de canal lateral ni sustituye a una biblioteca
-criptográfica revisada. La cobertura del mensaje es la del simulador, no una
+criptográfica revisada. Las pruebas cubren vectores FIPS 81 de DES, X9.9 con
+IV = 0 y un vector CBC interno con IV distinto de cero; este último valida el
+encadenamiento, no es una variante del contrato X9.9. La cobertura del mensaje
+es la del simulador, no una
 normalización bancaria completa. La comparación del MAC recorre siempre los 8
 bytes y acumula las diferencias, sin cortar en el primer byte distinto; eso
 reduce el canal temporal de la comparación, pero no elimina otros canales

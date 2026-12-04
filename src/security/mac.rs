@@ -80,8 +80,17 @@ impl fmt::Display for Mac {
 ///
 /// [`SimulatedHsm`]: crate::security::SimulatedHsm
 pub fn compute_mac(key: &[u8; 8], data: &[u8]) -> Mac {
+    compute_mac_with_iv(key, data, &[0u8; BLOCK_LEN])
+}
+
+/// Variante interna del CBC-MAC que permite un IV distinto de cero.
+///
+/// ANSI X9.9 usa IV = 0, así que esta función existe solo para probar el
+/// mecanismo de encadenamiento contra referencias independientes. No forma
+/// parte del contrato público ni debe usarse para autenticar mensajes.
+fn compute_mac_with_iv(key: &[u8; 8], data: &[u8], iv: &[u8; BLOCK_LEN]) -> Mac {
     let des = DesKey::new(key);
-    let mut chain = [0u8; BLOCK_LEN];
+    let mut chain = *iv;
     let mut chunks = data.chunks_exact(BLOCK_LEN);
 
     for chunk in &mut chunks {
@@ -163,6 +172,75 @@ mod tests {
     fn empty_message_uses_one_zero_block() {
         let key = key("0123456789ABCDEF");
         assert_eq!(compute_mac(&key, b""), compute_mac(&key, &[0u8; BLOCK_LEN]));
+    }
+
+    #[test]
+    fn zero_iv_matches_the_public_contract() {
+        let key = key("0123456789ABCDEF");
+        let data = b"Now is the time for all ";
+
+        assert_eq!(
+            compute_mac(&key, data),
+            compute_mac_with_iv(&key, data, &[0u8; BLOCK_LEN])
+        );
+    }
+
+    #[test]
+    fn non_zero_iv_matches_an_independent_reference() {
+        // Referencia calculada con OpenSSL DES-CBC sin relleno:
+        //   printf 'Now is the time for all ' | \
+        //     openssl enc -des-cbc -K 0123456789ABCDEF -iv 1234567890ABCDEF -nopad
+        // Los 24 bytes de salida son tres bloques; el MAC es el último.
+        let key = key("0123456789ABCDEF");
+        let iv = hex_bytes("1234567890ABCDEF");
+
+        let aligned = compute_mac_with_iv(&key, b"Now is the time for all ", &iv);
+        assert_eq!(aligned, Mac::from_bytes(hex_bytes("683788499A7C05F6")));
+
+        // El mensaje de 10 bytes se completa con ceros hasta 16 bytes; el MAC
+        // vuelve a ser el último bloque CBC.
+        let padded = compute_mac_with_iv(&key, b"1234567890", &iv);
+        assert_eq!(padded, Mac::from_bytes(hex_bytes("5AA6FC549D73BAAB")));
+    }
+
+    #[test]
+    fn changing_only_the_iv_changes_the_mac() {
+        let key = key("0123456789ABCDEF");
+        let data = b"Now is the time for all ";
+
+        let zero_iv = compute_mac_with_iv(&key, data, &[0u8; BLOCK_LEN]);
+        let other_iv = compute_mac_with_iv(&key, data, &hex_bytes("1234567890ABCDEF"));
+
+        assert_ne!(zero_iv, other_iv);
+    }
+
+    #[test]
+    fn changing_the_key_changes_the_mac_with_the_same_iv() {
+        let iv = hex_bytes("1234567890ABCDEF");
+        let data = b"Now is the time for all ";
+
+        let first = compute_mac_with_iv(&key("0123456789ABCDEF"), data, &iv);
+        let second = compute_mac_with_iv(&key("FEDCBA9876543210"), data, &iv);
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn padding_distinguishes_aligned_from_unaligned_messages() {
+        let key = key("0123456789ABCDEF");
+
+        // 9 bytes: el bloque parcial se completa con ceros y coincide con el
+        // mismo dato ya rellenado hasta 16 bytes.
+        assert_eq!(
+            compute_mac(&key, b"123456789"),
+            compute_mac(&key, b"123456789\0\0\0\0\0\0\0")
+        );
+
+        // 8 bytes: ya está alineado, así que no se añade un bloque extra.
+        assert_ne!(
+            compute_mac(&key, b"12345678"),
+            compute_mac(&key, b"12345678\0\0\0\0\0\0\0\0")
+        );
     }
 
     #[test]
