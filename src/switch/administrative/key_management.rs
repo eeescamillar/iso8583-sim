@@ -11,9 +11,11 @@
 //! 3. `163` repite la llave si hace falta.
 //! 4. `164` verifica y completa el cambio.
 //!
-//! El estado vive en el switch, no en la conexión: cualquier cliente que use
-//! la misma ranura ve la misma secuencia. Es una simplificación del flujo
-//! maestro-esclavo, suficiente para el simulador.
+//! El estado se particiona por terminal: la identidad sale de P-41 y cada
+//! terminal conserva sus propias ranuras y generaciones. Una rotación del
+//! terminal A no cambia el estado del terminal B, aunque usen la misma ranura.
+//! Es una simplificación del flujo maestro-esclavo, suficiente para el
+//! simulador; P-41 no es una identidad autenticada por sí misma.
 
 use std::collections::BTreeMap;
 
@@ -45,48 +47,104 @@ pub(crate) enum KeyRotationStatus {
     Rejected,
 }
 
-/// Estado administrativo del switch para el cambio de llaves.
+/// Identidad lógica de un terminal, derivada de P-41.
 ///
-/// No expone las ranuras: el llamador sólo lo crea y lo pasa a
-/// [`authorize_with_state`](crate::switch::authorize_with_state).
+/// Es la clave de partición del estado administrativo. Se normaliza quitando
+/// los espacios de relleno de la derecha del campo `ANS`, de modo que la misma
+/// terminal no genere dos particiones por un padding distinto.
+///
+/// No es una identidad autenticada: sólo dice qué compartimento del simulador
+/// se usa. La confianza sigue viniendo del MAC.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TerminalId(String);
+
+impl TerminalId {
+    /// Construye una identidad a partir del valor de P-41.
+    ///
+    /// Devuelve `None` si, tras quitar el relleno, no queda ningún carácter.
+    pub(crate) fn new(value: &str) -> Option<Self> {
+        let trimmed = value.trim_end_matches(' ');
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(Self(trimmed.to_string()))
+        }
+    }
+
+    /// Identidad del terminal que envía `message`, si trae P-41 utilizable.
+    pub(crate) fn from_message(message: &Message) -> Option<Self> {
+        message.field(41).and_then(Self::new)
+    }
+
+    /// Como [`TerminalId::from_message`], pero exige que P-41 esté presente.
+    fn required_from_message(message: &Message) -> Result<Self, KeyManagementError> {
+        Self::from_message(message).ok_or(KeyManagementError::MissingField(41))
+    }
+}
+
+/// Estado administrativo de un terminal.
 #[derive(Debug, Default)]
-pub struct KeyStore {
+struct TerminalState {
     slots: BTreeMap<String, KeyRotationStatus>,
     /// Generación de llave MAC por ranura. Es sólo un contador: el material
     /// criptográfico y su selección viven en el switch y en el HSM.
     mac_generations: BTreeMap<String, u8>,
-    /// Última ranura MAC cuya rotación terminó. Sirve de llave activa para los
-    /// mensajes que no traen P-53.
+    /// Última ranura MAC cuya rotación terminó en este terminal. Sirve de llave
+    /// activa para los mensajes que no traen P-53.
     active_mac_slot: Option<String>,
 }
 
+/// Estado administrativo del switch para el cambio de llaves.
+///
+/// No expone las ranuras: el llamador sólo lo crea y lo pasa a
+/// [`authorize_with_state`](crate::switch::authorize_with_state). El estado se
+/// particiona por la identidad del terminal derivada de P-41.
+#[derive(Debug, Default)]
+pub struct KeyStore {
+    terminals: BTreeMap<TerminalId, TerminalState>,
+}
+
 impl KeyStore {
-    /// Crea un estado vacío: todas las ranuras están inactivas.
+    /// Crea un estado vacío: todas las terminales y ranuras están inactivas.
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn status(&self, slot: &str) -> KeyRotationStatus {
-        self.slots
-            .get(slot)
+    fn terminal(&self, terminal: &TerminalId) -> Option<&TerminalState> {
+        self.terminals.get(terminal)
+    }
+
+    fn terminal_mut(&mut self, terminal: &TerminalId) -> &mut TerminalState {
+        self.terminals.entry(terminal.clone()).or_default()
+    }
+
+    fn status(&self, terminal: &TerminalId, slot: &str) -> KeyRotationStatus {
+        self.terminal(terminal)
+            .and_then(|state| state.slots.get(slot))
             .copied()
             .unwrap_or(KeyRotationStatus::Idle)
     }
 
-    fn set_status(&mut self, slot: &str, status: KeyRotationStatus) {
-        self.slots.insert(slot.to_string(), status);
+    fn set_status(&mut self, terminal: &TerminalId, slot: &str, status: KeyRotationStatus) {
+        self.terminal_mut(terminal)
+            .slots
+            .insert(slot.to_string(), status);
     }
 
     /// Generación MAC activa de una ranura concreta (0 si nunca rotó).
-    pub(crate) fn mac_generation(&self, slot: &str) -> u8 {
-        self.mac_generations.get(slot).copied().unwrap_or(0)
+    pub(crate) fn mac_generation(&self, terminal: &TerminalId, slot: &str) -> u8 {
+        self.terminal(terminal)
+            .and_then(|state| state.mac_generations.get(slot))
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Generación MAC de la última ranura que completó una rotación.
-    pub(crate) fn active_mac_generation(&self) -> u8 {
-        self.active_mac_slot
-            .as_deref()
-            .map(|slot| self.mac_generation(slot))
+    /// Generación MAC de la última ranura que completó una rotación en este
+    /// terminal.
+    pub(crate) fn active_mac_generation(&self, terminal: &TerminalId) -> u8 {
+        self.terminal(terminal)
+            .and_then(|state| state.active_mac_slot.as_deref())
+            .map(|slot| self.mac_generation(terminal, slot))
             .unwrap_or(0)
     }
 
@@ -94,14 +152,15 @@ impl KeyStore {
     ///
     /// Las ranuras PIN (`00xx`) no cambian la llave MAC. La generación es
     /// monótona; el switch decide a qué llave de prueba corresponde.
-    fn complete_mac_rotation(&mut self, slot: &str) {
+    fn complete_mac_rotation(&mut self, terminal: &TerminalId, slot: &str) {
         if !is_mac_slot(slot) {
             return;
         }
 
-        let generation = self.mac_generations.entry(slot.to_string()).or_insert(0);
+        let state = self.terminal_mut(terminal);
+        let generation = state.mac_generations.entry(slot.to_string()).or_insert(0);
         *generation = generation.saturating_add(1);
-        self.active_mac_slot = Some(slot.to_string());
+        state.active_mac_slot = Some(slot.to_string());
     }
 }
 
@@ -135,6 +194,9 @@ pub(crate) fn check(
     request: &Message,
     store: &mut KeyStore,
 ) -> Result<(), KeyManagementError> {
+    // P-41 identifica la partición de estado. Sin terminal no hay secuencia
+    // administrativa que valga.
+    let terminal = TerminalId::required_from_message(request)?;
     let slot = request
         .field(53)
         .ok_or(KeyManagementError::MissingField(53))?;
@@ -142,9 +204,9 @@ pub(crate) fn check(
     // primeros caracteres; cortar el prefijo no puede fallar.
     let slot = &slot[..4];
 
-    let result = transition(code, request, store, slot);
+    let result = transition(code, request, store, &terminal, slot);
     if matches!(result, Err(KeyManagementError::Sequence)) {
-        store.set_status(slot, KeyRotationStatus::Rejected);
+        store.set_status(&terminal, slot, KeyRotationStatus::Rejected);
     }
     result
 }
@@ -153,24 +215,26 @@ fn transition(
     code: &str,
     request: &Message,
     store: &mut KeyStore,
+    terminal: &TerminalId,
     slot: &str,
 ) -> Result<(), KeyManagementError> {
     match code {
         CHANGE_REQUEST => {
             require(request, 123)?;
-            store.set_status(slot, KeyRotationStatus::ChangeRequested);
+            store.set_status(terminal, slot, KeyRotationStatus::ChangeRequested);
         }
         NEW_KEY => {
             require(request, 120)?;
             require(request, 123)?;
-            ensure_status(store, slot, &[KeyRotationStatus::ChangeRequested])?;
-            store.set_status(slot, KeyRotationStatus::NewKeyReceived);
+            ensure_status(store, terminal, slot, &[KeyRotationStatus::ChangeRequested])?;
+            store.set_status(terminal, slot, KeyRotationStatus::NewKeyReceived);
         }
         KEY_REPETITION => {
             require(request, 120)?;
             require(request, 123)?;
             ensure_status(
                 store,
+                terminal,
                 slot,
                 &[
                     KeyRotationStatus::NewKeyReceived,
@@ -179,26 +243,27 @@ fn transition(
             )?;
             // Repetir una llave ya confirmada no reabre la rotación: si la
             // ranura estaba Completed, se queda Completed.
-            if store.status(slot) != KeyRotationStatus::Completed {
-                store.set_status(slot, KeyRotationStatus::NewKeyReceived);
+            if store.status(terminal, slot) != KeyRotationStatus::Completed {
+                store.set_status(terminal, slot, KeyRotationStatus::NewKeyReceived);
             }
         }
         KEY_VERIFICATION => {
             require(request, 120)?;
             ensure_status(
                 store,
+                terminal,
                 slot,
                 &[
                     KeyRotationStatus::NewKeyReceived,
                     KeyRotationStatus::Completed,
                 ],
             )?;
-            let was_completed = store.status(slot) == KeyRotationStatus::Completed;
-            store.set_status(slot, KeyRotationStatus::Completed);
+            let was_completed = store.status(terminal, slot) == KeyRotationStatus::Completed;
+            store.set_status(terminal, slot, KeyRotationStatus::Completed);
             // Sólo la transición NewKeyReceived -> Completed instala la llave.
             // Un 164 repetido sobre una ranura ya completada no vuelve a rotar.
             if !was_completed {
-                store.complete_mac_rotation(slot);
+                store.complete_mac_rotation(terminal, slot);
             }
         }
         _ => unreachable!("is_key_code debe filtrar {code}"),
@@ -217,10 +282,11 @@ fn require(request: &Message, field: u8) -> Result<(), KeyManagementError> {
 
 fn ensure_status(
     store: &KeyStore,
+    terminal: &TerminalId,
     slot: &str,
     allowed: &[KeyRotationStatus],
 ) -> Result<(), KeyManagementError> {
-    if allowed.contains(&store.status(slot)) {
+    if allowed.contains(&store.status(terminal, slot)) {
         Ok(())
     } else {
         Err(KeyManagementError::Sequence)
@@ -231,10 +297,40 @@ fn ensure_status(
 mod tests {
     use super::*;
 
-    fn message(code: &str, p53: &str, with_120: bool, with_123: bool) -> Message {
+    const DEFAULT_TERMINAL: &str = "TERM0001";
+
+    fn terminal(id: &str) -> TerminalId {
+        TerminalId::new(id).unwrap()
+    }
+
+    fn terminal_message(
+        terminal_id: &str,
+        code: &str,
+        p53: &str,
+        with_120: bool,
+        with_123: bool,
+    ) -> Message {
         let mut request = Message::new("0800").unwrap();
+        request.set_field(41, terminal_id).unwrap();
         request.set_field(70, code).unwrap();
         request.set_field(53, p53).unwrap();
+        if with_120 {
+            request.set_field(120, "CHECK1").unwrap();
+        }
+        if with_123 {
+            request.set_field(123, "CSM(SIM/OK)").unwrap();
+        }
+        request
+    }
+
+    fn message(code: &str, p53: &str, with_120: bool, with_123: bool) -> Message {
+        terminal_message(DEFAULT_TERMINAL, code, p53, with_120, with_123)
+    }
+
+    fn message_without_terminal(code: &str, with_120: bool, with_123: bool) -> Message {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, code).unwrap();
+        request.set_field(53, "0103000000000000").unwrap();
         if with_120 {
             request.set_field(120, "CHECK1").unwrap();
         }
@@ -252,28 +348,46 @@ mod tests {
         message(code, "0103000000000000", with_120, with_123)
     }
 
-    fn complete_mac_rotation(store: &mut KeyStore) {
+    fn mac_slot_message_for(
+        terminal_id: &str,
+        code: &str,
+        with_120: bool,
+        with_123: bool,
+    ) -> Message {
+        terminal_message(terminal_id, code, "0103000000000000", with_120, with_123)
+    }
+
+    fn complete_mac_rotation_for(store: &mut KeyStore, terminal_id: &str) {
         check(
             CHANGE_REQUEST,
-            &mac_slot_message(CHANGE_REQUEST, false, true),
+            &mac_slot_message_for(terminal_id, CHANGE_REQUEST, false, true),
             store,
         )
         .unwrap();
-        check(NEW_KEY, &mac_slot_message(NEW_KEY, true, true), store).unwrap();
+        check(
+            NEW_KEY,
+            &mac_slot_message_for(terminal_id, NEW_KEY, true, true),
+            store,
+        )
+        .unwrap();
         check(
             KEY_VERIFICATION,
-            &mac_slot_message(KEY_VERIFICATION, true, false),
+            &mac_slot_message_for(terminal_id, KEY_VERIFICATION, true, false),
             store,
         )
         .unwrap();
+    }
+
+    fn complete_mac_rotation(store: &mut KeyStore) {
+        complete_mac_rotation_for(store, DEFAULT_TERMINAL);
     }
 
     fn status(store: &KeyStore) -> KeyRotationStatus {
-        store.status("0001")
+        store.status(&terminal(DEFAULT_TERMINAL), "0001")
     }
 
     fn mac_status(store: &KeyStore) -> KeyRotationStatus {
-        store.status("0103")
+        store.status(&terminal(DEFAULT_TERMINAL), "0103")
     }
 
     #[test]
@@ -289,6 +403,7 @@ mod tests {
     fn change_request_without_p53_fails() {
         let mut store = KeyStore::new();
         let mut request = Message::new("0800").unwrap();
+        request.set_field(41, DEFAULT_TERMINAL).unwrap();
         request.set_field(70, CHANGE_REQUEST).unwrap();
         request.set_field(123, "CSM(SIM/OK)").unwrap();
 
@@ -371,14 +486,15 @@ mod tests {
     #[test]
     fn completed_mac_rotation_advances_the_generation() {
         let mut store = KeyStore::new();
-        assert_eq!(store.mac_generation("0103"), 0);
-        assert_eq!(store.active_mac_generation(), 0);
+        let terminal = terminal(DEFAULT_TERMINAL);
+        assert_eq!(store.mac_generation(&terminal, "0103"), 0);
+        assert_eq!(store.active_mac_generation(&terminal), 0);
 
         complete_mac_rotation(&mut store);
 
         assert_eq!(mac_status(&store), KeyRotationStatus::Completed);
-        assert_eq!(store.mac_generation("0103"), 1);
-        assert_eq!(store.active_mac_generation(), 1);
+        assert_eq!(store.mac_generation(&terminal, "0103"), 1);
+        assert_eq!(store.active_mac_generation(&terminal), 1);
     }
 
     #[test]
@@ -398,8 +514,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(store.mac_generation("0001"), 0);
-        assert_eq!(store.active_mac_generation(), 0);
+        let terminal = terminal(DEFAULT_TERMINAL);
+        assert_eq!(store.mac_generation(&terminal, "0001"), 0);
+        assert_eq!(store.active_mac_generation(&terminal), 0);
     }
 
     #[test]
@@ -414,7 +531,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(store.mac_generation("0103"), 1);
+        assert_eq!(store.mac_generation(&terminal(DEFAULT_TERMINAL), "0103"), 1);
     }
 
     #[test]
@@ -430,7 +547,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(mac_status(&store), KeyRotationStatus::Completed);
-        assert_eq!(store.mac_generation("0103"), 1);
+        assert_eq!(store.mac_generation(&terminal(DEFAULT_TERMINAL), "0103"), 1);
     }
 
     #[test]
@@ -506,6 +623,129 @@ mod tests {
             Ok(())
         );
         assert_eq!(status(&store), KeyRotationStatus::ChangeRequested);
+    }
+
+    #[test]
+    fn key_messages_without_p41_are_rejected() {
+        let mut store = KeyStore::new();
+
+        for code in KNOWN {
+            let request = message_without_terminal(code, true, true);
+            assert_eq!(
+                check(code, &request, &mut store),
+                Err(KeyManagementError::MissingField(41)),
+                "{code} sin P-41 debe rechazarse"
+            );
+        }
+
+        // Un mensaje sin terminal no debe crear ninguna partición.
+        assert!(store.terminals.is_empty());
+    }
+
+    #[test]
+    fn a_blank_p41_is_not_a_valid_terminal() {
+        let mut store = KeyStore::new();
+        let mut request = message(CHANGE_REQUEST, "0103000000000000", false, true);
+        // P-41 es `ANS Fixed(16)` con mínimo 8: ocho espacios pasan la
+        // validación de campo, pero no identifican ningún terminal.
+        request.set_field(41, "        ").unwrap();
+
+        assert_eq!(
+            check(CHANGE_REQUEST, &request, &mut store),
+            Err(KeyManagementError::MissingField(41))
+        );
+        assert!(store.terminals.is_empty());
+    }
+
+    #[test]
+    fn terminals_rotate_the_same_slot_independently() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation_for(&mut store, "TERM0001");
+
+        let first = terminal("TERM0001");
+        let second = terminal("TERM0002");
+        assert_eq!(store.mac_generation(&first, "0103"), 1);
+        assert_eq!(store.mac_generation(&second, "0103"), 0);
+
+        complete_mac_rotation_for(&mut store, "TERM0002");
+
+        // Rotar la terminal B no altera la generación ya instalada en A.
+        assert_eq!(store.mac_generation(&first, "0103"), 1);
+        assert_eq!(store.mac_generation(&second, "0103"), 1);
+        assert_eq!(store.active_mac_generation(&first), 1);
+        assert_eq!(store.active_mac_generation(&second), 1);
+    }
+
+    #[test]
+    fn a_terminal_without_state_does_not_inherit_another_terminals_generation() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation_for(&mut store, "TERM0001");
+
+        let untouched = terminal("TERM0002");
+        assert_eq!(store.mac_generation(&untouched, "0103"), 0);
+        assert_eq!(store.active_mac_generation(&untouched), 0);
+        assert_eq!(store.status(&untouched, "0103"), KeyRotationStatus::Idle);
+    }
+
+    #[test]
+    fn generations_do_not_leak_between_terminals() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation_for(&mut store, "TERM0001");
+        complete_mac_rotation_for(&mut store, "TERM0001");
+        complete_mac_rotation_for(&mut store, "TERM0002");
+
+        assert_eq!(store.mac_generation(&terminal("TERM0001"), "0103"), 2);
+        assert_eq!(store.mac_generation(&terminal("TERM0002"), "0103"), 1);
+    }
+
+    #[test]
+    fn an_open_sequence_in_one_terminal_does_not_unblock_another() {
+        let mut store = KeyStore::new();
+        check(
+            CHANGE_REQUEST,
+            &mac_slot_message_for("TERM0001", CHANGE_REQUEST, false, true),
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(
+            check(
+                NEW_KEY,
+                &mac_slot_message_for("TERM0002", NEW_KEY, true, true),
+                &mut store
+            ),
+            Err(KeyManagementError::Sequence)
+        );
+        // La fase abierta de la terminal A permanece intacta.
+        assert_eq!(
+            store.status(&terminal("TERM0001"), "0103"),
+            KeyRotationStatus::ChangeRequested
+        );
+        assert_eq!(
+            store.status(&terminal("TERM0002"), "0103"),
+            KeyRotationStatus::Rejected
+        );
+    }
+
+    #[test]
+    fn repetition_stays_idempotent_within_its_terminal() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation_for(&mut store, "TERM0001");
+
+        check(
+            KEY_REPETITION,
+            &mac_slot_message_for("TERM0001", KEY_REPETITION, true, true),
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(store.mac_generation(&terminal("TERM0001"), "0103"), 1);
+        // La repetición de A no toca el estado de B.
+        assert_eq!(store.mac_generation(&terminal("TERM0002"), "0103"), 0);
+        assert_eq!(
+            store.status(&terminal("TERM0002"), "0103"),
+            KeyRotationStatus::Idle
+        );
     }
 
     #[test]

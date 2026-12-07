@@ -181,6 +181,7 @@ mod tests {
 
     fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
         let mut request = Message::new("0800").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
         request.set_field(70, code).unwrap();
         request.set_field(53, "0001000000000000").unwrap();
         if with_120 {

@@ -8,17 +8,25 @@ use crate::Message;
 use crate::security::{SimulatedHsm, TestKey, TestKeyStore};
 
 use super::KeyStore;
-use super::administrative::key_management::is_mac_slot;
+use super::administrative::key_management::{TerminalId, is_mac_slot};
 
 /// Llave MAC que corresponde a una petición.
 ///
-/// Si la petición trae P-53 de tipo MAC (`01xx`), manda la generación exacta de
-/// esa ranura. En cualquier otro caso se usa la última ranura MAC que completó
-/// una rotación, que es la llave activa para el tráfico sin P-53.
+/// El estado se consulta en la partición del terminal que identifica P-41. Si
+/// la petición trae P-53 de tipo MAC (`01xx`), manda la generación exacta de
+/// esa ranura dentro de ese terminal. En cualquier otro caso se usa la última
+/// ranura MAC que completó una rotación en el mismo terminal.
+///
+/// Una petición sin P-41 no tiene partición: se queda en la generación 0. Hoy
+/// eso sólo afecta a mensajes que no llegan a verificar MAC, porque las compras
+/// y la administración de llaves exigen P-41.
 pub(crate) fn key_for_request(store: &KeyStore, request: &Message) -> TestKey {
-    let generation = match key_slot(request) {
-        Some(slot) if is_mac_slot(slot) => store.mac_generation(slot),
-        _ => store.active_mac_generation(),
+    let generation = match TerminalId::from_message(request) {
+        Some(terminal) => match key_slot(request) {
+            Some(slot) if is_mac_slot(slot) => store.mac_generation(&terminal, slot),
+            _ => store.active_mac_generation(&terminal),
+        },
+        None => 0,
     };
 
     key_for_generation(generation)
@@ -59,7 +67,12 @@ mod tests {
     };
 
     fn message(code: &str, with_120: bool, with_123: bool) -> Message {
+        message_for("TERM0001", code, with_120, with_123)
+    }
+
+    fn message_for(terminal: &str, code: &str, with_120: bool, with_123: bool) -> Message {
         let mut request = Message::new("0800").unwrap();
+        request.set_field(41, terminal).unwrap();
         request.set_field(70, code).unwrap();
         request.set_field(53, "0103000000000000").unwrap();
         if with_120 {
@@ -77,6 +90,22 @@ mod tests {
         check(
             KEY_VERIFICATION,
             &message(KEY_VERIFICATION, true, false),
+            store,
+        )
+        .unwrap();
+    }
+
+    fn rotate_mac_for(store: &mut KeyStore, terminal: &str) {
+        check(
+            CHANGE_REQUEST,
+            &message_for(terminal, CHANGE_REQUEST, false, true),
+            store,
+        )
+        .unwrap();
+        check(NEW_KEY, &message_for(terminal, NEW_KEY, true, true), store).unwrap();
+        check(
+            KEY_VERIFICATION,
+            &message_for(terminal, KEY_VERIFICATION, true, false),
             store,
         )
         .unwrap();
@@ -115,6 +144,7 @@ mod tests {
         rotate_mac(&mut store);
 
         let mut other = Message::new("0800").unwrap();
+        other.set_field(41, "TERM0001").unwrap();
         other.set_field(70, "161").unwrap();
         other.set_field(53, "0101000000000000").unwrap();
         other.set_field(123, "CSM(SIM/OK)").unwrap();
@@ -130,10 +160,40 @@ mod tests {
         let mut purchase = Message::new("0200").unwrap();
         purchase.set_field(3, "000000").unwrap();
         purchase.set_field(4, "000000010000").unwrap();
+        purchase.set_field(41, "TERM0001").unwrap();
 
         assert_eq!(
             key_for_request(&store, &purchase),
             TestKey::synthetic_rotated()
         );
+    }
+
+    #[test]
+    fn rotating_one_terminal_does_not_change_another_terminals_key() {
+        let mut store = KeyStore::new();
+        rotate_mac_for(&mut store, "TERM0001");
+
+        // La misma ranura 0103, pero consultada para la terminal B, sigue en la
+        // llave inicial: la generación no se hereda entre particiones.
+        assert_eq!(
+            key_for_request(&store, &message_for("TERM0001", "161", false, true)),
+            TestKey::synthetic_rotated()
+        );
+        assert_eq!(
+            key_for_request(&store, &message_for("TERM0002", "161", false, true)),
+            TestKey::synthetic()
+        );
+    }
+
+    #[test]
+    fn a_terminal_without_p41_stays_in_the_initial_generation() {
+        let mut store = KeyStore::new();
+        rotate_mac(&mut store);
+
+        let mut purchase = Message::new("0200").unwrap();
+        purchase.set_field(3, "000000").unwrap();
+        purchase.set_field(4, "000000010000").unwrap();
+
+        assert_eq!(key_for_request(&store, &purchase), TestKey::synthetic());
     }
 }

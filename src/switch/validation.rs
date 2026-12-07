@@ -250,7 +250,9 @@ mod tests {
         parse_amount,
     };
     use crate::switch::KeyStore;
-    use crate::{FieldSpec, Kind, Length, MacField, Message, Profile, SimulatedHsm};
+    use crate::{
+        FieldSpec, Kind, Length, MacField, Message, Profile, SimulatedHsm, TestKey, TestKeyStore,
+    };
 
     fn check(request: &Message) -> Result<(), Rejection> {
         check_with_state(request, &mut KeyStore::new())
@@ -264,8 +266,17 @@ mod tests {
         request
     }
 
+    fn sign_with(key: TestKey, mut request: Message) -> Message {
+        let field = MacField::for_message(&request);
+        SimulatedHsm::new(TestKeyStore::new(key))
+            .authenticate(&mut request, field)
+            .unwrap();
+        request
+    }
+
     fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
         let mut request = Message::new("0800").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
         request.set_field(70, code).unwrap();
         request.set_field(53, "0001000000000000").unwrap();
         if with_120 {
@@ -469,6 +480,61 @@ mod tests {
         assert_eq!(
             check_with_state(&key_message("164", true, false), &mut store),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_a_key_message_without_p41() {
+        for code in ["161", "162", "163", "164"] {
+            let mut request = Message::new("0800").unwrap();
+            request.set_field(70, code).unwrap();
+            request.set_field(53, "0001000000000000").unwrap();
+            request.set_field(120, "CHECK1").unwrap();
+            request.set_field(123, "CSM(SIM/OK)").unwrap();
+
+            assert_eq!(
+                check(&request),
+                Err(Rejection::MissingAdministrativeField(41)),
+                "S-70 = {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_generations_are_isolated_between_terminals() {
+        let mut store = KeyStore::new();
+
+        // Rotación completa de 0103 para TERM0001, firmando con la generación
+        // vigente en cada paso.
+        for (code, with_120, with_123) in [
+            ("161", false, true),
+            ("162", true, true),
+            ("164", true, false),
+        ] {
+            let mut request = key_message(code, with_120, with_123);
+            request.set_field(53, "0103000000000000").unwrap();
+            let request = signed(request);
+            assert_eq!(
+                check_with_state(&request, &mut store),
+                Ok(()),
+                "S-70 = {code}"
+            );
+        }
+
+        // TERM0001 ya usa la llave rotada.
+        let mut first = purchase("000000010000", "000000");
+        first.set_field(41, "TERM0001").unwrap();
+        let first = sign_with(TestKey::synthetic_rotated(), first);
+        assert_eq!(check_with_state(&first, &mut store), Ok(()));
+
+        // La misma llave rotada no autentica una compra de TERM0002, que sigue
+        // en la generación 0: la rotación no se hereda entre terminales.
+        let mut second = purchase("000000010000", "000000");
+        second.set_field(41, "TERM0002").unwrap();
+        let second = sign_with(TestKey::synthetic_rotated(), second);
+        assert_eq!(
+            check_with_state(&second, &mut store),
+            Err(Rejection::InvalidMac)
         );
     }
 

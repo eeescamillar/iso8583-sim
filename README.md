@@ -180,11 +180,16 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
 - LOGON, LOGOFF y ECHO TEST no llevan MAC ni cambian el estado del switch.
   Si un `001`, `002` o `301` trae P-64/S-128, el switch lo rechaza con
   `39 = 30`.
-- El cambio de llaves sí tiene estado, compartido entre conexiones y workers:
+- El cambio de llaves sí tiene estado, compartido entre conexiones y workers,
+  pero **particionado por terminal**: el campo 41 (P-41) identifica la partición
+  y cada terminal conserva sus propias ranuras, fases y generaciones. Rotar una
+  ranura en la terminal A no cambia el estado de la terminal B, aunque usen el
+  mismo P-53.
   `161` pide el cambio, `162` entrega la llave, `163` la repite y `164` la
   verifica. Una secuencia fuera de orden responde `39 = 30` y obliga a empezar
-  de nuevo con `161`. Los cuatro mensajes exigen el campo 53; `161` exige
-  además el 123, `162` y `163` el 120 y el 123, y `164` el 120.
+  de nuevo con `161`. Los cuatro mensajes exigen los campos 41 y 53; `161` exige
+  además el 123, `162` y `163` el 120 y el 123, y `164` el 120. Un `161`–`164`
+  sin P-41 se rechaza (`39 = 30`) y no crea ninguna partición.
 - La ranura de llave son los cuatro primeros caracteres del campo 53 (tipo y
   dirección). El `0810` devuelve los campos 53 y 120, pero no el 123.
 - `authorize` no conserva estado entre llamadas. Para mantener una secuencia
@@ -195,8 +200,9 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC. El
   `164` que completa la rotación se verifica y su `0810` se firma con la llave
   vieja; `SIMKEY02` entra en vigor para el siguiente mensaje. Repetir `163` o
-  `164` después de completar no vuelve a rotar. Un mensaje sin P-53 usa la
-  última ranura MAC completada.
+  `164` después de completar no vuelve a rotar. Un mensaje que llega sin P-53
+  usa la última ranura MAC completada **en la misma terminal**; una terminal que
+  no ha rotado nunca permanece en la generación 0 y no hereda la llave de otra.
 - El POS mantiene su llave activa en memoria. Con `--rotate` ejecuta
   `161 → 162 → 164`, verifica cada `0810` con la llave vigente y activa
   `SIMKEY02` sólo tras aprobar el `164`; la compra siguiente se firma con la

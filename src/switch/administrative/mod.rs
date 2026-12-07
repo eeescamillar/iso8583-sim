@@ -46,6 +46,7 @@ mod tests {
 
     fn message(code: &str) -> Message {
         let mut request = Message::new("0800").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
         request.set_field(70, code).unwrap();
         request
     }

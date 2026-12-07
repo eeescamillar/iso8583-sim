@@ -19,7 +19,12 @@ fn sign_with(key: TestKey, mut message: Message) -> Message {
 }
 
 fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
+    terminal_key_message("TERM0001", code, with_120, with_123)
+}
+
+fn terminal_key_message(terminal: &str, code: &str, with_120: bool, with_123: bool) -> Message {
     let mut request = Message::new("0800").unwrap();
+    request.set_field(41, terminal).unwrap();
     request.set_field(70, code).unwrap();
     request.set_field(53, MAC_SLOT).unwrap();
     if with_120 {
@@ -32,11 +37,15 @@ fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
 }
 
 fn purchase(stan: &str) -> Message {
+    purchase_for("TERM0001", stan)
+}
+
+fn purchase_for(terminal: &str, stan: &str) -> Message {
     let mut request = Message::new("0200").unwrap();
     request.set_field(3, "000000").unwrap();
     request.set_field(4, "000000010000").unwrap();
     request.set_field(11, stan).unwrap();
-    request.set_field(41, "TERM0001").unwrap();
+    request.set_field(41, terminal).unwrap();
     request
 }
 
@@ -123,6 +132,78 @@ fn completed_rotation_switches_to_simkey02() {
     );
     assert_eq!(code(&new), Some("00"));
     assert!(verify_with(TestKey::synthetic_rotated(), &new));
+}
+
+#[test]
+fn terminals_rotate_their_keys_independently() {
+    let mut store = KeyStore::new();
+
+    // TERM0001 completa la rotación de 0103.
+    for (key_code, with_120, with_123) in [
+        ("161", false, true),
+        ("162", true, true),
+        ("164", true, false),
+    ] {
+        let request = sign_with(
+            TestKey::synthetic(),
+            terminal_key_message("TERM0001", key_code, with_120, with_123),
+        );
+        assert_eq!(code(&authorize(&mut store, request)), Some("00"));
+    }
+
+    // TERM0001 ya usa SIMKEY02.
+    let first = authorize(
+        &mut store,
+        sign_with(
+            TestKey::synthetic_rotated(),
+            purchase_for("TERM0001", "000010"),
+        ),
+    );
+    assert_eq!(code(&first), Some("00"));
+
+    // TERM0002 conserva SIMKEY01: la rotación de A no se hereda.
+    let inherited = authorize(
+        &mut store,
+        sign_with(
+            TestKey::synthetic_rotated(),
+            purchase_for("TERM0002", "000011"),
+        ),
+    );
+    assert_eq!(code(&inherited), Some("30"));
+
+    let untouched = authorize(
+        &mut store,
+        sign_with(TestKey::synthetic(), purchase_for("TERM0002", "000012")),
+    );
+    assert_eq!(code(&untouched), Some("00"));
+
+    // Rotar ahora TERM0002 tampoco afecta a la generación ya instalada en A.
+    for (code_, with_120, with_123) in [
+        ("161", false, true),
+        ("162", true, true),
+        ("164", true, false),
+    ] {
+        let request = sign_with(
+            TestKey::synthetic(),
+            terminal_key_message("TERM0002", code_, with_120, with_123),
+        );
+        assert_eq!(code(&authorize(&mut store, request)), Some("00"));
+    }
+
+    let stale = authorize(
+        &mut store,
+        sign_with(TestKey::synthetic(), purchase_for("TERM0001", "000013")),
+    );
+    assert_eq!(code(&stale), Some("30"));
+
+    let still_rotated = authorize(
+        &mut store,
+        sign_with(
+            TestKey::synthetic_rotated(),
+            purchase_for("TERM0001", "000014"),
+        ),
+    );
+    assert_eq!(code(&still_rotated), Some("00"));
 }
 
 #[test]

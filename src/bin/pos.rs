@@ -26,6 +26,9 @@ mod common;
 
 use common::flag_value;
 
+/// Terminal que ejecuta la rotación. P-41 particiona el estado del switch.
+const TERMINAL: &str = "TERM0001";
+
 /// Ranura P-53 de tipo MAC (`01`) y dirección bidireccional (`03`).
 const MAC_SLOT: &str = "0103000000000000";
 
@@ -62,7 +65,7 @@ fn purchase(amount: &str, stan: &str) -> Result<Message, Box<dyn Error>> {
     request.set_field(3, "000000")?;
     request.set_field(4, amount)?;
     request.set_field(11, stan)?;
-    request.set_field(41, "TERM0001")?;
+    request.set_field(41, TERMINAL)?;
     request.set_field(42, "MERCHANT0001")?;
     Ok(request)
 }
@@ -70,6 +73,7 @@ fn purchase(amount: &str, stan: &str) -> Result<Message, Box<dyn Error>> {
 /// Mensaje administrativo de la secuencia de rotación.
 fn rotation_message(code: &str) -> Result<Message, Box<dyn Error>> {
     let mut request = Message::new("0800")?;
+    request.set_field(41, TERMINAL)?;
     request.set_field(70, code)?;
     request.set_field(53, MAC_SLOT)?;
 
