@@ -70,7 +70,9 @@ pub(crate) enum MacRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MacKeyManagementPolicy {
     /// No se aplica autenticación MAC a `161`–`164`: no se exige y, si viene un
-    /// campo MAC, no se verifica.
+    /// campo MAC, no se verifica. Tampoco se comprueba la ambigüedad de
+    /// P-64/S-128: esa validación estructural vive en `verify_in`, que esta
+    /// política no invoca.
     Disabled,
     /// Si `161`–`164` trae MAC se verifica; si no, se acepta.
     ///
@@ -219,7 +221,8 @@ fn verify_mac(request: &Message, key_store: &KeyStore) -> Result<(), Rejection> 
             Err(Rejection::InvalidMac)
         }
         Err(HsmError::MissingMac) => Err(Rejection::MissingMac),
-        // `verify_in` no devuelve AmbiguousMac, pero el match debe ser exhaustivo.
+        // `verify_in` rechaza mensajes con los dos campos MAC a la vez; para
+        // autorización eso es un MAC inválido, no una compra autenticada.
         Err(HsmError::AmbiguousMac) => Err(Rejection::InvalidMac),
     }
 }
@@ -315,6 +318,19 @@ mod tests {
         request.set_field(70, "001").unwrap();
 
         assert_eq!(check(&request), Err(Rejection::MissingMac));
+    }
+
+    #[test]
+    fn rejects_a_purchase_with_both_mac_fields() {
+        // Monto fuera de límite: si la petición llegara a las reglas de
+        // negocio, el rechazo sería AmountOverLimit. Debe ganar el MAC.
+        let mut request = purchase("000000990000", "000000");
+        request.set_field(64, "0000000000000000").unwrap();
+        SimulatedHsm::default()
+            .sign(&mut request, MacField::Secondary)
+            .unwrap();
+
+        assert_eq!(check(&request), Err(Rejection::InvalidMac));
     }
 
     #[test]

@@ -206,7 +206,9 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   completo de 64 bits. Es un CBC-MAC de DES (ANSI X9.9): bloques de 8 bytes,
   último bloque relleno con ceros a la derecha, encadenado con XOR e IV = 0. La
   cobertura usa P-64 si todos los campos son `<= 64`, y S-128 en cuanto aparece
-  un campo mayor que 64; en ese caso P-64 se ignora. `SimulatedHsm::authenticate`
+  un campo mayor que 64; en ese caso P-64 se ignora. Un mensaje que traiga P-64
+  y S-128 a la vez se rechaza con `AmbiguousMac`, aunque uno de los dos tenga un
+  MAC válido. `SimulatedHsm::authenticate`
   calcula sobre el MTI, el bitmap y los demás campos, y excluye el valor del
   propio P-64/S-128. `SimulatedHsm::verify_in` recalcula y compara el campo que
   corresponde; no basta con comprobar que tenga 16 caracteres. Las llaves
@@ -215,8 +217,9 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   alterado, el switch responde `39 = 30` antes de evaluar el monto. El POS firma
   su petición con el HSM por defecto. El MAC de `161`–`164` es configurable:
   `MacKeyManagementPolicy::Optional` (por defecto) lo verifica si viene,
-  `Required` lo exige y `Disabled` lo ignora. La condición no es una regla
-  universal del protocolo.
+  `Required` lo exige y `Disabled` lo ignora. Con `Disabled` tampoco se
+  comprueba la ambigüedad de P-64/S-128: esa validación sólo corre cuando se
+  verifica el MAC. La condición no es una regla universal del protocolo.
 - Si la petición venía con un MAC válido, el switch firma la respuesta
   `0210`/`0810` con la misma llave y el campo que corresponda a la cobertura de
   la respuesta. El POS verifica ese MAC antes de mostrar el resultado. Si el MAC

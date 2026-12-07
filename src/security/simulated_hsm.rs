@@ -167,12 +167,20 @@ impl SimulatedHsm {
     /// en el mensaje devuelve [`HsmError::MissingMac`], aunque el otro campo
     /// tenga un valor: ese valor no cubre la cobertura esperada.
     ///
+    /// Un mensaje con P-64 y S-128 a la vez se rechaza siempre con
+    /// [`HsmError::AmbiguousMac`], aunque uno de los dos tenga un MAC válido.
+    /// La comprobación vive aquí para que la ambigüedad no dependa de que cada
+    /// llamador recuerde validarla.
+    ///
     /// # Errors
     ///
-    /// Las mismas que [`verify`](Self::verify), salvo
-    /// [`HsmError::AmbiguousMac`], que sólo tiene sentido cuando el llamador no
-    /// eligió el campo.
+    /// Las mismas que [`verify`](Self::verify), incluida
+    /// [`HsmError::AmbiguousMac`] cuando están los dos campos.
     pub fn verify_in(&self, message: &Message, field: MacField) -> Result<bool, HsmError> {
+        if message.field(PRIMARY_FIELD).is_some() && message.field(SECONDARY_FIELD).is_some() {
+            return Err(HsmError::AmbiguousMac);
+        }
+
         let number = field.number();
         let value = message.field(number).ok_or(HsmError::MissingMac)?;
         let stored = Mac::parse_field(value).ok_or(HsmError::MalformedMac { field: number })?;
@@ -244,6 +252,58 @@ mod tests {
         assert!(matches!(
             hsm.verify_in(&message, MacField::Primary),
             Err(HsmError::MissingMac)
+        ));
+    }
+
+    #[test]
+    fn verify_in_accepts_each_single_mac_field() {
+        let hsm = SimulatedHsm::default();
+
+        for field in [MacField::Primary, MacField::Secondary] {
+            let mut message = purchase();
+            hsm.authenticate(&mut message, field).unwrap();
+
+            assert!(
+                hsm.verify_in(&message, field).unwrap(),
+                "el campo {field:?} por sí solo debe verificarse"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_in_rejects_both_mac_fields() {
+        let hsm = SimulatedHsm::default();
+        let mut message = purchase();
+        message.set_field(PRIMARY_FIELD, ZERO_MAC_FIELD).unwrap();
+        message.set_field(SECONDARY_FIELD, ZERO_MAC_FIELD).unwrap();
+
+        assert!(matches!(
+            hsm.verify_in(&message, MacField::Primary),
+            Err(HsmError::AmbiguousMac)
+        ));
+        assert!(matches!(
+            hsm.verify_in(&message, MacField::Secondary),
+            Err(HsmError::AmbiguousMac)
+        ));
+    }
+
+    #[test]
+    fn verify_in_rejects_both_mac_fields_even_when_one_is_valid() {
+        let hsm = SimulatedHsm::default();
+        let mut message = purchase();
+        // Dejamos el P-64 presente y firmamos el S-128 sobre un bitmap que ya
+        // incluye ambos bits: el MAC de S-128 es válido, pero el mensaje sigue
+        // siendo ambiguo y no debe autenticarse.
+        message.set_field(PRIMARY_FIELD, ZERO_MAC_FIELD).unwrap();
+        hsm.sign(&mut message, MacField::Secondary).unwrap();
+
+        assert!(matches!(
+            hsm.verify_in(&message, MacField::Secondary),
+            Err(HsmError::AmbiguousMac)
+        ));
+        assert!(matches!(
+            hsm.verify_in(&message, MacField::Primary),
+            Err(HsmError::AmbiguousMac)
         ));
     }
 
