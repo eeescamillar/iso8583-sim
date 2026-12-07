@@ -191,7 +191,13 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   además el 123, `162` y `163` el 120 y el 123, y `164` el 120. Un `161`–`164`
   sin P-41 se rechaza (`39 = 30`) y no crea ninguna partición.
 - La ranura de llave son los cuatro primeros caracteres del campo 53 (tipo y
-  dirección). El `0810` devuelve los campos 53 y 120, pero no el 123.
+  dirección). Para MAC, `0101` (outbound) y `0102` (inbound) tienen
+  generaciones independientes; `0103` es un alias compuesto de ambas, no una
+  generación propia. Una operación `161`–`164` sobre `0103` valida y actualiza
+  las dos fases juntas. Si divergen, falla la secuencia y ambas quedan
+  `Rejected`; al completar `164`, avanzan ambas generaciones una sola vez. Esta
+  atomicidad es sólo en memoria y dentro del simulador: no sobrevive a una caída.
+  El `0810` devuelve los campos 53 y 120, pero no el 123.
 - `authorize` no conserva estado entre llamadas. Para mantener una secuencia
   `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
   servidor comparte uno internamente.

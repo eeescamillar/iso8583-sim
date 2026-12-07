@@ -71,10 +71,22 @@ mod tests {
     }
 
     fn message_for(terminal: &str, code: &str, with_120: bool, with_123: bool) -> Message {
+        message_for_slot(terminal, "0103", code, with_120, with_123)
+    }
+
+    fn message_for_slot(
+        terminal: &str,
+        slot: &str,
+        code: &str,
+        with_120: bool,
+        with_123: bool,
+    ) -> Message {
         let mut request = Message::new("0800").unwrap();
         request.set_field(41, terminal).unwrap();
         request.set_field(70, code).unwrap();
-        request.set_field(53, "0103000000000000").unwrap();
+        request
+            .set_field(53, &format!("{slot}000000000000"))
+            .unwrap();
         if with_120 {
             request.set_field(120, "CHECK1").unwrap();
         }
@@ -96,16 +108,25 @@ mod tests {
     }
 
     fn rotate_mac_for(store: &mut KeyStore, terminal: &str) {
+        rotate_mac_for_slot(store, terminal, "0103");
+    }
+
+    fn rotate_mac_for_slot(store: &mut KeyStore, terminal: &str, slot: &str) {
         check(
             CHANGE_REQUEST,
-            &message_for(terminal, CHANGE_REQUEST, false, true),
+            &message_for_slot(terminal, slot, CHANGE_REQUEST, false, true),
             store,
         )
         .unwrap();
-        check(NEW_KEY, &message_for(terminal, NEW_KEY, true, true), store).unwrap();
+        check(
+            NEW_KEY,
+            &message_for_slot(terminal, slot, NEW_KEY, true, true),
+            store,
+        )
+        .unwrap();
         check(
             KEY_VERIFICATION,
-            &message_for(terminal, KEY_VERIFICATION, true, false),
+            &message_for_slot(terminal, slot, KEY_VERIFICATION, true, false),
             store,
         )
         .unwrap();
@@ -139,17 +160,41 @@ mod tests {
     }
 
     #[test]
-    fn another_mac_slot_keeps_the_initial_key() {
+    fn rotating_both_directions_changes_both_keys() {
         let mut store = KeyStore::new();
         rotate_mac(&mut store);
 
-        let mut other = Message::new("0800").unwrap();
-        other.set_field(41, "TERM0001").unwrap();
-        other.set_field(70, "161").unwrap();
-        other.set_field(53, "0101000000000000").unwrap();
-        other.set_field(123, "CSM(SIM/OK)").unwrap();
+        // `0103` es el alias compuesto: instala la llave nueva en las dos
+        // direcciones, no en una tercera ranura.
+        for slot in ["0101", "0102"] {
+            let request = message_for_slot("TERM0001", slot, "161", false, true);
+            assert_eq!(
+                key_for_request(&store, &request),
+                TestKey::synthetic_rotated(),
+                "ranura {slot}"
+            );
+        }
+    }
 
-        assert_eq!(key_for_request(&store, &other), TestKey::synthetic());
+    #[test]
+    fn rotating_one_direction_keeps_the_other_initial() {
+        let mut store = KeyStore::new();
+        rotate_mac_for_slot(&mut store, "TERM0001", "0101");
+
+        assert_eq!(
+            key_for_request(
+                &store,
+                &message_for_slot("TERM0001", "0101", "161", false, true)
+            ),
+            TestKey::synthetic_rotated()
+        );
+        assert_eq!(
+            key_for_request(
+                &store,
+                &message_for_slot("TERM0001", "0102", "161", false, true)
+            ),
+            TestKey::synthetic()
+        );
     }
 
     #[test]
