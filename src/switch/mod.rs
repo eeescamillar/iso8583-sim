@@ -3,6 +3,10 @@
 mod administrative;
 mod authorization;
 mod mac_keys;
+// El registro todavía no está conectado a la autorización. Se compila en las
+// pruebas para fijar su contrato antes de integrarlo.
+#[cfg(test)]
+mod replay;
 mod server;
 mod validation;
 
