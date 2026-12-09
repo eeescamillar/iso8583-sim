@@ -17,7 +17,7 @@ producción; está pensado para aprender y para probar integraciones con datos
   acotada (`DEFAULT_QUEUE_CAPACITY = 16`).
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
   forma ordenada.
-- POS síncrono con `--amount`, `--stan` y `--addr`.
+- POS síncrono con `--amount`, `--stan`, `--addr`, `--rotate` y `--slot`.
 - Reglas semánticas para los campos 48, 53, 123 y 125 del perfil de simulación
   (no son reglas universales de ISO 8583). El campo 123 se interpreta siempre
   como CSM de Network Management.
@@ -38,6 +38,10 @@ cargo run --quiet --bin pos -- --amount 60000 --stan 2
 
 # rotación MAC completa (161 -> 162 -> 164) y compra con la llave nueva
 cargo run --quiet --bin pos -- --amount 10000 --stan 3 --rotate
+
+# rotar sólo outbound (0101) o sólo inbound (0102); sin --slot rota ambas
+cargo run --quiet --bin pos -- --amount 10000 --stan 4 --rotate --slot 0101
+cargo run --quiet --bin pos -- --amount 10000 --stan 5 --rotate --slot 0102
 ```
 
 Ambos binarios aceptan `--addr` para usar otro puerto:
@@ -219,12 +223,15 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC.
   Repetir `163` o `164` después de completar no vuelve a rotar. Una terminal que
   no ha rotado nunca permanece en la generación 0 y no hereda la llave de otra.
-- El POS mantiene una sola llave activa en memoria. Con `--rotate` ejecuta
-  `161 → 162 → 164`, verifica cada `0810` con la llave vigente y activa
-  `SIMKEY02` sólo tras aprobar el `164`; la compra siguiente se firma con la
-  llave nueva. La llave no se guarda en disco: cada ejecución nueva del POS
-  vuelve a empezar con `SIMKEY01`. La separación outbound/inbound en el POS
-  llegará con la rotación independiente desde el cliente.
+- El POS mantiene dos llaves en memoria, `outbound` e `inbound`, ambas
+  `SIMKEY01` al arrancar. Firma sus peticiones con `outbound` y verifica las
+  respuestas con `inbound`; la excepción es el `164` que cierra una rotación
+  outbound, cuya respuesta se verifica con la llave vieja de `outbound`. Con
+  `--rotate` ejecuta `161 → 162 → 164` y activa `SIMKEY02` sólo tras aprobar el
+  `164` y verificar su respuesta. `--slot 0101|0102|0103` (por defecto `0103`)
+  elige qué dirección rota; las direcciones no rotadas conservan su llave. Un
+  `--slot` inválido falla antes de conectar. Las llaves no se guardan en disco:
+  cada ejecución nueva del POS vuelve a empezar con `SIMKEY01` en ambas.
 - El MAC viaja en P-64 o S-128 como los 16 caracteres hexadecimales del MAC
   completo de 64 bits. Es un CBC-MAC de DES (ANSI X9.9): bloques de 8 bytes,
   último bloque relleno con ceros a la derecha, encadenado con XOR e IV = 0. La

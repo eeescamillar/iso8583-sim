@@ -4,14 +4,17 @@
 //!   cargo run --quiet --bin switch                              # terminal 1
 //!   cargo run --quiet --bin pos -- --amount 10000 --stan 1      # terminal 2
 //!   cargo run --quiet --bin pos -- --amount 10000 --stan 2 --rotate
+//!   cargo run --quiet --bin pos -- --amount 10000 --stan 3 --rotate --slot 0101
 //!
 //! El switch escucha en `127.0.0.1:8583` por defecto; ambos binarios aceptan
 //! `--addr 127.0.0.1:9000` para cambiarlo.
 //!
-//! Con `--rotate` el POS ejecuta `161 → 162 → 164`, verifica cada respuesta con
-//! la llave vigente y cambia a `SIMKEY02` sólo cuando el `164` se aprueba. La
-//! compra posterior se firma con la llave nueva. La llave activa vive en el
-//! proceso: una ejecución nueva del POS vuelve a empezar con `SIMKEY01`.
+//! `--slot` acepta `0101` (outbound), `0102` (inbound) o `0103` (ambas, por
+//! defecto). El POS mantiene dos llaves: firma sus peticiones con outbound y
+//! verifica las respuestas con inbound. El `164` que cierra una rotación
+//! outbound es la excepción: su respuesta se verifica con la llave vieja de
+//! outbound. Cada llave vive en el proceso: una ejecución nueva del POS vuelve
+//! a empezar con `SIMKEY01` en ambas direcciones.
 
 use std::error::Error;
 use std::io::{self, ErrorKind};
@@ -29,15 +32,95 @@ use common::flag_value;
 /// Terminal que ejecuta la rotación. P-41 particiona el estado del switch.
 const TERMINAL: &str = "TERM0001";
 
-/// Ranura P-53 de tipo MAC (`01`) y dirección bidireccional (`03`).
-const MAC_SLOT: &str = "0103000000000000";
+/// Prefijos de P-53 para las direcciones MAC.
+const MAC_OUTBOUND_SLOT: &str = "0101";
+const MAC_INBOUND_SLOT: &str = "0102";
+const MAC_BOTH_SLOT: &str = "0103";
 
 /// Códigos que ejecuta la rotación: petición, entrega y verificación.
 const ROTATION_CODES: [&str; 3] = ["161", "162", "164"];
 
+/// Dirección que se rota con `--slot`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Outbound,
+    Inbound,
+    Both,
+}
+
+impl Slot {
+    /// Valida `--slot` antes de abrir ninguna conexión.
+    fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
+        match value {
+            MAC_OUTBOUND_SLOT => Ok(Self::Outbound),
+            MAC_INBOUND_SLOT => Ok(Self::Inbound),
+            MAC_BOTH_SLOT => Ok(Self::Both),
+            _ => Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "--slot debe ser {MAC_OUTBOUND_SLOT}, {MAC_INBOUND_SLOT} o {MAC_BOTH_SLOT}"
+                ),
+            )
+            .into()),
+        }
+    }
+
+    /// Valor completo de P-53: prefijo de dirección y relleno.
+    fn p53(self) -> String {
+        let prefix = match self {
+            Self::Outbound => MAC_OUTBOUND_SLOT,
+            Self::Inbound => MAC_INBOUND_SLOT,
+            Self::Both => MAC_BOTH_SLOT,
+        };
+        format!("{prefix}000000000000")
+    }
+}
+
+/// Par de llaves MAC que el POS conoce para su terminal.
+#[derive(Clone, Copy)]
+struct TerminalKeys {
+    outbound: TestKey,
+    inbound: TestKey,
+}
+
+impl TerminalKeys {
+    fn initial() -> Self {
+        Self {
+            outbound: TestKey::synthetic(),
+            inbound: TestKey::synthetic(),
+        }
+    }
+
+    /// Activa `SIMKEY02` en las direcciones rotadas.
+    ///
+    /// Sólo se llama cuando el `164` fue aprobado y su respuesta se verificó.
+    fn activate(&mut self, slot: Slot) {
+        let rotated = TestKey::synthetic_rotated();
+        match slot {
+            Slot::Outbound => self.outbound = rotated,
+            Slot::Inbound => self.inbound = rotated,
+            Slot::Both => {
+                self.outbound = rotated;
+                self.inbound = rotated;
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rotate = args.iter().any(|arg| arg == "--rotate");
+    // La dirección se valida aunque no se use `--rotate`: un argumento erróneo
+    // no debe ignorarse.
+    let slot = match args.iter().position(|arg| arg == "--slot") {
+        Some(index) => {
+            let value = args.get(index + 1).ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "falta un valor para --slot")
+            })?;
+            Slot::parse(value)?
+        }
+        None => Slot::Both,
+    };
 
     let amount = flag_value(&args, "--amount")
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta --amount"))?;
@@ -46,14 +129,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let addr = flag_value(&args, "--addr").unwrap_or_else(|| DEFAULT_ADDR.to_string());
 
     let mut stream = TcpStream::connect(&addr)?;
-    let mut active_key = TestKey::synthetic();
+    let mut keys = TerminalKeys::initial();
 
     if rotate {
-        rotate_mac_key(&mut stream, &mut active_key)?;
+        rotate_mac_key(&mut stream, &mut keys, slot)?;
     }
 
     let request = purchase(&amount, &stan)?;
-    let response = exchange(&mut stream, active_key, request)?;
+    let response = exchange(&mut stream, request, keys.outbound, keys.inbound)?;
     print!("{response}");
 
     Ok(())
@@ -71,11 +154,11 @@ fn purchase(amount: &str, stan: &str) -> Result<Message, Box<dyn Error>> {
 }
 
 /// Mensaje administrativo de la secuencia de rotación.
-fn rotation_message(code: &str) -> Result<Message, Box<dyn Error>> {
+fn rotation_message(code: &str, slot: Slot) -> Result<Message, Box<dyn Error>> {
     let mut request = Message::new("0800")?;
     request.set_field(41, TERMINAL)?;
     request.set_field(70, code)?;
-    request.set_field(53, MAC_SLOT)?;
+    request.set_field(53, &slot.p53())?;
 
     match code {
         "161" => request.set_field(123, "CSM(SIM/OK)")?,
@@ -90,18 +173,33 @@ fn rotation_message(code: &str) -> Result<Message, Box<dyn Error>> {
     Ok(request)
 }
 
+/// Elige las llaves del POS para un paso de la rotación.
+///
+/// El terminal firma con la dirección que está rotando. La respuesta se verifica
+/// con inbound, salvo el `164` de outbound, que se responde con la llave vieja
+/// de esa misma dirección.
+fn rotation_keys(keys: TerminalKeys, slot: Slot, code: &str) -> (TestKey, TestKey) {
+    match (code, slot) {
+        ("164", Slot::Outbound) => (keys.outbound, keys.outbound),
+        (_, Slot::Inbound) => (keys.inbound, keys.inbound),
+        (_, Slot::Outbound | Slot::Both) => (keys.outbound, keys.inbound),
+    }
+}
+
 /// Firma la petición, la envía y verifica el MAC de la respuesta.
 ///
-/// La respuesta se comprueba con la misma llave que firmó la petición. En el
-/// `164` que completa la rotación esa llave todavía es la vieja, porque el
-/// switch cambia de generación después de responder.
+/// La petición se firma con `sign_key`; la respuesta se comprueba con
+/// `verify_key`. En el `164` que completa la rotación outbound ambas son la
+/// llave vieja de outbound, porque el switch cambia de generación después de
+/// responder.
 fn exchange(
     stream: &mut TcpStream,
-    key: TestKey,
     mut request: Message,
+    sign_key: TestKey,
+    verify_key: TestKey,
 ) -> Result<Message, Box<dyn Error>> {
     let field = MacField::for_message(&request);
-    hsm(key).authenticate(&mut request, field)?;
+    hsm(sign_key).authenticate(&mut request, field)?;
 
     let bytes = request.encode()?;
     write_frame(stream, &bytes)?;
@@ -112,7 +210,7 @@ fn exchange(
 
     // La respuesta a una petición autenticada también debe venir firmada.
     let field = MacField::for_message(&response);
-    match hsm(key).verify_in(&response, field) {
+    match hsm(verify_key).verify_in(&response, field) {
         Ok(true) => {}
         Ok(false) => {
             return Err(io::Error::new(
@@ -124,7 +222,7 @@ fn exchange(
         Err(HsmError::MissingMac) => {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "la respuesta no vino firmada; la llave activa del POS no coincide con la del switch",
+                "la respuesta no vino firmada; la llave del POS no coincide con la del switch",
             )
             .into());
         }
@@ -134,10 +232,15 @@ fn exchange(
     Ok(response)
 }
 
-/// Ejecuta `161 → 162 → 164` y activa `SIMKEY02` sólo si todo se aprueba.
-fn rotate_mac_key(stream: &mut TcpStream, active_key: &mut TestKey) -> Result<(), Box<dyn Error>> {
+/// Ejecuta `161 → 162 → 164` y activa las llaves sólo si todo se aprueba.
+fn rotate_mac_key(
+    stream: &mut TcpStream,
+    keys: &mut TerminalKeys,
+    slot: Slot,
+) -> Result<(), Box<dyn Error>> {
     for code in ROTATION_CODES {
-        let response = exchange(stream, *active_key, rotation_message(code)?)?;
+        let (sign_key, verify_key) = rotation_keys(*keys, slot, code);
+        let response = exchange(stream, rotation_message(code, slot)?, sign_key, verify_key)?;
 
         if response.field(39) != Some("00") {
             return Err(io::Error::new(
@@ -148,9 +251,8 @@ fn rotate_mac_key(stream: &mut TcpStream, active_key: &mut TestKey) -> Result<()
         }
     }
 
-    // El 164 se autenticó y se respondió con la llave vieja. A partir del
-    // siguiente mensaje el switch espera SIMKEY02.
-    *active_key = TestKey::synthetic_rotated();
+    // Todas las respuestas, incluida la del 164, se verificaron en `exchange`.
+    keys.activate(slot);
     Ok(())
 }
 
