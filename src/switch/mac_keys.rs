@@ -1,40 +1,78 @@
-//! Selección de la llave MAC activa.
+//! Selección de las llaves MAC activas.
 //!
 //! `KeyStore` sólo guarda generaciones administrativas; este módulo traduce
 //! esas generaciones a llaves de prueba. El HSM sigue sin conocer ISO 8583 y
 //! `KeyStore` sigue sin conocer material criptográfico.
+//!
+//! La dirección se interpreta desde el terminal identificado por P-41:
+//!
+//! - `0101` (outbound): el POS firma peticiones y el switch las verifica.
+//! - `0102` (inbound): el switch firma respuestas y el POS las verifica.
+//! - `0103` es un alias administrativo compuesto de ambas; no elige llave.
 
 use crate::Message;
 use crate::security::{SimulatedHsm, TestKey, TestKeyStore};
 
 use super::KeyStore;
-use super::administrative::key_management::{TerminalId, is_mac_slot};
+use super::administrative::key_management::{MAC_INBOUND_SLOT, MAC_OUTBOUND_SLOT, TerminalId};
 
-/// Llave MAC que corresponde a una petición.
+/// Par de llaves MAC que corresponden a una petición.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacKeys {
+    /// Llave con la que el switch verifica la petición entrante.
+    pub(crate) request: TestKey,
+    /// Llave con la que el switch firma la respuesta.
+    pub(crate) response: TestKey,
+}
+
+/// Elige el par de llaves MAC de una petición.
 ///
-/// El estado se consulta en la partición del terminal que identifica P-41. Si
-/// la petición trae P-53 de tipo MAC (`01xx`), manda la generación exacta de
-/// esa ranura dentro de ese terminal. En cualquier otro caso se usa la última
-/// ranura MAC que completó una rotación en el mismo terminal.
+/// Las peticiones se verifican con la generación outbound del terminal y las
+/// respuestas se firman con la generación inbound. P-53 no aporta generación:
+/// sólo decide, en la administración de llaves, qué dirección se está rotando.
+/// Una petición `0200` ignora P-53 para elegir llave.
 ///
-/// Una petición sin P-41 no tiene partición: se queda en la generación 0. Hoy
-/// eso sólo afecta a mensajes que no llegan a verificar MAC, porque las compras
-/// y la administración de llaves exigen P-41.
-pub(crate) fn key_for_request(store: &KeyStore, request: &Message) -> TestKey {
-    let generation = match TerminalId::from_message(request) {
-        Some(terminal) => match key_slot(request) {
-            Some(slot) if is_mac_slot(slot) => store.mac_generation(&terminal, slot),
-            _ => store.active_mac_generation(&terminal),
-        },
+/// Si P-41 no identifica un terminal, no hay partición y se devuelve la
+/// generación 0. Los mensajes que dependen de la identidad (compras y
+/// `161`–`164`) la validan antes de llegar aquí; el resto no verifica MAC, así
+/// que ese valor no autentica nada.
+pub(crate) fn keys_for_request(store: &KeyStore, request: &Message) -> MacKeys {
+    let terminal = TerminalId::from_message(request);
+    let generation = |slot: &str| match &terminal {
+        Some(terminal) => store.mac_generation(terminal, slot),
         None => 0,
     };
 
-    key_for_generation(generation)
+    let outbound = generation(MAC_OUTBOUND_SLOT);
+    let inbound = generation(MAC_INBOUND_SLOT);
+
+    // El terminal firma sus peticiones con la dirección outbound. La excepción
+    // es el paso administrativo que rota precisamente la dirección inbound: el
+    // terminal demuestra que conoce la llave de esa dirección.
+    let request_generation = if targets_inbound(request) {
+        inbound
+    } else {
+        outbound
+    };
+
+    // El switch responde con la dirección inbound. El `164` que cierra la
+    // rotación outbound usa esa misma llave vieja para que el POS compruebe que
+    // el switch todavía tenía la llave que se está reemplazando.
+    let response_generation = if closes_outbound_rotation(request) {
+        outbound
+    } else {
+        inbound
+    };
+
+    MacKeys {
+        request: key_for_generation(request_generation),
+        response: key_for_generation(response_generation),
+    }
 }
 
-/// HSM configurado con la llave que corresponde a la petición.
+/// HSM configurado con la llave que verifica la petición.
 pub(crate) fn hsm_for_request(store: &KeyStore, request: &Message) -> SimulatedHsm {
-    hsm_for_key(key_for_request(store, request))
+    hsm_for_key(keys_for_request(store, request).request)
 }
 
 /// HSM configurado con una llave ya elegida.
@@ -57,6 +95,20 @@ pub(crate) fn key_for_generation(generation: u8) -> TestKey {
 
 fn key_slot(request: &Message) -> Option<&str> {
     request.field(53).and_then(|value| value.get(..4))
+}
+
+fn is_key_administration(request: &Message) -> bool {
+    request.mti() == "0800" && matches!(request.field(70), Some("161" | "162" | "163" | "164"))
+}
+
+fn targets_inbound(request: &Message) -> bool {
+    is_key_administration(request) && key_slot(request) == Some(MAC_INBOUND_SLOT)
+}
+
+fn closes_outbound_rotation(request: &Message) -> bool {
+    request.mti() == "0800"
+        && request.field(70) == Some("164")
+        && key_slot(request) == Some(MAC_OUTBOUND_SLOT)
 }
 
 #[cfg(test)]
@@ -96,15 +148,19 @@ mod tests {
         request
     }
 
+    fn purchase(terminal: &str, p53: Option<&str>) -> Message {
+        let mut request = Message::new("0200").unwrap();
+        request.set_field(3, "000000").unwrap();
+        request.set_field(4, "000000010000").unwrap();
+        request.set_field(41, terminal).unwrap();
+        if let Some(value) = p53 {
+            request.set_field(53, value).unwrap();
+        }
+        request
+    }
+
     fn rotate_mac(store: &mut KeyStore) {
-        check(CHANGE_REQUEST, &message(CHANGE_REQUEST, false, true), store).unwrap();
-        check(NEW_KEY, &message(NEW_KEY, true, true), store).unwrap();
-        check(
-            KEY_VERIFICATION,
-            &message(KEY_VERIFICATION, true, false),
-            store,
-        )
-        .unwrap();
+        rotate_mac_for(store, "TERM0001");
     }
 
     fn rotate_mac_for(store: &mut KeyStore, terminal: &str) {
@@ -144,32 +200,21 @@ mod tests {
     }
 
     #[test]
-    fn completed_mac_rotation_changes_the_key_for_that_slot() {
+    fn completed_mac_rotation_advances_both_directions() {
         let mut store = KeyStore::new();
         assert_eq!(
-            key_for_request(&store, &message("161", false, true)),
+            keys_for_request(&store, &message("161", false, true)).request,
             TestKey::synthetic()
         );
 
         rotate_mac(&mut store);
 
-        assert_eq!(
-            key_for_request(&store, &message("161", false, true)),
-            TestKey::synthetic_rotated()
-        );
-    }
-
-    #[test]
-    fn rotating_both_directions_changes_both_keys() {
-        let mut store = KeyStore::new();
-        rotate_mac(&mut store);
-
         // `0103` es el alias compuesto: instala la llave nueva en las dos
         // direcciones, no en una tercera ranura.
-        for slot in ["0101", "0102"] {
+        for slot in [MAC_OUTBOUND_SLOT, MAC_INBOUND_SLOT] {
             let request = message_for_slot("TERM0001", slot, "161", false, true);
             assert_eq!(
-                key_for_request(&store, &request),
+                keys_for_request(&store, &request).request,
                 TestKey::synthetic_rotated(),
                 "ranura {slot}"
             );
@@ -179,38 +224,100 @@ mod tests {
     #[test]
     fn rotating_one_direction_keeps_the_other_initial() {
         let mut store = KeyStore::new();
-        rotate_mac_for_slot(&mut store, "TERM0001", "0101");
+        rotate_mac_for_slot(&mut store, "TERM0001", MAC_OUTBOUND_SLOT);
 
         assert_eq!(
-            key_for_request(
+            keys_for_request(
                 &store,
-                &message_for_slot("TERM0001", "0101", "161", false, true)
-            ),
+                &message_for_slot("TERM0001", MAC_OUTBOUND_SLOT, "161", false, true)
+            )
+            .request,
             TestKey::synthetic_rotated()
         );
         assert_eq!(
-            key_for_request(
+            keys_for_request(
                 &store,
-                &message_for_slot("TERM0001", "0102", "161", false, true)
-            ),
+                &message_for_slot("TERM0001", MAC_INBOUND_SLOT, "161", false, true)
+            )
+            .request,
             TestKey::synthetic()
         );
     }
 
     #[test]
-    fn requests_without_p53_use_the_active_rotated_key() {
+    fn purchases_use_outbound_to_verify_and_inbound_to_sign() {
+        let mut store = KeyStore::new();
+        rotate_mac_for_slot(&mut store, "TERM0001", MAC_OUTBOUND_SLOT);
+
+        let keys = keys_for_request(&store, &purchase("TERM0001", None));
+        assert_eq!(keys.request, TestKey::synthetic_rotated());
+        assert_eq!(
+            keys.response,
+            TestKey::synthetic(),
+            "la dirección inbound todavía no rotó"
+        );
+
+        rotate_mac_for_slot(&mut store, "TERM0001", MAC_INBOUND_SLOT);
+
+        let keys = keys_for_request(&store, &purchase("TERM0001", None));
+        assert_eq!(keys.request, TestKey::synthetic_rotated());
+        assert_eq!(keys.response, TestKey::synthetic_rotated());
+    }
+
+    #[test]
+    fn p53_does_not_select_the_request_key_of_a_purchase() {
         let mut store = KeyStore::new();
         rotate_mac(&mut store);
 
-        let mut purchase = Message::new("0200").unwrap();
-        purchase.set_field(3, "000000").unwrap();
-        purchase.set_field(4, "000000010000").unwrap();
-        purchase.set_field(41, "TERM0001").unwrap();
+        // Tras rotar 0103, una compra que declare P-53 = 0101 sigue usando la
+        // generación outbound del terminal, no una llave elegida por el campo.
+        let keys = keys_for_request(&store, &purchase("TERM0001", Some("0101000000000000")));
+        assert_eq!(keys.request, TestKey::synthetic_rotated());
+    }
 
-        assert_eq!(
-            key_for_request(&store, &purchase),
-            TestKey::synthetic_rotated()
+    #[test]
+    fn closing_the_outbound_rotation_signs_with_the_outbound_key() {
+        let mut store = KeyStore::new();
+        rotate_mac_for_slot(&mut store, "TERM0001", MAC_OUTBOUND_SLOT);
+
+        let keys = keys_for_request(
+            &store,
+            &message_for_slot("TERM0001", MAC_OUTBOUND_SLOT, "164", true, false),
         );
+        assert_eq!(keys.request, TestKey::synthetic_rotated());
+        assert_eq!(keys.response, TestKey::synthetic_rotated());
+    }
+
+    #[test]
+    fn inbound_administration_uses_the_inbound_key() {
+        let mut store = KeyStore::new();
+        rotate_mac_for_slot(&mut store, "TERM0001", MAC_INBOUND_SLOT);
+
+        let keys = keys_for_request(
+            &store,
+            &message_for_slot("TERM0001", MAC_INBOUND_SLOT, "161", false, true),
+        );
+        assert_eq!(keys.request, TestKey::synthetic_rotated());
+        assert_eq!(keys.response, TestKey::synthetic_rotated());
+
+        // La dirección outbound no se vio afectada.
+        assert_eq!(
+            keys_for_request(&store, &purchase("TERM0001", None)).request,
+            TestKey::synthetic()
+        );
+    }
+
+    #[test]
+    fn composite_administration_uses_outbound_to_verify_and_inbound_to_sign() {
+        let mut store = KeyStore::new();
+        rotate_mac_for_slot(&mut store, "TERM0001", MAC_OUTBOUND_SLOT);
+
+        let keys = keys_for_request(
+            &store,
+            &message_for_slot("TERM0001", "0103", "161", false, true),
+        );
+        assert_eq!(keys.request, TestKey::synthetic_rotated());
+        assert_eq!(keys.response, TestKey::synthetic());
     }
 
     #[test]
@@ -221,11 +328,11 @@ mod tests {
         // La misma ranura 0103, pero consultada para la terminal B, sigue en la
         // llave inicial: la generación no se hereda entre particiones.
         assert_eq!(
-            key_for_request(&store, &message_for("TERM0001", "161", false, true)),
+            keys_for_request(&store, &message_for("TERM0001", "161", false, true)).request,
             TestKey::synthetic_rotated()
         );
         assert_eq!(
-            key_for_request(&store, &message_for("TERM0002", "161", false, true)),
+            keys_for_request(&store, &message_for("TERM0002", "161", false, true)).request,
             TestKey::synthetic()
         );
     }
@@ -239,6 +346,9 @@ mod tests {
         purchase.set_field(3, "000000").unwrap();
         purchase.set_field(4, "000000010000").unwrap();
 
-        assert_eq!(key_for_request(&store, &purchase), TestKey::synthetic());
+        assert_eq!(
+            keys_for_request(&store, &purchase).request,
+            TestKey::synthetic()
+        );
     }
 }

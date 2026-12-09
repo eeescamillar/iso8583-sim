@@ -7,7 +7,9 @@
 use crate::security::{HsmError, MacField};
 use crate::{Message, SemanticError, semantic};
 
-use super::administrative::key_management::{KeyManagementError, KeyStore};
+use super::administrative::key_management::{
+    KeyManagementError, KeyStore, TerminalId, is_key_code,
+};
 use super::administrative::{self, AdministrativeError};
 use super::mac_keys;
 
@@ -26,6 +28,11 @@ pub(crate) enum Rejection {
     UnsupportedMti,
     /// Falta alguno de los campos de [`REQUIRED_0200`].
     MissingRequiredField,
+    /// P-41 no identifica un terminal (por ejemplo, es sólo relleno).
+    ///
+    /// La identidad elige la partición de llaves, así que no puede caer de
+    /// forma silenciosa a la generación inicial.
+    InvalidTerminal,
     /// El código de proceso (campo 3) no es compra `000000`.
     UnsupportedProcessingCode,
     /// El monto (campo 4) no se puede leer como número.
@@ -93,6 +100,24 @@ impl MacKeyManagementPolicy {
     }
 }
 
+/// ¿El mensaje puede modificar el estado administrativo de llaves?
+///
+/// Sólo la secuencia `161`–`164` muta el `KeyStore`; compras y gestión de red
+/// no lo tocan.
+pub(crate) fn may_update_key_state(request: &Message) -> bool {
+    request.mti() == "0800" && is_key_code(request.field(70).unwrap_or_default())
+}
+
+/// ¿El mensaje necesita una identidad de terminal válida para elegir llaves?
+pub(crate) fn requires_terminal_identity(request: &Message) -> bool {
+    request.mti() == "0200" || may_update_key_state(request)
+}
+
+/// ¿P-41 identifica un terminal real (no ausente ni sólo relleno)?
+pub(crate) fn terminal_identity_is_valid(request: &Message) -> bool {
+    TerminalId::from_message(request).is_some()
+}
+
 /// Comprueba las reglas de negocio de una petición.
 ///
 /// Usa la política por defecto para `161`–`164`:
@@ -131,6 +156,12 @@ pub(crate) fn check_with_state_and_policy(
 
     // Un 0800 es administrativo: no hay monto que autorizar.
     if request.mti() == "0800" {
+        // La administración de llaves necesita una identidad válida para
+        // consultar su partición. Se rechaza antes de verificar el MAC para no
+        // caer a la generación inicial cuando P-41 es sólo relleno.
+        if requires_terminal_identity(request) && !terminal_identity_is_valid(request) {
+            return Err(Rejection::MissingAdministrativeField(41));
+        }
         check_mac(request, key_mac_policy, key_store)?;
         return administrative::check(request, key_store).map_err(admin_rejection);
     }
@@ -140,10 +171,6 @@ pub(crate) fn check_with_state_and_policy(
         return Err(Rejection::UnsupportedMti);
     }
 
-    // El MAC se comprueba antes que las reglas de negocio: una petición sin
-    // autenticar no debe llegar a la decisión de autorización.
-    check_mac(request, key_mac_policy, key_store)?;
-
     // Sin estos campos no hay suficiente información para autorizar.
     if REQUIRED_0200
         .iter()
@@ -151,6 +178,16 @@ pub(crate) fn check_with_state_and_policy(
     {
         return Err(Rejection::MissingRequiredField);
     }
+
+    // P-41 es la clave de partición de las llaves: debe identificar un terminal
+    // antes de verificar el MAC. Un campo presente pero vacío no vale.
+    if requires_terminal_identity(request) && !terminal_identity_is_valid(request) {
+        return Err(Rejection::InvalidTerminal);
+    }
+
+    // El MAC se comprueba antes que las reglas de negocio: una petición sin
+    // autenticar no debe llegar a la decisión de autorización.
+    check_mac(request, key_mac_policy, key_store)?;
 
     // Sólo soportamos compra (`000000`).
     if request.field(3) != Some("000000") {
@@ -535,6 +572,40 @@ mod tests {
         assert_eq!(
             check_with_state(&second, &mut store),
             Err(Rejection::InvalidMac)
+        );
+    }
+
+    #[test]
+    fn rejects_a_purchase_with_a_blank_terminal_identity() {
+        let mut request = purchase("000000010000", "000000");
+        // Ocho espacios pasan la longitud mínima de P-41, pero no identifican
+        // ningún terminal.
+        request.set_field(41, "        ").unwrap();
+        let request = signed(request);
+
+        assert_eq!(check(&request), Err(Rejection::InvalidTerminal));
+    }
+
+    #[test]
+    fn rejects_a_purchase_without_p41_before_checking_the_mac() {
+        let mut request = Message::new("0200").unwrap();
+        request.set_field(3, "000000").unwrap();
+        request.set_field(4, "000000010000").unwrap();
+        request.set_field(11, "000001").unwrap();
+
+        assert_eq!(check(&request), Err(Rejection::MissingRequiredField));
+    }
+
+    #[test]
+    fn rejects_a_blank_p41_on_a_key_message_before_checking_the_mac() {
+        let mut store = KeyStore::new();
+        let mut request = key_message("161", false, true);
+        request.set_field(41, "        ").unwrap();
+        let request = signed(request);
+
+        assert_eq!(
+            check_with_state(&request, &mut store),
+            Err(Rejection::MissingAdministrativeField(41))
         );
     }
 

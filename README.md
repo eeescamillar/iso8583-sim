@@ -198,22 +198,33 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   `Rejected`; al completar `164`, avanzan ambas generaciones una sola vez. Esta
   atomicidad es sólo en memoria y dentro del simulador: no sobrevive a una caída.
   El `0810` devuelve los campos 53 y 120, pero no el 123.
+- La dirección se interpreta desde el terminal de P-41. Una compra `0200` se
+  verifica con `0101` y su `0210` se firma con `0102`; P-53 no elige la
+  generación. En administración, `161`–`163` se verifican con la dirección
+  indicada (`0102` usa inbound; `0101` y `0103` usan outbound) y se responden
+  con inbound. El `164` se verifica y se responde con la llave vieja de la
+  dirección objetivo: `0101` con outbound y `0102`/`0103` con inbound. Esto
+  impide que un P-53 elegido por el emisor seleccione una generación antigua.
+- P-41 debe identificar un terminal real, no sólo existir: un valor vacío o de
+  espacios se rechaza (`39 = 30`) antes de comprobar el MAC y no crea partición.
+  Las compras y los `161`–`164` exigen esa identidad; un mensaje sin P-41 no cae
+  a la generación inicial.
 - `authorize` no conserva estado entre llamadas. Para mantener una secuencia
   `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
-  servidor comparte uno internamente.
+  servidor comparte uno internamente. El avance se aplica sobre una copia y
+  sólo se confirma si la respuesta se construye y firma correctamente: si
+  `authorize_with_state` devuelve `Err`, el `KeyStore` no cambia.
 - La rotación MAC es simulada y usa dos llaves fijas: `SIMKEY01` al inicio y
   `SIMKEY02` tras completar la secuencia. Sólo las ranuras MAC (`01xx` de P-53)
-  avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC. El
-  `164` que completa la rotación se verifica y su `0810` se firma con la llave
-  vieja; `SIMKEY02` entra en vigor para el siguiente mensaje. Repetir `163` o
-  `164` después de completar no vuelve a rotar. Un mensaje que llega sin P-53
-  usa la última ranura MAC completada **en la misma terminal**; una terminal que
+  avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC.
+  Repetir `163` o `164` después de completar no vuelve a rotar. Una terminal que
   no ha rotado nunca permanece en la generación 0 y no hereda la llave de otra.
-- El POS mantiene su llave activa en memoria. Con `--rotate` ejecuta
+- El POS mantiene una sola llave activa en memoria. Con `--rotate` ejecuta
   `161 → 162 → 164`, verifica cada `0810` con la llave vigente y activa
   `SIMKEY02` sólo tras aprobar el `164`; la compra siguiente se firma con la
   llave nueva. La llave no se guarda en disco: cada ejecución nueva del POS
-  vuelve a empezar con `SIMKEY01`.
+  vuelve a empezar con `SIMKEY01`. La separación outbound/inbound en el POS
+  llegará con la rotación independiente desde el cliente.
 - El MAC viaja en P-64 o S-128 como los 16 caracteres hexadecimales del MAC
   completo de 64 bits. Es un CBC-MAC de DES (ANSI X9.9): bloques de 8 bytes,
   último bloque relleno con ceros a la derecha, encadenado con XOR e IV = 0. La
@@ -233,9 +244,11 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   comprueba la ambigüedad de P-64/S-128: esa validación sólo corre cuando se
   verifica el MAC. La condición no es una regla universal del protocolo.
 - Si la petición venía con un MAC válido, el switch firma la respuesta
-  `0210`/`0810` con la misma llave y el campo que corresponda a la cobertura de
-  la respuesta. El POS verifica ese MAC antes de mostrar el resultado. Si el MAC
-  de la petición era inválido, la respuesta de error sale sin MAC.
+  `0210`/`0810` con la dirección inbound y el campo que corresponda a la
+  cobertura de la respuesta. La excepción es el `164` que cierra la rotación de
+  `0101`: se responde con la llave vieja de outbound. El POS verifica ese MAC
+  antes de mostrar el resultado. Si el MAC de la petición era inválido o P-41 no
+  identificaba un terminal, la respuesta de error sale sin MAC.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
 - `response()` usa el perfil del simulador; `response_with(&Profile)` conserva

@@ -31,8 +31,8 @@ pub(crate) const KEY_REPETITION: &str = "163";
 pub(crate) const KEY_VERIFICATION: &str = "164";
 
 const KNOWN: &[&str] = &[CHANGE_REQUEST, NEW_KEY, KEY_REPETITION, KEY_VERIFICATION];
-const MAC_OUTBOUND_SLOT: &str = "0101";
-const MAC_INBOUND_SLOT: &str = "0102";
+pub(crate) const MAC_OUTBOUND_SLOT: &str = "0101";
+pub(crate) const MAC_INBOUND_SLOT: &str = "0102";
 const MAC_BOTH_SLOT: &str = "0103";
 
 /// Fase simulada de una ranura de llave.
@@ -86,15 +86,14 @@ impl TerminalId {
 }
 
 /// Estado administrativo de un terminal.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct TerminalState {
     slots: BTreeMap<String, KeyRotationStatus>,
     /// Generación de llave MAC por ranura. Es sólo un contador: el material
-    /// criptográfico y su selección viven en el switch y en el HSM.
+    /// criptográfico y su selección viven en el switch y en el HSM. Las
+    /// direcciones `0101` (outbound) y `0102` (inbound) evolucionan por
+    /// separado.
     mac_generations: BTreeMap<String, u8>,
-    /// Última ranura MAC cuya rotación terminó en este terminal. Sirve de llave
-    /// activa para los mensajes que no traen P-53.
-    active_mac_slot: Option<String>,
 }
 
 /// Estado administrativo del switch para el cambio de llaves.
@@ -102,7 +101,7 @@ struct TerminalState {
 /// No expone las ranuras: el llamador sólo lo crea y lo pasa a
 /// [`authorize_with_state`](crate::switch::authorize_with_state). El estado se
 /// particiona por la identidad del terminal derivada de P-41.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct KeyStore {
     terminals: BTreeMap<TerminalId, TerminalState>,
 }
@@ -135,27 +134,14 @@ impl KeyStore {
         }
     }
 
-    /// Generación MAC activa de una ranura concreta (0 si nunca rotó).
+    /// Generación MAC de una ranura concreta (0 si nunca rotó).
+    ///
+    /// `0103` no tiene generación propia: es un alias compuesto que se expande a
+    /// `0101` y `0102` antes de llegar aquí.
     pub(crate) fn mac_generation(&self, terminal: &TerminalId, slot: &str) -> u8 {
-        // El selector actual todavía recibe 0103 como alias. Su lectura usa
-        // outbound; la selección por dirección reemplazará esta compatibilidad.
-        let slot = if slot == MAC_BOTH_SLOT {
-            MAC_OUTBOUND_SLOT
-        } else {
-            slot
-        };
         self.terminal(terminal)
             .and_then(|state| state.mac_generations.get(slot))
             .copied()
-            .unwrap_or(0)
-    }
-
-    /// Generación MAC de la última ranura que completó una rotación en este
-    /// terminal.
-    pub(crate) fn active_mac_generation(&self, terminal: &TerminalId) -> u8 {
-        self.terminal(terminal)
-            .and_then(|state| state.active_mac_slot.as_deref())
-            .map(|slot| self.mac_generation(terminal, slot))
             .unwrap_or(0)
     }
 
@@ -177,7 +163,6 @@ impl KeyStore {
         for slot in slots {
             let generation = state.mac_generations.entry(slot.to_string()).or_insert(0);
             *generation = generation.saturating_add(1);
-            state.active_mac_slot = Some(slot.to_string());
         }
     }
 }
@@ -538,7 +523,6 @@ mod tests {
         let terminal = terminal(DEFAULT_TERMINAL);
         assert_eq!(store.mac_generation(&terminal, MAC_OUTBOUND_SLOT), 0);
         assert_eq!(store.mac_generation(&terminal, MAC_INBOUND_SLOT), 0);
-        assert_eq!(store.active_mac_generation(&terminal), 0);
 
         complete_mac_rotation(&mut store);
 
@@ -552,7 +536,6 @@ mod tests {
         );
         assert_eq!(store.mac_generation(&terminal, MAC_OUTBOUND_SLOT), 1);
         assert_eq!(store.mac_generation(&terminal, MAC_INBOUND_SLOT), 1);
-        assert_eq!(store.active_mac_generation(&terminal), 1);
         let state = store.terminal(&terminal).unwrap();
         assert!(!state.mac_generations.contains_key(MAC_BOTH_SLOT));
         assert!(!state.slots.contains_key(MAC_BOTH_SLOT));
@@ -633,7 +616,6 @@ mod tests {
 
         let terminal = terminal(DEFAULT_TERMINAL);
         assert_eq!(store.mac_generation(&terminal, "0001"), 0);
-        assert_eq!(store.active_mac_generation(&terminal), 0);
     }
 
     #[test]
@@ -803,8 +785,6 @@ mod tests {
             assert_eq!(store.mac_generation(&first, slot), 1);
             assert_eq!(store.mac_generation(&second, slot), 1);
         }
-        assert_eq!(store.active_mac_generation(&first), 1);
-        assert_eq!(store.active_mac_generation(&second), 1);
     }
 
     #[test]
@@ -815,7 +795,6 @@ mod tests {
         let untouched = terminal("TERM0002");
         assert_eq!(store.mac_generation(&untouched, MAC_OUTBOUND_SLOT), 0);
         assert_eq!(store.mac_generation(&untouched, MAC_INBOUND_SLOT), 0);
-        assert_eq!(store.active_mac_generation(&untouched), 0);
         assert_eq!(
             store.status(&untouched, MAC_OUTBOUND_SLOT),
             KeyRotationStatus::Idle

@@ -54,13 +54,26 @@ pub fn authorize_with_state_and_policy(
     key_store: &mut KeyStore,
     key_mac_policy: MacKeyManagementPolicy,
 ) -> Result<Message, MessageError> {
-    // La llave se elige antes de validar: un 164 que completa la rotación se
-    // autentica (y su respuesta se firma) con la llave vieja. La generación
-    // nueva queda activa para el siguiente mensaje.
-    let request_key = mac_keys::key_for_request(key_store, request);
-    let sign_response = authenticated_mac(request, key_mac_policy, request_key);
+    // Sólo la secuencia `161`–`164` modifica el estado administrativo. Para el
+    // resto no hace falta copiar el almacén entero.
+    let mut staged = validation::may_update_key_state(request).then(|| key_store.clone());
+    let store: &mut KeyStore = match staged.as_mut() {
+        Some(staged) => staged,
+        None => key_store,
+    };
+
+    // El par de llaves se elige antes de validar: un 164 que completa la
+    // rotación se autentica y se responde con las llaves de la dirección
+    // objetivo todavía en su generación vieja. La generación nueva queda activa
+    // para el siguiente mensaje.
+    //
+    // La transición se aplica sobre una copia. Sólo se confirma si la respuesta
+    // se construye y se firma correctamente; si algo falla, el `KeyStore` del
+    // llamador no cambia.
+    let keys = mac_keys::keys_for_request(store, request);
+    let sign_response = authenticated_mac(request, key_mac_policy, keys.request);
     let mut response = request.response()?;
-    let code = match validation::check_with_state_and_policy(request, key_store, key_mac_policy) {
+    let code = match validation::check_with_state_and_policy(request, store, key_mac_policy) {
         Ok(()) => ResponseCode::Approved,
         Err(rejection) => rejection_code(&rejection),
     };
@@ -69,21 +82,33 @@ pub fn authorize_with_state_and_policy(
 
     if sign_response.is_some() {
         let field = MacField::for_message(&response);
-        mac_keys::hsm_for_key(request_key).sign(&mut response, field)?;
+        mac_keys::hsm_for_key(keys.response).sign(&mut response, field)?;
     }
 
+    if let Some(staged) = staged {
+        *key_store = staged;
+    }
     Ok(response)
 }
 
-/// Campo del MAC de la petición, pero sólo si está presente y es válido.
+/// Verifica el MAC de la petición y decide si la respuesta debe firmarse.
 ///
 /// La respuesta se firma únicamente si la petición venía autenticada. No se
 /// firma una respuesta a un MAC ausente, inválido o prohibido.
 fn authenticated_mac(
     request: &Message,
     key_mac_policy: MacKeyManagementPolicy,
-    key: TestKey,
+    request_key: TestKey,
 ) -> Option<MacField> {
+    // Si el mensaje exige una identidad válida y P-41 no la aporta, no se
+    // verifica su MAC ni se firma la respuesta: no debe autenticarse con la
+    // generación 0 de una partición inexistente.
+    if validation::requires_terminal_identity(request)
+        && !validation::terminal_identity_is_valid(request)
+    {
+        return None;
+    }
+
     let rule = validation::mac_rule_with_policy(request, key_mac_policy);
     if rule == MacRule::Forbidden {
         return None;
@@ -101,7 +126,9 @@ fn authenticated_mac(
     }
 
     let field = MacField::for_message(request);
-    let valid = mac_keys::hsm_for_key(key).verify_in(request, field).ok()?;
+    let valid = mac_keys::hsm_for_key(request_key)
+        .verify_in(request, field)
+        .ok()?;
 
     valid.then_some(field)
 }
@@ -131,7 +158,9 @@ fn rejection_code(rejection: &Rejection) -> ResponseCode {
         Rejection::UnsupportedMti | Rejection::UnsupportedProcessingCode => {
             ResponseCode::InvalidTransaction
         }
-        Rejection::MissingRequiredField | Rejection::UnreadableAmount => ResponseCode::FormatError,
+        Rejection::MissingRequiredField
+        | Rejection::InvalidTerminal
+        | Rejection::UnreadableAmount => ResponseCode::FormatError,
         Rejection::AmountOverLimit => ResponseCode::InsufficientFunds,
         Rejection::MissingNetworkCode => ResponseCode::FormatError,
         Rejection::UnsupportedNetworkCode => ResponseCode::InvalidTransaction,
@@ -160,7 +189,9 @@ mod tests {
         authorize_with_state_and_policy, error_response, rejection_code,
     };
     use crate::switch::KeyStore;
-    use crate::{MacField, Message, ResponseCode, SemanticError, SimulatedHsm};
+    use crate::{
+        MacField, Message, ResponseCode, SemanticError, SimulatedHsm, TestKey, TestKeyStore,
+    };
 
     fn signed(mut request: Message) -> Message {
         let field = MacField::for_message(&request);
@@ -168,6 +199,52 @@ mod tests {
             .authenticate(&mut request, field)
             .unwrap();
         request
+    }
+
+    fn sign_with(key: TestKey, mut request: Message) -> Message {
+        let field = MacField::for_message(&request);
+        SimulatedHsm::new(TestKeyStore::new(key))
+            .authenticate(&mut request, field)
+            .unwrap();
+        request
+    }
+
+    fn verify_with(key: TestKey, response: &Message) -> bool {
+        let field = MacField::for_message(response);
+        SimulatedHsm::new(TestKeyStore::new(key))
+            .verify_in(response, field)
+            .unwrap()
+    }
+
+    fn mac_key_message(slot: &str, code: &str, with_120: bool, with_123: bool) -> Message {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
+        request.set_field(70, code).unwrap();
+        request
+            .set_field(53, &format!("{slot}000000000000"))
+            .unwrap();
+        if with_120 {
+            request.set_field(120, "CHECK1").unwrap();
+        }
+        if with_123 {
+            request.set_field(123, "CSM(SIM/OK)").unwrap();
+        }
+        request
+    }
+
+    fn rotate_slot(store: &mut KeyStore, slot: &str) {
+        for (code, with_120, with_123) in [
+            ("161", false, true),
+            ("162", true, true),
+            ("164", true, false),
+        ] {
+            let request = sign_with(
+                TestKey::synthetic(),
+                mac_key_message(slot, code, with_120, with_123),
+            );
+            let response = authorize_with_state(&request, store).unwrap();
+            assert_eq!(response.field(39), Some("00"), "rotación de {slot}: {code}");
+        }
     }
 
     fn purchase(amount: &str, code: &str) -> Message {
@@ -297,6 +374,94 @@ mod tests {
     }
 
     #[test]
+    fn purchases_verify_with_outbound_and_responses_sign_with_inbound() {
+        let mut store = KeyStore::new();
+        rotate_slot(&mut store, "0101");
+
+        // La compra se autentica con la dirección outbound ya rotada...
+        let request = sign_with(
+            TestKey::synthetic_rotated(),
+            purchase("000000010000", "000000"),
+        );
+        let response = authorize_with_state(&request, &mut store).unwrap();
+        assert_eq!(response.field(39), Some("00"));
+        // ...y la respuesta se firma con inbound, que sigue en la generación 0.
+        assert!(verify_with(TestKey::synthetic(), &response));
+
+        // La llave vieja de outbound ya no autentica compras.
+        let stale = sign_with(TestKey::synthetic(), purchase("000000010000", "000000"));
+        let rejected = authorize_with_state(&stale, &mut store).unwrap();
+        assert_eq!(rejected.field(39), Some("30"));
+    }
+
+    #[test]
+    fn inbound_rotation_changes_only_response_signing() {
+        let mut store = KeyStore::new();
+        rotate_slot(&mut store, "0102");
+
+        // La petición sigue usando outbound en generación 0...
+        let request = sign_with(TestKey::synthetic(), purchase("000000010000", "000000"));
+        let response = authorize_with_state(&request, &mut store).unwrap();
+        assert_eq!(response.field(39), Some("00"));
+        // ...pero la respuesta ya usa la generación inbound rotada.
+        assert!(verify_with(TestKey::synthetic_rotated(), &response));
+        assert!(!verify_with(TestKey::synthetic(), &response));
+    }
+
+    #[test]
+    fn closing_the_outbound_rotation_signs_with_the_old_outbound_key() {
+        let mut store = KeyStore::new();
+        // Rotamos primero inbound para que su generación nueva (SIMKEY02) sea
+        // distinta de la outbound que vamos a reemplazar. Así el test distingue
+        // la llave vieja de outbound de la nueva.
+        rotate_slot(&mut store, "0102");
+
+        // Rotación outbound desde la generación 0, firmada con SIMKEY01.
+        for (code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
+            let request = sign_with(
+                TestKey::synthetic(),
+                mac_key_message("0101", code, with_120, with_123),
+            );
+            let response = authorize_with_state(&request, &mut store).unwrap();
+            assert_eq!(response.field(39), Some("00"), "{code}");
+        }
+
+        let request = sign_with(
+            TestKey::synthetic(),
+            mac_key_message("0101", "164", true, false),
+        );
+        let response = authorize_with_state(&request, &mut store).unwrap();
+        assert_eq!(response.field(39), Some("00"));
+        // El 164 se responde con outbound viejo (SIMKEY01), no con la inbound
+        // ya rotada ni con la outbound recién activada.
+        assert!(verify_with(TestKey::synthetic(), &response));
+        assert!(!verify_with(TestKey::synthetic_rotated(), &response));
+
+        // La generación nueva de outbound queda activa para la siguiente compra.
+        let request = sign_with(
+            TestKey::synthetic_rotated(),
+            purchase("000000010000", "000000"),
+        );
+        let approved = authorize_with_state(&request, &mut store).unwrap();
+        assert_eq!(approved.field(39), Some("00"));
+        assert!(verify_with(TestKey::synthetic_rotated(), &approved));
+    }
+
+    #[test]
+    fn does_not_sign_a_response_for_an_invalid_terminal() {
+        let mut request = purchase("000000010000", "000000");
+        request.set_field(41, "        ").unwrap();
+        let request = signed(request);
+
+        let response = authorize(&request).unwrap();
+        assert_eq!(response.field(39), Some("30"));
+        assert!(
+            response.field(64).is_none() && response.field(128).is_none(),
+            "una identidad inválida no debe autenticarse ni disparar firma"
+        );
+    }
+
+    #[test]
     fn rejects_a_purchase_without_mac() {
         let response = authorize(&purchase("000000010000", "000000")).unwrap();
         assert_eq!(response.field(39), Some("30"));
@@ -347,6 +512,10 @@ mod tests {
         );
         assert_eq!(
             rejection_code(&Rejection::MissingRequiredField),
+            ResponseCode::FormatError
+        );
+        assert_eq!(
+            rejection_code(&Rejection::InvalidTerminal),
             ResponseCode::FormatError
         );
         assert_eq!(

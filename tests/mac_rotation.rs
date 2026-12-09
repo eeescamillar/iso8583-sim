@@ -6,7 +6,7 @@
 use iso8583_sim::switch::{KeyStore, authorize_with_state};
 use iso8583_sim::{MacField, Message, SimulatedHsm, TestKey, TestKeyStore};
 
-const MAC_SLOT: &str = "0103000000000000";
+const MAC_SLOT: &str = "0103";
 
 fn hsm(key: TestKey) -> SimulatedHsm {
     SimulatedHsm::new(TestKeyStore::new(key))
@@ -23,10 +23,22 @@ fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
 }
 
 fn terminal_key_message(terminal: &str, code: &str, with_120: bool, with_123: bool) -> Message {
+    terminal_key_message_for_slot(terminal, MAC_SLOT, code, with_120, with_123)
+}
+
+fn terminal_key_message_for_slot(
+    terminal: &str,
+    slot: &str,
+    code: &str,
+    with_120: bool,
+    with_123: bool,
+) -> Message {
     let mut request = Message::new("0800").unwrap();
     request.set_field(41, terminal).unwrap();
     request.set_field(70, code).unwrap();
-    request.set_field(53, MAC_SLOT).unwrap();
+    request
+        .set_field(53, &format!("{slot}000000000000"))
+        .unwrap();
     if with_120 {
         request.set_field(120, "CHECK1").unwrap();
     }
@@ -34,6 +46,24 @@ fn terminal_key_message(terminal: &str, code: &str, with_120: bool, with_123: bo
         request.set_field(123, "CSM(SIM/OK)").unwrap();
     }
     request
+}
+
+fn rotate_slot(store: &mut KeyStore, terminal: &str, slot: &str) {
+    for (key_code, with_120, with_123) in [
+        ("161", false, true),
+        ("162", true, true),
+        ("164", true, false),
+    ] {
+        let request = sign_with(
+            TestKey::synthetic(),
+            terminal_key_message_for_slot(terminal, slot, key_code, with_120, with_123),
+        );
+        assert_eq!(
+            code(&authorize(store, request)),
+            Some("00"),
+            "rotación de {slot}: {key_code}"
+        );
+    }
 }
 
 fn purchase(stan: &str) -> Message {
@@ -240,4 +270,86 @@ fn repetition_after_completion_keeps_the_new_key() {
         sign_with(TestKey::synthetic_rotated(), purchase("000007")),
     );
     assert_eq!(code(&new), Some("00"));
+}
+
+#[test]
+fn p53_cannot_downgrade_a_purchase_to_the_initial_key() {
+    let mut store = KeyStore::new();
+    rotate_slot(&mut store, "TERM0001", MAC_SLOT);
+
+    // Sin P-53 la llave vieja ya no autentica.
+    let stale = authorize(
+        &mut store,
+        sign_with(TestKey::synthetic(), purchase("000020")),
+    );
+    assert_eq!(code(&stale), Some("30"));
+
+    // Declarar P-53 = 0101 tampoco devuelve la generación inicial: la llave
+    // sale del estado del terminal, no del campo enviado.
+    let mut downgraded = purchase("000021");
+    downgraded.set_field(53, "0101000000000000").unwrap();
+    let rejected = authorize(&mut store, sign_with(TestKey::synthetic(), downgraded));
+    assert_eq!(code(&rejected), Some("30"));
+
+    // La llave vigente sigue autenticando aunque el mensaje declare 0101.
+    let mut current = purchase("000022");
+    current.set_field(53, "0101000000000000").unwrap();
+    let accepted = authorize(&mut store, sign_with(TestKey::synthetic_rotated(), current));
+    assert_eq!(code(&accepted), Some("00"));
+}
+
+#[test]
+fn a_blank_p41_cannot_fall_back_to_the_initial_generation() {
+    let mut store = KeyStore::new();
+    rotate_slot(&mut store, "TERM0001", "0101");
+
+    // P-41 de relleno: el perfil lo acepta como campo, pero no identifica un
+    // terminal. No puede caer a la generación 0 y autenticar con SIMKEY01.
+    let mut request = purchase("000040");
+    request.set_field(41, "        ").unwrap();
+    let rejected = authorize(&mut store, sign_with(TestKey::synthetic(), request));
+    assert_eq!(code(&rejected), Some("30"));
+    assert!(
+        rejected.field(64).is_none() && rejected.field(128).is_none(),
+        "la petición no debe autenticarse con la generación 0 ni recibir respuesta firmada"
+    );
+
+    // Una identidad válida sigue usando la generación rotada.
+    let current = authorize(
+        &mut store,
+        sign_with(TestKey::synthetic_rotated(), purchase("000041")),
+    );
+    assert_eq!(code(&current), Some("00"));
+}
+
+#[test]
+fn outbound_and_inbound_rotate_independently() {
+    let mut store = KeyStore::new();
+    rotate_slot(&mut store, "TERM0001", "0101");
+
+    // La compra se verifica con outbound rotada; la respuesta se firma con
+    // inbound, que todavía está en la generación inicial.
+    let response = authorize(
+        &mut store,
+        sign_with(TestKey::synthetic_rotated(), purchase("000030")),
+    );
+    assert_eq!(code(&response), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &response));
+    assert!(!verify_with(TestKey::synthetic_rotated(), &response));
+
+    // La llave vieja de outbound ya no autentica compras.
+    let stale = authorize(
+        &mut store,
+        sign_with(TestKey::synthetic(), purchase("000031")),
+    );
+    assert_eq!(code(&stale), Some("30"));
+
+    // Rotar inbound cambia sólo la firma de las respuestas.
+    rotate_slot(&mut store, "TERM0001", "0102");
+    let response = authorize(
+        &mut store,
+        sign_with(TestKey::synthetic_rotated(), purchase("000032")),
+    );
+    assert_eq!(code(&response), Some("00"));
+    assert!(verify_with(TestKey::synthetic_rotated(), &response));
 }
