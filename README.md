@@ -261,6 +261,25 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   `0101`: se responde con la llave vieja de outbound. El POS verifica ese MAC
   antes de mostrar el resultado. Si el MAC de la petición era inválido o P-41 no
   identificaba un terminal, la respuesta de error sale sin MAC.
+- El switch deduplica compras `0200` en memoria por `(P-41, MTI, P-11, P-7)`.
+  El reclamo ocurre después de verificar el MAC y antes de decidir el negocio:
+  un MAC inválido o un campo obligatorio ausente no ocupa ninguna entrada. Un
+  reenvío exacto devuelve la misma decisión de negocio re-firmada con la
+  generación inbound vigente, así que el MAC (y quizá los bytes) puede diferir
+  tras una rotación inbound. La misma identidad con otro contenido, un reclamo
+  pendiente o el límite del registro responden `39 = 30` firmado con la inbound
+  vigente. Los `0800`, incluidas las rotaciones `161`–`164`, no pasan por este
+  registro. `authorize` y `authorize_with_state` tampoco lo usan: la
+  deduplicación sólo existe en el servidor y en `authorize_with_replay`.
+- P-7 es opaco y el POS lo genera con resolución de un segundo: dos operaciones
+  con el mismo P-11 en la misma terminal y el mismo segundo reutilizan la
+  identidad de replay. El POS debe enviar un STAN distinto por operación.
+- El registro de replay no es durable: vive en memoria del proceso, retiene cada
+  entrada 24 h y limpia de forma perezosa. No sobrevive a un reinicio ni cubre
+  una caída entre la decisión y el registro. Los topes son 10.000 entradas vivas
+  por terminal, 100.000 en total y 10.000 terminales; al llegar al límite se
+  limpian las expiradas y se rechaza una clave nueva con `39 = 30`, sin desalojar
+  entradas vivas.
 - Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
   `decode_with`; el perfil por defecto es `Profile::simulator()`.
 - `response()` usa el perfil del simulador; `response_with(&Profile)` conserva
@@ -335,6 +354,9 @@ proteger transacciones reales.
   DES es didáctico y no está endurecido, las llaves son fijas y la cobertura del
   mensaje es la del perfil. El switch valida el MAC de las compras y firma las
   respuestas de peticiones autenticadas.
+- El anti-replay es de proceso: `ReplayGuard` vive en memoria y se pierde al
+  reiniciar. No protege contra un atacante que espere un reinicio ni sustituye
+  una deduplicación persistente o coordinada entre nodos.
 
 ## Licencia
 
