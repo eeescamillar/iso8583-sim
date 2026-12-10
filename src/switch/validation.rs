@@ -130,27 +130,29 @@ pub(crate) fn check_with_state(
     check_with_state_and_policy(request, key_store, MacKeyManagementPolicy::Optional)
 }
 
-/// Como [`check_with_state`], pero permite fijar la política MAC de los
-/// mensajes de cambio de llaves (`161`–`164`).
+/// Autentica una petición y decide las reglas que deben aplicarse antes de la
+/// decisión de negocio.
 ///
-/// Primero aplica [`semantic::validate`], porque un campo con el formato
-/// correcto en el wire puede seguir siendo inválido para el perfil. Después,
-/// un `0800` se valida como mensaje administrativo según el campo 70 (gestión
-/// de red o cambio de llaves); el resto sólo puede ser una compra `0200`.
+/// Es la primera mitad de [`check_with_state_and_policy`]. Devuelve el campo
+/// MAC de la petición cuando se verificó un MAC válido y la respuesta debe
+/// firmarse. Devuelve `None` cuando el perfil no exige autenticación o el MAC
+/// es opcional y está ausente. Así la verificación ocurre una sola vez y la
+/// autorización conserva la información necesaria para firmar la respuesta.
 ///
-/// `key_store` conserva la fase del cambio de llaves entre mensajes. Para
-/// mensajes sin secuencia se puede pasar un [`KeyStore::new`].
+/// Este orden importa: la semántica, los campos obligatorios, la identidad de
+/// P-41 y el MAC se comprueban **antes** de cualquier regla de negocio. La
+/// autorización puede reclamar una operación entre esta función y
+/// [`decide`](Self::decide).
 ///
 /// # Errors
 ///
-/// Devuelve el primer [`Rejection`] que encuentre, en el mismo orden en que la
-/// petición se valida: semántica, MTI/código administrativo, campos
-/// obligatorios, código de proceso y monto.
-pub(crate) fn check_with_state_and_policy(
+/// Devuelve el primer [`Rejection`] de la fase de autenticación: semántica,
+/// MTI, campos obligatorios, identidad o MAC.
+pub(crate) fn authenticate(
     request: &Message,
-    key_store: &mut KeyStore,
+    key_store: &KeyStore,
     key_mac_policy: MacKeyManagementPolicy,
-) -> Result<(), Rejection> {
+) -> Result<Option<MacField>, Rejection> {
     // Las reglas del perfil se aplican a cualquier MTI, incluido el 0800.
     semantic::validate(request).map_err(Rejection::InvalidSemanticData)?;
 
@@ -162,8 +164,7 @@ pub(crate) fn check_with_state_and_policy(
         if requires_terminal_identity(request) && !terminal_identity_is_valid(request) {
             return Err(Rejection::MissingAdministrativeField(41));
         }
-        check_mac(request, key_mac_policy, key_store)?;
-        return administrative::check(request, key_store).map_err(admin_rejection);
+        return check_mac(request, key_mac_policy, key_store);
     }
 
     // Sólo las compras 0200 entran a la lógica de autorización.
@@ -187,7 +188,29 @@ pub(crate) fn check_with_state_and_policy(
 
     // El MAC se comprueba antes que las reglas de negocio: una petición sin
     // autenticar no debe llegar a la decisión de autorización.
-    check_mac(request, key_mac_policy, key_store)?;
+    check_mac(request, key_mac_policy, key_store)
+}
+
+/// Aplica las reglas de negocio de una petición ya autenticada.
+///
+/// Es la segunda mitad de [`check_with_state_and_policy`]. Presupone que
+/// [`authenticate`](Self::authenticate) ya validó la semántica, los campos
+/// obligatorios, la identidad y el MAC; no vuelve a hacerlo. Para un `0800`
+/// ejecuta la comprobación administrativa (que puede mutar `key_store`); para
+/// una compra `0200` comprueba el código de proceso y el monto.
+///
+/// # Errors
+///
+/// Devuelve el [`Rejection`] de negocio correspondiente.
+pub(crate) fn decide(request: &Message, key_store: &mut KeyStore) -> Result<(), Rejection> {
+    if request.mti() == "0800" {
+        return administrative::check(request, key_store).map_err(admin_rejection);
+    }
+
+    // Defensa por si alguien llama a `decide` sin pasar por `authenticate`.
+    if request.mti() != "0200" {
+        return Err(Rejection::UnsupportedMti);
+    }
 
     // Sólo soportamos compra (`000000`).
     if request.field(3) != Some("000000") {
@@ -205,6 +228,31 @@ pub(crate) fn check_with_state_and_policy(
     }
 
     Ok(())
+}
+
+/// Como [`check_with_state`], pero permite fijar la política MAC de los
+/// mensajes de cambio de llaves (`161`–`164`).
+///
+/// Compone [`authenticate`](Self::authenticate) y [`decide`](Self::decide):
+/// primero autentica (semántica, MTI, campos obligatorios, identidad y MAC) y
+/// después aplica las reglas de negocio.
+///
+/// `key_store` conserva la fase del cambio de llaves entre mensajes. Para
+/// mensajes sin secuencia se puede pasar un [`KeyStore::new`].
+///
+/// # Errors
+///
+/// Devuelve el primer [`Rejection`] que encuentre, en el mismo orden en que la
+/// petición se valida: semántica, MTI/código administrativo, campos
+/// obligatorios, MAC, código de proceso y monto.
+#[cfg(test)]
+pub(crate) fn check_with_state_and_policy(
+    request: &Message,
+    key_store: &mut KeyStore,
+    key_mac_policy: MacKeyManagementPolicy,
+) -> Result<(), Rejection> {
+    authenticate(request, key_store, key_mac_policy)?;
+    decide(request, key_store)
 }
 
 /// Regla de MAC del perfil simulado para esta petición.
@@ -229,31 +277,35 @@ pub(crate) fn mac_rule_with_policy(
     }
 }
 
-/// Aplica [`mac_rule`] al mensaje.
+/// Aplica [`mac_rule_with_policy`] al mensaje.
+///
+/// Devuelve el campo MAC verificado cuando la respuesta debe firmarse. Un MAC
+/// opcional ausente, un MAC ignorado o un mensaje sin MAC válido no producen
+/// firma.
 fn check_mac(
     request: &Message,
     key_mac_policy: MacKeyManagementPolicy,
     key_store: &KeyStore,
-) -> Result<(), Rejection> {
+) -> Result<Option<MacField>, Rejection> {
     let has_mac = request.field(64).is_some() || request.field(128).is_some();
     let rule = mac_rule_with_policy(request, key_mac_policy);
 
     match rule {
-        MacRule::Required => verify_mac(request, key_store),
-        MacRule::Optional if has_mac => verify_mac(request, key_store),
-        MacRule::Optional | MacRule::Ignored => Ok(()),
+        MacRule::Required => verify_mac(request, key_store).map(Some),
+        MacRule::Optional if has_mac => verify_mac(request, key_store).map(Some),
+        MacRule::Optional | MacRule::Ignored => Ok(None),
         MacRule::Forbidden if has_mac => Err(Rejection::UnexpectedMac),
-        MacRule::Forbidden => Ok(()),
+        MacRule::Forbidden => Ok(None),
     }
 }
 
 /// Recalcula el MAC en el campo que corresponde a la cobertura del mensaje.
-fn verify_mac(request: &Message, key_store: &KeyStore) -> Result<(), Rejection> {
+fn verify_mac(request: &Message, key_store: &KeyStore) -> Result<MacField, Rejection> {
     let hsm = mac_keys::hsm_for_request(key_store, request);
     let field = MacField::for_message(request);
 
     match hsm.verify_in(request, field) {
-        Ok(true) => Ok(()),
+        Ok(true) => Ok(field),
         Ok(false) | Err(HsmError::MalformedMac { .. }) | Err(HsmError::Message(_)) => {
             Err(Rejection::InvalidMac)
         }
@@ -283,8 +335,8 @@ fn parse_amount(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MacKeyManagementPolicy, Rejection, check_with_state, check_with_state_and_policy,
-        parse_amount,
+        MacKeyManagementPolicy, Rejection, authenticate, check_with_state,
+        check_with_state_and_policy, decide, parse_amount,
     };
     use crate::switch::KeyStore;
     use crate::{
@@ -337,6 +389,79 @@ mod tests {
     #[test]
     fn accepts_a_normal_purchase() {
         assert_eq!(check(&signed(purchase("000000010000", "000000"))), Ok(()));
+    }
+
+    #[test]
+    fn authenticate_reports_whether_the_response_must_be_signed() {
+        let store = KeyStore::new();
+        let signed_purchase = signed(purchase("000000010000", "000000"));
+        assert_eq!(
+            authenticate(&signed_purchase, &store, MacKeyManagementPolicy::Optional),
+            Ok(Some(MacField::Primary))
+        );
+
+        let mut network = Message::new("0800").unwrap();
+        network.set_field(70, "001").unwrap();
+        assert_eq!(
+            authenticate(&network, &store, MacKeyManagementPolicy::Optional),
+            Ok(None)
+        );
+
+        let unsigned_key_request = key_message("161", false, true);
+        assert_eq!(
+            authenticate(
+                &unsigned_key_request,
+                &store,
+                MacKeyManagementPolicy::Optional
+            ),
+            Ok(None)
+        );
+
+        let signed_key_request = signed(key_message("161", false, true));
+        assert_eq!(
+            authenticate(
+                &signed_key_request,
+                &store,
+                MacKeyManagementPolicy::Optional
+            ),
+            Ok(Some(MacField::Secondary))
+        );
+    }
+
+    #[test]
+    fn disabled_policy_does_not_report_a_signable_mac() {
+        let mut request = key_message("161", false, true);
+        request.set_field(128, "0000000000000000").unwrap();
+
+        assert_eq!(
+            authenticate(&request, &KeyStore::new(), MacKeyManagementPolicy::Disabled),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn forbidden_mac_is_rejected_during_authentication() {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(70, "001").unwrap();
+        let request = signed(request);
+
+        assert_eq!(
+            authenticate(&request, &KeyStore::new(), MacKeyManagementPolicy::Optional),
+            Err(Rejection::UnexpectedMac)
+        );
+    }
+
+    #[test]
+    fn decide_applies_business_rules_without_rechecking_the_mac() {
+        let request = signed(purchase("000000060000", "000000"));
+        assert_eq!(
+            authenticate(&request, &KeyStore::new(), MacKeyManagementPolicy::Optional),
+            Ok(Some(MacField::Primary))
+        );
+        assert_eq!(
+            decide(&request, &mut KeyStore::new()),
+            Err(Rejection::AmountOverLimit)
+        );
     }
 
     #[test]

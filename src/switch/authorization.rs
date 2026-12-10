@@ -1,11 +1,11 @@
 //! Decisión de autorización: traduce el resultado de las reglas a un código.
 
-use crate::security::{MacField, TestKey};
+use crate::security::MacField;
 use crate::{Message, MessageError, ResponseCode};
 
 use super::administrative::key_management::KeyStore;
 use super::mac_keys;
-use super::validation::{self, MacKeyManagementPolicy, MacRule, Rejection};
+use super::validation::{self, MacKeyManagementPolicy, Rejection};
 
 /// Campos administrativos que se devuelven en el `0810` para que el cliente
 /// pueda correlacionar la respuesta. El 123 (CSM) no se copia: contiene el
@@ -71,16 +71,25 @@ pub fn authorize_with_state_and_policy(
     // se construye y se firma correctamente; si algo falla, el `KeyStore` del
     // llamador no cambia.
     let keys = mac_keys::keys_for_request(store, request);
-    let sign_response = authenticated_mac(request, key_mac_policy, keys.request);
-    let mut response = request.response()?;
-    let code = match validation::check_with_state_and_policy(request, store, key_mac_policy) {
-        Ok(()) => ResponseCode::Approved,
-        Err(rejection) => rejection_code(&rejection),
+
+    // Autenticación y decisión están separadas: la primera verifica el MAC una
+    // sola vez y devuelve el campo que permite decidir si hay que firmar la
+    // respuesta. La segunda aplica las reglas de negocio sobre una petición ya
+    // autenticada.
+    let authenticated = validation::authenticate(request, store, key_mac_policy);
+    let code = match &authenticated {
+        Ok(_) => match validation::decide(request, store) {
+            Ok(()) => ResponseCode::Approved,
+            Err(rejection) => rejection_code(&rejection),
+        },
+        Err(rejection) => rejection_code(rejection),
     };
+
+    let mut response = request.response()?;
     response.set_response_code(code)?;
     echo_administrative_fields(request, &mut response)?;
 
-    if sign_response.is_some() {
+    if matches!(&authenticated, Ok(Some(_))) {
         let field = MacField::for_message(&response);
         mac_keys::hsm_for_key(keys.response).sign(&mut response, field)?;
     }
@@ -89,48 +98,6 @@ pub fn authorize_with_state_and_policy(
         *key_store = staged;
     }
     Ok(response)
-}
-
-/// Verifica el MAC de la petición y decide si la respuesta debe firmarse.
-///
-/// La respuesta se firma únicamente si la petición venía autenticada. No se
-/// firma una respuesta a un MAC ausente, inválido o prohibido.
-fn authenticated_mac(
-    request: &Message,
-    key_mac_policy: MacKeyManagementPolicy,
-    request_key: TestKey,
-) -> Option<MacField> {
-    // Si el mensaje exige una identidad válida y P-41 no la aporta, no se
-    // verifica su MAC ni se firma la respuesta: no debe autenticarse con la
-    // generación 0 de una partición inexistente.
-    if validation::requires_terminal_identity(request)
-        && !validation::terminal_identity_is_valid(request)
-    {
-        return None;
-    }
-
-    let rule = validation::mac_rule_with_policy(request, key_mac_policy);
-    if rule == MacRule::Forbidden {
-        return None;
-    }
-
-    let has_mac = request.field(64).is_some() || request.field(128).is_some();
-    if !has_mac {
-        return None;
-    }
-
-    // En Disabled, un MAC presente en 161-164 se ignora a efectos de negocio y
-    // por eso tampoco dispara la firma de la respuesta.
-    if rule == MacRule::Ignored {
-        return None;
-    }
-
-    let field = MacField::for_message(request);
-    let valid = mac_keys::hsm_for_key(request_key)
-        .verify_in(request, field)
-        .ok()?;
-
-    valid.then_some(field)
 }
 
 /// Copia los campos administrativos que sí pueden volver en el `0810`.
