@@ -154,6 +154,55 @@ fn outbound_generation_survives_a_restart() {
 }
 
 #[test]
+fn intermediate_rotation_survives_restart_and_completes() {
+    let state = TempState::new("intermediate");
+
+    {
+        let (server, addr) = start(state.path(), 2);
+        let mut stream = connect(addr);
+
+        for (code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
+            let request = sign_with(
+                TestKey::synthetic(),
+                key_message("0101", code, with_120, with_123),
+            );
+            let response = exchange(&mut stream, &request);
+            assert_eq!(response.field(39), Some("00"), "S-70 = {code}");
+            assert!(verify_with(TestKey::synthetic(), &response));
+        }
+
+        drop(stream);
+        server.shutdown().unwrap();
+    }
+
+    // El servidor debe recuperar NewKeyReceived y aceptar el `164` con la
+    // generación vieja; sólo después de completarlo se activa SIMKEY02.
+    let (server, addr) = start(state.path(), 2);
+    let mut stream = connect(addr);
+    let verification = sign_with(
+        TestKey::synthetic(),
+        key_message("0101", "164", true, false),
+    );
+    let response = exchange(&mut stream, &verification);
+    assert_eq!(response.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &response));
+
+    let rotated = exchange(
+        &mut stream,
+        &purchase("000021", TestKey::synthetic_rotated()),
+    );
+    assert_eq!(rotated.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &rotated));
+
+    let stale = exchange(&mut stream, &purchase("000022", TestKey::synthetic()));
+    assert_eq!(stale.field(39), Some("30"));
+    assert!(stale.field(64).is_none() && stale.field(128).is_none());
+
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn an_invalid_state_file_fails_before_accepting_connections() {
     let state = TempState::new("invalid");
     fs::write(state.path(), "cabecera rota\n").unwrap();
