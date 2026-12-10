@@ -24,6 +24,7 @@ fn purchase(amount: &str, stan: &str) -> Message {
     let mut request = Message::new("0200").unwrap();
     request.set_field(3, "000000").unwrap();
     request.set_field(4, amount).unwrap();
+    request.set_field(7, "0101120000").unwrap();
     request.set_field(11, stan).unwrap();
     request.set_field(41, "TERM0001").unwrap();
     let field = MacField::for_message(&request);

@@ -15,10 +15,14 @@
 //! outbound es la excepción: su respuesta se verifica con la llave vieja de
 //! outbound. Cada llave vive en el proceso: una ejecución nueva del POS vuelve
 //! a empezar con `SIMKEY01` en ambas direcciones.
+//!
+//! `--p7` fija el campo 7 (exactamente 10 dígitos) para pruebas deterministas;
+//! por defecto se genera un valor opaco por ejecución.
 
 use std::error::Error;
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use iso8583_sim::DEFAULT_ADDR;
 use iso8583_sim::Message;
@@ -31,6 +35,9 @@ use common::flag_value;
 
 /// Terminal que ejecuta la rotación. P-41 particiona el estado del switch.
 const TERMINAL: &str = "TERM0001";
+
+/// Longitud de P-7 en el perfil: `N Fixed(10)`.
+const P7_LEN: usize = 10;
 
 /// Prefijos de P-53 para las direcciones MAC.
 const MAC_OUTBOUND_SLOT: &str = "0101";
@@ -126,6 +133,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta --amount"))?;
     let stan = flag_value(&args, "--stan")
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta --stan"))?;
+    // P-7 se valida antes de conectar, igual que --slot.
+    let p7 = transmission_time(&args)?;
     let addr = flag_value(&args, "--addr").unwrap_or_else(|| DEFAULT_ADDR.to_string());
 
     let mut stream = TcpStream::connect(&addr)?;
@@ -135,18 +144,47 @@ fn main() -> Result<(), Box<dyn Error>> {
         rotate_mac_key(&mut stream, &mut keys, slot)?;
     }
 
-    let request = purchase(&amount, &stan)?;
+    let request = purchase(&amount, &stan, &p7)?;
     let response = exchange(&mut stream, request, keys.outbound, keys.inbound)?;
     print!("{response}");
 
     Ok(())
 }
 
+/// P-7 de la compra: `--p7` explícito o un valor opaco por ejecución.
+///
+/// El simulador no interpreta P-7 como fecha; sólo lo usa como parte de la
+/// identidad de la operación. Se exigen exactamente 10 dígitos antes de abrir
+/// la conexión para no depender del padding que aplique el campo ISO.
+fn transmission_time(args: &[String]) -> Result<String, Box<dyn Error>> {
+    let value = match args.iter().position(|arg| arg == "--p7") {
+        Some(index) => args
+            .get(index + 1)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta un valor para --p7"))?
+            .clone(),
+        None => {
+            let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            format!("{:010}", seconds % 10_000_000_000)
+        }
+    };
+
+    if value.len() != P7_LEN || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "--p7 debe tener exactamente 10 dígitos",
+        )
+        .into());
+    }
+
+    Ok(value)
+}
+
 /// Compra mínima que el switch puede autorizar.
-fn purchase(amount: &str, stan: &str) -> Result<Message, Box<dyn Error>> {
+fn purchase(amount: &str, stan: &str, p7: &str) -> Result<Message, Box<dyn Error>> {
     let mut request = Message::new("0200")?;
     request.set_field(3, "000000")?;
     request.set_field(4, amount)?;
+    request.set_field(7, p7)?;
     request.set_field(11, stan)?;
     request.set_field(41, TERMINAL)?;
     request.set_field(42, "MERCHANT0001")?;

@@ -74,6 +74,7 @@ fn purchase_for(terminal: &str, stan: &str) -> Message {
     let mut request = Message::new("0200").unwrap();
     request.set_field(3, "000000").unwrap();
     request.set_field(4, "000000010000").unwrap();
+    request.set_field(7, "0101120000").unwrap();
     request.set_field(11, stan).unwrap();
     request.set_field(41, terminal).unwrap();
     request

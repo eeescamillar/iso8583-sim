@@ -11,6 +11,9 @@ use iso8583_sim::switch::Server;
 
 fn run_pos(addr: &str, rotate: bool, slot: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pos"));
+    // P-7 distinto por ejecución dentro del mismo servidor: un reenvío
+    // accidental no debe convertir la prueba en un duplicado.
+    let p7 = if rotate { "0101120001" } else { "0101120002" };
     command.args([
         "--amount",
         "000000010000",
@@ -18,6 +21,8 @@ fn run_pos(addr: &str, rotate: bool, slot: Option<&str>) -> Output {
         "000001",
         "--addr",
         addr,
+        "--p7",
+        p7,
     ]);
     if rotate {
         command.arg("--rotate");
@@ -142,6 +147,59 @@ fn missing_slot_value_fails_before_connecting() {
     assert!(!output.status.success(), "un --slot sin valor debe fallar");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--slot"), "error inesperado: {stderr}");
+    assert!(
+        !stderr.contains("Connection refused"),
+        "no debería intentar conectar: {stderr}"
+    );
+}
+
+#[test]
+fn invalid_p7_fails_before_connecting() {
+    // Longitud incorrecta y caracteres no numéricos: el campo ISO no debe
+    // completar el valor con padding.
+    for value in ["123", "01011200001", "0101ABCDEF"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pos"))
+            .args([
+                "--amount",
+                "000000010000",
+                "--stan",
+                "000001",
+                "--addr",
+                "127.0.0.1:1",
+                "--p7",
+                value,
+            ])
+            .output()
+            .expect("el POS debería ejecutarse");
+
+        assert!(!output.status.success(), "--p7={value} debe fallar");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--p7"), "--p7={value}: {stderr}");
+        assert!(
+            !stderr.contains("Connection refused"),
+            "no debería intentar conectar: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn missing_p7_value_fails_before_connecting() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pos"))
+        .args([
+            "--amount",
+            "000000010000",
+            "--stan",
+            "000001",
+            "--addr",
+            "127.0.0.1:1",
+            "--p7",
+        ])
+        .output()
+        .expect("el POS debería ejecutarse");
+
+    assert!(!output.status.success(), "un --p7 sin valor debe fallar");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--p7"), "error inesperado: {stderr}");
     assert!(
         !stderr.contains("Connection refused"),
         "no debería intentar conectar: {stderr}"

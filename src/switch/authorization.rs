@@ -218,6 +218,7 @@ mod tests {
         let mut msg = Message::new("0200").unwrap();
         msg.set_field(3, code).unwrap();
         msg.set_field(4, amount).unwrap();
+        msg.set_field(7, "0101120000").unwrap();
         msg.set_field(11, "000001").unwrap();
         msg.set_field(41, "TERM0001").unwrap();
         msg

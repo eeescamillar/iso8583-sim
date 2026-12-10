@@ -213,6 +213,11 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   espacios se rechaza (`39 = 30`) antes de comprobar el MAC y no crea partición.
   Las compras y los `161`–`164` exigen esa identidad; un mensaje sin P-41 no cae
   a la generación inicial.
+- Una compra `0200` exige los campos 3, 4, 7, 11 y 41. P-7 es un identificador
+  opaco de 10 dígitos: el simulador no lo interpreta como fecha. El POS lo
+  genera en cada ejecución y `--p7` permite fijarlo con exactamente 10 dígitos
+  para pruebas deterministas; un valor con otra longitud o con caracteres no
+  numéricos falla antes de conectar.
 - `authorize` no conserva estado entre llamadas. Para mantener una secuencia
   `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
   servidor comparte uno internamente. El avance se aplica sobre una copia y

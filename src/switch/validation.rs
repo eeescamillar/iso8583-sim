@@ -17,7 +17,7 @@ use super::mac_keys;
 pub(crate) const APPROVAL_LIMIT: u64 = 50_000;
 
 /// Campos que una compra `0200` necesita para poder autorizarse.
-pub(crate) const REQUIRED_0200: &[u8] = &[3, 4, 11, 41];
+pub(crate) const REQUIRED_0200: &[u8] = &[3, 4, 7, 11, 41];
 
 /// Motivo por el que una petición no se aprueba.
 #[derive(Debug, PartialEq, Eq)]
@@ -381,6 +381,7 @@ mod tests {
         let mut msg = Message::new("0200").unwrap();
         msg.set_field(3, code).unwrap();
         msg.set_field(4, amount).unwrap();
+        msg.set_field(7, "0101120000").unwrap();
         msg.set_field(11, "000001").unwrap();
         msg.set_field(41, "TERM0001").unwrap();
         msg
@@ -716,7 +717,20 @@ mod tests {
         let mut request = Message::new("0200").unwrap();
         request.set_field(3, "000000").unwrap();
         request.set_field(4, "000000010000").unwrap();
+        request.set_field(7, "0101120000").unwrap();
         request.set_field(11, "000001").unwrap();
+
+        assert_eq!(check(&request), Err(Rejection::MissingRequiredField));
+    }
+
+    #[test]
+    fn rejects_a_purchase_without_transmission_time_before_checking_the_mac() {
+        let mut request = Message::new("0200").unwrap();
+        request.set_field(3, "000000").unwrap();
+        request.set_field(4, "000000010000").unwrap();
+        request.set_field(11, "000001").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
+        let request = signed(request);
 
         assert_eq!(check(&request), Err(Rejection::MissingRequiredField));
     }
@@ -776,6 +790,7 @@ mod tests {
         let mut request = Message::new("0200").unwrap();
         request.set_field_with(&profile, 3, "000000").unwrap();
         request.set_field_with(&profile, 4, "12X").unwrap();
+        request.set_field_with(&profile, 7, "0101120000").unwrap();
         request.set_field_with(&profile, 11, "000001").unwrap();
         request.set_field_with(&profile, 41, "TERM0001").unwrap();
         let request = signed(request);
