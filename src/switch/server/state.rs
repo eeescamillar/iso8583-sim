@@ -1,0 +1,146 @@
+//! Estado compartido y mecanismo de parada de emergencia del servidor.
+
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::super::administrative::key_management::KeyStore;
+use super::super::{ReplayGuard, persistence};
+
+/// Estado compartido por todos los workers: llaves administrativas, registro
+/// de operaciones vistas y, si se pidió, el archivo donde persistir las llaves.
+///
+/// El flujo administrativo es una secuencia de mensajes y una compra no debe
+/// decidirse dos veces: si cada worker tuviera su propio estado, un `162` podría
+/// no ver el `161` que atendió otro hilo y dos reenvíos concurrentes podrían
+/// ejecutar la compra dos veces. El mutex se sujeta durante autenticación,
+/// reclamo, decisión, firma, persistencia y finalización, pero no mientras se
+/// espera al cliente.
+pub(super) struct SwitchState {
+    pub(super) keys: KeyStore,
+    pub(super) replay: ReplayGuard,
+    pub(super) state_file: Option<PathBuf>,
+}
+
+impl SwitchState {
+    pub(super) fn new() -> Self {
+        Self {
+            keys: KeyStore::new(),
+            replay: ReplayGuard::new(),
+            state_file: None,
+        }
+    }
+
+    /// Carga el estado administrativo de `path` si el archivo existe.
+    ///
+    /// Un archivo ausente arranca con un [`KeyStore`] vacío; un archivo
+    /// presente pero inválido falla cerrado antes de aceptar conexiones.
+    pub(super) fn with_state_file(path: PathBuf) -> io::Result<Self> {
+        let keys = match persistence::load(&path) {
+            Ok(keys) => keys,
+            Err(error) if error.kind() == ErrorKind::NotFound => KeyStore::new(),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("no se pudo cargar {}: {error}", path.display()),
+                ));
+            }
+        };
+
+        Ok(Self {
+            keys,
+            replay: ReplayGuard::new(),
+            state_file: Some(path),
+        })
+    }
+
+    /// Persiste el estado administrativo después de una secuencia `161`–`164`.
+    ///
+    /// Si la escritura falla, se restaura `previous` y se devuelve el error para
+    /// que el cliente reciba un rechazo en vez de un avance que no sobreviviría
+    /// al reinicio.
+    pub(super) fn persist(&mut self, previous: KeyStore) -> io::Result<()> {
+        let Some(path) = self.state_file.as_deref() else {
+            return Ok(());
+        };
+
+        if let Err(error) = persistence::save(path, &self.keys) {
+            self.keys = previous;
+            return Err(io::Error::new(
+                error.kind(),
+                format!("no se pudo guardar {}: {error}", path.display()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Estado compartido y mecanismo de parada de emergencia.
+///
+/// Si el mutex del estado se envenena (un worker paniqueó mientras lo tenía),
+/// el servidor falla cerrado: marca la parada, despierta al `accept` y deja de
+/// aceptar trabajo. No se recupera el estado con `into_inner`, porque hacerlo
+/// continuaría operando sobre una transición que pudo quedar a medias.
+pub(super) struct SharedState {
+    pub(super) state: Mutex<SwitchState>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) wake_addr: SocketAddr,
+    pub(super) fatal: AtomicBool,
+}
+
+impl SharedState {
+    pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, SwitchState>> {
+        match self.state.lock() {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                self.fail_closed("el mutex del estado quedó envenenado");
+                Err(io::Error::other("el estado del switch quedó envenenado"))
+            }
+        }
+    }
+
+    /// Detiene el servidor y despierta al `accept` bloqueado.
+    pub(super) fn fail_closed(&self, reason: &str) {
+        eprintln!("{reason}; el switch deja de aceptar trabajo");
+        self.fatal.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
+        // El `accept` está bloqueado: una conexión local lo despierta. El bucle
+        // ve la bandera y sale antes de enviarla a ningún worker.
+        let _ = TcpStream::connect(self.wake_addr);
+    }
+}
+
+pub(super) type Shared = Arc<SharedState>;
+
+#[cfg(test)]
+mod tests {
+    use super::super::wake_addr_for;
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn poisoned_state_fails_closed_and_sets_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let state: Shared = Arc::new(SharedState {
+            state: Mutex::new(SwitchState::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            wake_addr: wake_addr_for(listener.local_addr().unwrap()),
+            fatal: AtomicBool::new(false),
+        });
+
+        let poisoned = Arc::clone(&state);
+        let result = thread::spawn(move || {
+            let _guard = poisoned.state.lock().unwrap();
+            panic!("envenena el mutex");
+        })
+        .join();
+
+        assert!(result.is_err(), "el hilo de prueba debe paniquear");
+        assert!(state.lock().is_err(), "el estado envenenado falla cerrado");
+        assert!(state.stop.load(Ordering::SeqCst));
+        assert!(state.fatal.load(Ordering::SeqCst));
+    }
+}
