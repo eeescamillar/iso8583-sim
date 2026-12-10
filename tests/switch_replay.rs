@@ -56,6 +56,15 @@ fn purchase(amount: &str, stan: &str) -> Message {
     sign_with(TestKey::synthetic(), request)
 }
 
+fn purchase_without_p7(amount: &str, stan: &str) -> Message {
+    let mut request = Message::new("0200").unwrap();
+    request.set_field(3, "000000").unwrap();
+    request.set_field(4, amount).unwrap();
+    request.set_field(11, stan).unwrap();
+    request.set_field(41, "TERM0001").unwrap();
+    sign_with(TestKey::synthetic(), request)
+}
+
 fn key_message(slot: &str, code: &str, with_120: bool, with_123: bool) -> Message {
     let mut request = Message::new("0800").unwrap();
     request.set_field(41, "TERM0001").unwrap();
@@ -115,6 +124,78 @@ fn duplicate_purchase_returns_the_cached_decision() {
     let conflict = exchange(&mut stream, &purchase("000000020000", "000001"));
     assert_eq!(conflict.field(39), Some("30"));
     assert!(verify_with(TestKey::synthetic(), &conflict));
+
+    // El conflicto no debe sustituir la decisión cacheada original.
+    let original_again = exchange(&mut stream, &request);
+    assert_eq!(original_again.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &original_again));
+
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn rejected_authentication_does_not_consume_replay_identities() {
+    let (server, addr) = start(2);
+    let mut stream = connect(addr);
+
+    // P-7 es obligatorio: el rechazo ocurre antes del reclamo.
+    let missing_p7 = exchange(&mut stream, &purchase_without_p7("000000010000", "000101"));
+    assert_eq!(missing_p7.field(39), Some("30"));
+    assert!(missing_p7.field(64).is_none() && missing_p7.field(128).is_none());
+    let valid_after_missing_p7 = exchange(&mut stream, &purchase("000000010000", "000101"));
+    assert_eq!(valid_after_missing_p7.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &valid_after_missing_p7));
+
+    // Un MAC incorrecto tampoco debe reservar la identidad.
+    let valid = purchase("000000010000", "000102");
+    let mut tampered = valid.clone();
+    tampered.set_field(4, "000000020000").unwrap();
+    let invalid_mac = exchange(&mut stream, &tampered);
+    assert_eq!(invalid_mac.field(39), Some("30"));
+    assert!(invalid_mac.field(64).is_none() && invalid_mac.field(128).is_none());
+    let valid_after_bad_mac = exchange(&mut stream, &valid);
+    assert_eq!(valid_after_bad_mac.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &valid_after_bad_mac));
+
+    // La presencia simultánea de P-64 y S-128 se rechaza antes del reclamo.
+    let valid = purchase("000000010000", "000103");
+    let mut ambiguous_mac = valid.clone();
+    ambiguous_mac.set_field(128, "0123456789ABCDEF").unwrap();
+    let ambiguous = exchange(&mut stream, &ambiguous_mac);
+    assert_eq!(ambiguous.field(39), Some("30"));
+    assert!(ambiguous.field(64).is_none() && ambiguous.field(128).is_none());
+    let valid_after_ambiguous = exchange(&mut stream, &valid);
+    assert_eq!(valid_after_ambiguous.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &valid_after_ambiguous));
+
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn full_terminal_replay_partition_rejects_without_evicting_live_entries() {
+    let (server, addr) = start(1);
+    let mut stream = connect(addr);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+
+    for stan in 0..10_000 {
+        let request = purchase("000000010000", &format!("{stan:06}"));
+        let response = exchange(&mut stream, &request);
+        assert_eq!(response.field(39), Some("00"), "STAN = {stan:06}");
+    }
+
+    let full = exchange(&mut stream, &purchase("000000010000", "010000"));
+    assert_eq!(full.field(39), Some("30"));
+    assert!(verify_with(TestKey::synthetic(), &full));
+
+    // Una entrada viva sigue siendo duplicado incluso después de alcanzar el
+    // límite: el registro no desaloja operaciones para admitir la nueva.
+    let first = exchange(&mut stream, &purchase("000000010000", "000000"));
+    assert_eq!(first.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &first));
 
     drop(stream);
     server.shutdown().unwrap();
