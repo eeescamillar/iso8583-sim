@@ -17,7 +17,7 @@
 //! Es una simplificación del flujo maestro-esclavo, suficiente para el
 //! simulador; P-41 no es una identidad autenticada por sí misma.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Message;
 
@@ -50,6 +50,31 @@ pub(crate) enum KeyRotationStatus {
     Rejected,
 }
 
+impl KeyRotationStatus {
+    /// Token estable para el archivo de estado.
+    pub(crate) fn as_token(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::ChangeRequested => "change-requested",
+            Self::NewKeyReceived => "new-key-received",
+            Self::Completed => "completed",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    /// Lee un token escrito por [`KeyRotationStatus::as_token`].
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        Some(match token {
+            "idle" => Self::Idle,
+            "change-requested" => Self::ChangeRequested,
+            "new-key-received" => Self::NewKeyReceived,
+            "completed" => Self::Completed,
+            "rejected" => Self::Rejected,
+            _ => return None,
+        })
+    }
+}
+
 /// Identidad lógica de un terminal, derivada de P-41.
 ///
 /// Es la clave de partición del estado administrativo. Se normaliza quitando
@@ -79,6 +104,11 @@ impl TerminalId {
         message.field(41).and_then(Self::new)
     }
 
+    /// Valor normalizado, sin el relleno de P-41.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Como [`TerminalId::from_message`], pero exige que P-41 esté presente.
     fn required_from_message(message: &Message) -> Result<Self, KeyManagementError> {
         Self::from_message(message).ok_or(KeyManagementError::MissingField(41))
@@ -106,10 +136,72 @@ pub struct KeyStore {
     terminals: BTreeMap<TerminalId, TerminalState>,
 }
 
+/// Fila serializable de una ranura, usada por el archivo de estado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotSnapshot {
+    pub(crate) terminal: String,
+    pub(crate) slot: String,
+    pub(crate) status: KeyRotationStatus,
+    pub(crate) mac_generation: u8,
+}
+
 impl KeyStore {
     /// Crea un estado vacío: todas las terminales y ranuras están inactivas.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Filas serializables del estado administrativo.
+    ///
+    /// Se incluye la unión de ranuras con estado y ranuras con generación. Un
+    /// terminal sin filas no aparece.
+    pub(crate) fn snapshots(&self) -> Vec<SlotSnapshot> {
+        let mut snapshots = Vec::new();
+        for (terminal, state) in &self.terminals {
+            let mut slots: BTreeSet<&String> = state.slots.keys().collect();
+            slots.extend(state.mac_generations.keys());
+
+            for slot in slots {
+                snapshots.push(SlotSnapshot {
+                    terminal: terminal.as_str().to_string(),
+                    slot: slot.clone(),
+                    status: state
+                        .slots
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(KeyRotationStatus::Idle),
+                    mac_generation: state.mac_generations.get(slot).copied().unwrap_or(0),
+                });
+            }
+        }
+        snapshots
+    }
+
+    /// Reconstruye el estado desde filas serializadas.
+    ///
+    /// Devuelve `None` si alguna fila trae un terminal vacío o inválido.
+    pub(crate) fn from_snapshots(
+        snapshots: impl IntoIterator<Item = SlotSnapshot>,
+    ) -> Option<Self> {
+        let mut store = Self::new();
+        let mut seen = BTreeSet::new();
+        for snapshot in snapshots {
+            let terminal = TerminalId::new(&snapshot.terminal)?;
+            if !seen.insert((terminal.clone(), snapshot.slot.clone())) {
+                return None;
+            }
+            let state = store.terminal_mut(&terminal);
+
+            if snapshot.status != KeyRotationStatus::Idle {
+                state.slots.insert(snapshot.slot.clone(), snapshot.status);
+            }
+            if snapshot.mac_generation != 0 {
+                state
+                    .mac_generations
+                    .insert(snapshot.slot, snapshot.mac_generation);
+            }
+        }
+        Some(store)
     }
 
     fn terminal(&self, terminal: &TerminalId) -> Option<&TerminalState> {

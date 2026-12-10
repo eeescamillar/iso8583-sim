@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -12,7 +13,7 @@ use crate::Message;
 use crate::framing::{read_frame, write_frame};
 
 use super::administrative::key_management::KeyStore;
-use super::{ReplayGuard, authorize_with_replay, error_response};
+use super::{ReplayGuard, authorize_with_replay, error_response, persistence, validation};
 
 /// Hilos que atienden conexiones cuando no se indica otra cosa.
 pub const DEFAULT_WORKERS: usize = 4;
@@ -28,17 +29,19 @@ pub const DEFAULT_QUEUE_CAPACITY: usize = 16;
 /// siempre.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Estado compartido por todos los workers: llaves administrativas y registro
-/// de operaciones vistas.
+/// Estado compartido por todos los workers: llaves administrativas, registro
+/// de operaciones vistas y, si se pidió, el archivo donde persistir las llaves.
 ///
 /// El flujo administrativo es una secuencia de mensajes y una compra no debe
 /// decidirse dos veces: si cada worker tuviera su propio estado, un `162` podría
 /// no ver el `161` que atendió otro hilo y dos reenvíos concurrentes podrían
 /// ejecutar la compra dos veces. El mutex se sujeta durante autenticación,
-/// reclamo, decisión y finalización, pero no mientras se espera al cliente.
+/// reclamo, decisión, firma, persistencia y finalización, pero no mientras se
+/// espera al cliente.
 struct SwitchState {
     keys: KeyStore,
     replay: ReplayGuard,
+    state_file: Option<PathBuf>,
 }
 
 impl SwitchState {
@@ -46,7 +49,51 @@ impl SwitchState {
         Self {
             keys: KeyStore::new(),
             replay: ReplayGuard::new(),
+            state_file: None,
         }
+    }
+
+    /// Carga el estado administrativo de `path` si el archivo existe.
+    ///
+    /// Un archivo ausente arranca con un [`KeyStore`] vacío; un archivo
+    /// presente pero inválido falla cerrado antes de aceptar conexiones.
+    fn with_state_file(path: PathBuf) -> io::Result<Self> {
+        let keys = match persistence::load(&path) {
+            Ok(keys) => keys,
+            Err(error) if error.kind() == ErrorKind::NotFound => KeyStore::new(),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("no se pudo cargar {}: {error}", path.display()),
+                ));
+            }
+        };
+
+        Ok(Self {
+            keys,
+            replay: ReplayGuard::new(),
+            state_file: Some(path),
+        })
+    }
+
+    /// Persiste el estado administrativo después de una secuencia `161`–`164`.
+    ///
+    /// Si la escritura falla, se restaura `previous` y se devuelve el error para
+    /// que el cliente reciba un rechazo en vez de un avance que no sobreviviría
+    /// al reinicio.
+    fn persist(&mut self, previous: KeyStore) -> io::Result<()> {
+        let Some(path) = self.state_file.as_deref() else {
+            return Ok(());
+        };
+
+        if let Err(error) = persistence::save(path, &self.keys) {
+            self.keys = previous;
+            return Err(io::Error::new(
+                error.kind(),
+                format!("no se pudo guardar {}: {error}", path.display()),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -71,15 +118,36 @@ fn handle(mut stream: TcpStream, state: &SharedState) -> Result<(), Box<dyn Erro
         let msg = Message::decode(&frame)?;
         print!("{msg}");
 
-        let decision = {
-            // Un único bloqueo cubre autenticación, reclamo, decisión y
-            // finalización. Así un duplicado concurrente no puede colarse entre
+        let decision: Result<Message, Box<dyn Error + Send + Sync>> = {
+            // Un único bloqueo cubre autenticación, reclamo, decisión, firma y
+            // persistencia. Así un duplicado concurrente no puede colarse entre
             // la comprobación y el registro.
-            let mut state = state
+            let mut guard = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let SwitchState { keys, replay } = &mut *state;
-            authorize_with_replay(&msg, keys, replay, Instant::now())
+            let state = &mut *guard;
+
+            // Sólo `161`–`164` pueden cambiar el estado administrativo. Se
+            // conserva una copia para no aceptar un avance que no se pudo
+            // guardar en disco.
+            let persist = validation::may_update_key_state(&msg) && state.state_file.is_some();
+            let previous = persist.then(|| state.keys.clone());
+
+            let outcome =
+                authorize_with_replay(&msg, &mut state.keys, &mut state.replay, Instant::now());
+            match outcome {
+                Ok(response) => match previous {
+                    Some(previous) => match state.persist(previous) {
+                        Ok(()) => Ok(response),
+                        Err(error) => {
+                            eprintln!("{error}");
+                            Err(Box::new(error) as Box<dyn Error + Send + Sync>)
+                        }
+                    },
+                    None => Ok(response),
+                },
+                Err(error) => Err(Box::new(error) as Box<dyn Error + Send + Sync>),
+            }
         };
         let response = match decision {
             Ok(response) => response,
@@ -187,7 +255,32 @@ pub fn serve(listener: TcpListener) -> io::Result<()> {
 /// errores al crear o unir los hilos y devuelve un error si algún worker
 /// paniquea.
 pub fn serve_with_workers(listener: TcpListener, workers: usize) -> io::Result<()> {
-    serve_with_stop(listener, workers, Arc::new(AtomicBool::new(false)))
+    serve_with_stop(
+        listener,
+        workers,
+        Arc::new(AtomicBool::new(false)),
+        SwitchState::new(),
+    )
+}
+
+/// Atiende conexiones persistiendo el estado administrativo en `path`.
+///
+/// El archivo se carga antes de aceptar conexiones: si existe y es inválido, la
+/// función falla y no se atiende a nadie. Si no existe, se arranca con todas las
+/// terminales en la generación inicial.
+///
+/// # Errors
+///
+/// Propaga los errores de lectura/escritura del archivo de estado, además de
+/// los de [`serve_with_workers`].
+pub fn serve_with_state_file(listener: TcpListener, path: impl AsRef<Path>) -> io::Result<()> {
+    let state = SwitchState::with_state_file(path.as_ref().to_path_buf())?;
+    serve_with_stop(
+        listener,
+        DEFAULT_WORKERS,
+        Arc::new(AtomicBool::new(false)),
+        state,
+    )
 }
 
 /// Servidor en segundo plano con parada ordenada.
@@ -214,6 +307,30 @@ impl Server {
     /// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0`, y propaga
     /// los errores de `local_addr` o de creación del hilo.
     pub fn spawn(listener: TcpListener, workers: usize) -> io::Result<Self> {
+        Self::spawn_inner(listener, workers, SwitchState::new())
+    }
+
+    /// Como [`Server::spawn`], pero carga el estado administrativo de `path` y
+    /// lo guarda tras cada secuencia `161`–`164`.
+    ///
+    /// La carga ocurre antes de lanzar el hilo: un archivo inválido devuelve
+    /// error sin arrancar el pool. Un archivo ausente arranca con el estado
+    /// inicial.
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`Server::spawn`], más los errores al leer el archivo de
+    /// estado.
+    pub fn spawn_with_state_file(
+        listener: TcpListener,
+        workers: usize,
+        path: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        let state = SwitchState::with_state_file(path.as_ref().to_path_buf())?;
+        Self::spawn_inner(listener, workers, state)
+    }
+
+    fn spawn_inner(listener: TcpListener, workers: usize, state: SwitchState) -> io::Result<Self> {
         if workers == 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -227,7 +344,7 @@ impl Server {
 
         let handle = thread::Builder::new()
             .name("switch-accept".into())
-            .spawn(move || serve_with_stop(listener, workers, thread_stop))?;
+            .spawn(move || serve_with_stop(listener, workers, thread_stop, state))?;
 
         Ok(Self {
             handle: Some(handle),
@@ -273,7 +390,12 @@ impl Drop for Server {
     }
 }
 
-fn serve_with_stop(listener: TcpListener, workers: usize, stop: Arc<AtomicBool>) -> io::Result<()> {
+fn serve_with_stop(
+    listener: TcpListener,
+    workers: usize,
+    stop: Arc<AtomicBool>,
+    initial_state: SwitchState,
+) -> io::Result<()> {
     if workers == 0 {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -283,7 +405,7 @@ fn serve_with_stop(listener: TcpListener, workers: usize, stop: Arc<AtomicBool>)
 
     let (sender, receiver) = mpsc::sync_channel::<TcpStream>(DEFAULT_QUEUE_CAPACITY);
     let receiver = Arc::new(Mutex::new(receiver));
-    let state: SharedState = Arc::new(Mutex::new(SwitchState::new()));
+    let state: SharedState = Arc::new(Mutex::new(initial_state));
 
     let mut handles = Vec::with_capacity(workers);
     for index in 0..workers {

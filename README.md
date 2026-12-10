@@ -16,7 +16,8 @@ producción; está pensado para aprender y para probar integraciones con datos
 - Switch TCP con framing `[u16 big-endian][mensaje]`, pool de workers y cola
   acotada (`DEFAULT_QUEUE_CAPACITY = 16`).
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
-  forma ordenada.
+  forma ordenada. `Server::spawn_with_state_file` y `switch --state <ruta>`
+  persisten la fase y la generación de las ranuras entre ejecuciones.
 - POS síncrono con `--amount`, `--stan`, `--addr`, `--rotate` y `--slot`.
 - Reglas semánticas para los campos 48, 53, 123 y 125 del perfil de simulación
   (no son reglas universales de ISO 8583). El campo 123 se interpreta siempre
@@ -50,6 +51,16 @@ Ambos binarios aceptan `--addr` para usar otro puerto:
 cargo run --quiet --bin switch -- --addr 127.0.0.1:9000
 cargo run --quiet --bin pos -- --amount 10000 --stan 1 --addr 127.0.0.1:9000
 ```
+
+Para conservar las rotaciones entre reinicios, el switch acepta `--state`:
+
+```sh
+cargo run --quiet --bin switch -- --state switch-state.txt
+# tras un 161 -> 162 -> 164, la siguiente ejecución carga la generación guardada
+cargo run --quiet --bin switch -- --state switch-state.txt
+```
+
+Sin `--state` el switch no escribe nada en disco.
 
 Como biblioteca también puedes arrancar el servidor en segundo plano y pararlo:
 
@@ -199,9 +210,11 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   generaciones independientes; `0103` es un alias compuesto de ambas, no una
   generación propia. Una operación `161`–`164` sobre `0103` valida y actualiza
   las dos fases juntas. Si divergen, falla la secuencia y ambas quedan
-  `Rejected`; al completar `164`, avanzan ambas generaciones una sola vez. Esta
-  atomicidad es sólo en memoria y dentro del simulador: no sobrevive a una caída.
-  El `0810` devuelve los campos 53 y 120, pero no el 123.
+  `Rejected`; al completar `164`, avanzan ambas generaciones una sola vez. La
+  actualización es atómica en memoria; con `--state` se guarda al terminar cada
+  `161`–`164`, pero no es una transacción distribuida ni cubre una caída entre la
+  respuesta y la escritura. El `0810` devuelve los campos 53 y 120, pero no el
+  123.
 - La dirección se interpreta desde el terminal de P-41. Una compra `0200` se
   verifica con `0101` y su `0210` se firma con `0102`; P-53 no elige la
   generación. En administración, `161`–`163` se verifican con la dirección
@@ -228,6 +241,13 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC.
   Repetir `163` o `164` después de completar no vuelve a rotar. Una terminal que
   no ha rotado nunca permanece en la generación 0 y no hereda la llave de otra.
+- Con `--state <ruta>` el switch carga el estado al arrancar y lo guarda después
+  de cada `161`–`164`. El archivo es texto versionado y sólo contiene la
+  identidad del terminal, la ranura, la fase y la generación: no guarda material
+  de llave. La escritura usa un temporal y `rename`; si falla, el avance se
+  revierte en memoria y el cliente recibe un rechazo en vez de una rotación que
+  no sobreviviría al reinicio. Si el archivo existe pero es inválido, el switch
+  no arranca. El registro de replay no se persiste.
 - El POS mantiene dos llaves en memoria, `outbound` e `inbound`, ambas
   `SIMKEY01` al arrancar. Firma sus peticiones con `outbound` y verifica las
   respuestas con `inbound`; la excepción es el `164` que cierra una rotación
@@ -357,6 +377,14 @@ proteger transacciones reales.
 - El anti-replay es de proceso: `ReplayGuard` vive en memoria y se pierde al
   reiniciar. No protege contra un atacante que espere un reinicio ni sustituye
   una deduplicación persistente o coordinada entre nodos.
+- La persistencia del estado administrativo escribe un temporal, hace
+  `sync_all` y lo renombra, pero no sincroniza el directorio: un corte de
+  energía justo después del `rename` puede perder la última rotación. No es un
+  mecanismo de persistencia de producción y no guarda el registro de replay.
+  Además, el estado del `164` se guarda antes de escribir su `0810`: si se pierde
+  esa respuesta, el switch puede conservar la generación nueva mientras el
+  terminal todavía usa la anterior; el simulador no implementa recuperación de
+  esa transición.
 
 ## Licencia
 
