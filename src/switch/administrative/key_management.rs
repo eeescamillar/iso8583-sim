@@ -179,7 +179,8 @@ impl KeyStore {
 
     /// Reconstruye el estado desde filas serializadas.
     ///
-    /// Devuelve `None` si alguna fila trae un terminal vacío o inválido.
+    /// Devuelve `None` si un terminal es inválido, hay una fila duplicada o
+    /// una generación MAC no pertenece a una ranura direccional (`0101`/`0102`).
     pub(crate) fn from_snapshots(
         snapshots: impl IntoIterator<Item = SlotSnapshot>,
     ) -> Option<Self> {
@@ -188,6 +189,12 @@ impl KeyStore {
         for snapshot in snapshots {
             let terminal = TerminalId::new(&snapshot.terminal)?;
             if !seen.insert((terminal.clone(), snapshot.slot.clone())) {
+                return None;
+            }
+            if snapshot.mac_generation != 0
+                && snapshot.slot != MAC_OUTBOUND_SLOT
+                && snapshot.slot != MAC_INBOUND_SLOT
+            {
                 return None;
             }
             let state = store.terminal_mut(&terminal);

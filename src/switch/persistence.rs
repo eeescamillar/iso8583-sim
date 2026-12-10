@@ -44,7 +44,9 @@ pub(crate) fn load(path: &Path) -> io::Result<KeyStore> {
     }
 
     KeyStore::from_snapshots(snapshots).ok_or_else(|| {
-        invalid("el archivo de estado contiene un terminal inválido o una fila duplicada")
+        invalid(
+            "el archivo de estado contiene un terminal inválido, una fila duplicada o una generación MAC en ranura no direccional",
+        )
     })
 }
 
@@ -256,6 +258,26 @@ mod tests {
         let error = load(&path).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert!(error.to_string().contains("fila duplicada"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_generations_outside_mac_direction_slots() {
+        let path = temp_path("invalid-generation-slot");
+        for slot in ["0001", "0103"] {
+            fs::write(
+                &path,
+                format!("{HEADER}\n5445524d30303031 {slot} completed 1\n"),
+            )
+            .unwrap();
+
+            let error = load(&path).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "slot: {slot}");
+            assert!(
+                error.to_string().contains("generación MAC"),
+                "error inesperado para {slot}: {error}"
+            );
+        }
         let _ = fs::remove_file(&path);
     }
 
