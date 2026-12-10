@@ -44,6 +44,16 @@ fn shutdown_returns_without_clients() {
 }
 
 #[test]
+fn shutdown_wakes_a_wildcard_listener_through_loopback() {
+    // Un listener en 0.0.0.0 no se puede despertar conectando a 0.0.0.0;
+    // el servidor debe usar la loopback conservando el puerto.
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let server = Server::spawn(listener, 1).unwrap();
+
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn shutdown_waits_for_a_client_that_already_finished() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

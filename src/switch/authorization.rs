@@ -135,11 +135,21 @@ pub fn authorize_with_state_and_policy(
 /// Devuelve [`AuthorizationError`] si no se puede construir o firmar la
 /// respuesta, o si el registro queda en un estado inconsistente. Un rechazo de
 /// negocio o de replay no es un error.
-pub(crate) fn authorize_with_replay(
+/// Como [`authorize_with_replay`], pero fija la política MAC de `161`–`164`.
+///
+/// Las compras `0200` siguen exigiendo MAC; la política sólo afecta a la
+/// secuencia administrativa, igual que en
+/// [`authorize_with_state_and_policy`].
+///
+/// # Errors
+///
+/// Las mismas que [`authorize_with_replay`].
+pub(crate) fn authorize_with_replay_and_policy(
     request: &Message,
     key_store: &mut KeyStore,
     replay: &mut ReplayGuard,
     now: Instant,
+    key_mac_policy: MacKeyManagementPolicy,
 ) -> Result<Message, AuthorizationError> {
     if request.mti() == "0200" {
         return authorize_purchase_with_replay(request, key_store, replay, now);
@@ -148,8 +158,32 @@ pub(crate) fn authorize_with_replay(
     Ok(authorize_with_state_and_policy(
         request,
         key_store,
-        MacKeyManagementPolicy::Optional,
+        key_mac_policy,
     )?)
+}
+
+/// Como [`authorize_with_replay_and_policy`] con la política por defecto.
+///
+/// Es la entrada que usaban los tests antes de que el servidor pudiera fijar
+/// la política; se conserva para no repetir el argumento en cada caso.
+///
+/// # Errors
+///
+/// Las mismas que [`authorize_with_replay_and_policy`].
+#[cfg(test)]
+pub(crate) fn authorize_with_replay(
+    request: &Message,
+    key_store: &mut KeyStore,
+    replay: &mut ReplayGuard,
+    now: Instant,
+) -> Result<Message, AuthorizationError> {
+    authorize_with_replay_and_policy(
+        request,
+        key_store,
+        replay,
+        now,
+        MacKeyManagementPolicy::Optional,
+    )
 }
 
 /// Ruta de una compra: autenticar, reclamar, decidir y completar.

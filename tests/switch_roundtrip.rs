@@ -1,7 +1,7 @@
 use std::net::{TcpListener, TcpStream};
 
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::switch::Server;
+use iso8583_sim::switch::{MacKeyManagementPolicy, Server, ServerConfig};
 use iso8583_sim::{MacField, Message, SimulatedHsm};
 
 fn purchase(amount: &str, stan: &str) -> Message {
@@ -170,6 +170,37 @@ fn out_of_sequence_new_key_is_rejected_over_tcp() {
 
     assert_eq!(response.mti(), "0810");
     assert_eq!(response.field(39), Some("30"));
+}
+
+#[test]
+fn server_config_applies_the_administrative_mac_policy() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn_with_config(
+        listener,
+        ServerConfig {
+            workers: 2,
+            mac_key_management_policy: MacKeyManagementPolicy::Required,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+
+    // `Required` exige MAC en 161–164; este 161 no lo trae.
+    let request = key_message("161", false, true);
+    write_frame(&mut stream, &request.encode().unwrap()).unwrap();
+    let response = Message::decode(
+        &read_frame(&mut stream)
+            .unwrap()
+            .expect("el switch responde"),
+    )
+    .unwrap();
+    assert_eq!(response.field(39), Some("30"));
+    assert!(response.field(64).is_none() && response.field(128).is_none());
+
+    drop(stream);
+    server.shutdown().unwrap();
 }
 
 #[test]
