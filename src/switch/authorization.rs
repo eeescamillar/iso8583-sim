@@ -1,11 +1,30 @@
 //! Decisión de autorización: traduce el resultado de las reglas a un código.
 
-use crate::security::MacField;
+use std::time::Instant;
+
+use crate::security::{MacField, TestKey};
 use crate::{Message, MessageError, ResponseCode};
 
 use super::administrative::key_management::KeyStore;
 use super::mac_keys;
+use super::replay::{ReplayDecision, ReplayGuard};
 use super::validation::{self, MacKeyManagementPolicy, Rejection};
+
+/// Error de la ruta que coordina autorización y anti-replay.
+///
+/// Un rechazo de negocio no es un error: vuelve como respuesta con su código
+/// 39. Este tipo sólo cubre fallos al construir o firmar la respuesta, o una
+/// inconsistencia interna del registro.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AuthorizationError {
+    /// La respuesta no se pudo construir o firmar.
+    #[error(transparent)]
+    Message(#[from] MessageError),
+    /// El registro no pudo completar un reclamo que existía bajo el mismo
+    /// bloqueo. No debería ocurrir; se falla cerrado.
+    #[error("estado de replay inconsistente")]
+    ReplayState,
+}
 
 /// Campos administrativos que se devuelven en el `0810` para que el cliente
 /// pueda correlacionar la respuesta. El 123 (CSM) no se copia: contiene el
@@ -85,9 +104,7 @@ pub fn authorize_with_state_and_policy(
         Err(rejection) => rejection_code(rejection),
     };
 
-    let mut response = request.response()?;
-    response.set_response_code(code)?;
-    echo_administrative_fields(request, &mut response)?;
+    let mut response = response_with_code(request, code)?;
 
     if matches!(&authenticated, Ok(Some(_))) {
         let field = MacField::for_message(&response);
@@ -98,6 +115,127 @@ pub fn authorize_with_state_and_policy(
         *key_store = staged;
     }
     Ok(response)
+}
+
+/// Como [`authorize_with_state`], pero deduplica compras `0200` con un
+/// [`ReplayGuard`].
+///
+/// La ruta de compras verifica el MAC, reclama la identidad
+/// `(P-41, MTI, P-11, P-7)` y sólo entonces decide el negocio. Un duplicado
+/// exacto devuelve la decisión original re-firmada con la generación inbound
+/// vigente; un conflicto de contenido, un reclamo pendiente o el límite del
+/// registro responden `39 = 30`. Los mensajes administrativos siguen el camino
+/// de [`authorize_with_state_and_policy`] y no se registran.
+///
+/// El llamador debe sujetar la misma exclusión mutua durante reclamo, decisión
+/// y finalización; esta función no toma bloqueos propios.
+///
+/// # Errors
+///
+/// Devuelve [`AuthorizationError`] si no se puede construir o firmar la
+/// respuesta, o si el registro queda en un estado inconsistente. Un rechazo de
+/// negocio o de replay no es un error.
+pub(crate) fn authorize_with_replay(
+    request: &Message,
+    key_store: &mut KeyStore,
+    replay: &mut ReplayGuard,
+    now: Instant,
+) -> Result<Message, AuthorizationError> {
+    if request.mti() == "0200" {
+        return authorize_purchase_with_replay(request, key_store, replay, now);
+    }
+
+    Ok(authorize_with_state_and_policy(
+        request,
+        key_store,
+        MacKeyManagementPolicy::Optional,
+    )?)
+}
+
+/// Ruta de una compra: autenticar, reclamar, decidir y completar.
+fn authorize_purchase_with_replay(
+    request: &Message,
+    key_store: &KeyStore,
+    replay: &mut ReplayGuard,
+    now: Instant,
+) -> Result<Message, AuthorizationError> {
+    // La compra exige MAC; authenticate también exige P-41, P-11 y P-7.
+    if let Err(rejection) =
+        validation::authenticate(request, key_store, MacKeyManagementPolicy::Optional)
+    {
+        // Un fallo de autenticación no reclama ni registra nada, y su respuesta
+        // sale sin MAC.
+        return Ok(response_with_code(request, rejection_code(&rejection))?);
+    }
+
+    let keys = mac_keys::keys_for_request(key_store, request);
+
+    // El reclamo ocurre después de verificar el MAC y antes de la decisión de
+    // negocio. Si falta la identidad, authenticate ya lo habría rechazado: sin
+    // clave no se puede deduplicar ni continuar, así que se falla cerrado.
+    let Some(decision) = replay.claim(request, now) else {
+        return Err(AuthorizationError::ReplayState);
+    };
+
+    match decision {
+        ReplayDecision::New => {
+            let code = match validation::decide_purchase(request) {
+                Ok(()) => ResponseCode::Approved,
+                Err(rejection) => rejection_code(&rejection),
+            };
+
+            // Se conserva la respuesta de negocio sin MAC para poder re-firmarla
+            // si la generación inbound rota más adelante.
+            let response = match response_with_code(request, code) {
+                Ok(response) => response,
+                Err(error) => {
+                    replay.release(request);
+                    return Err(error.into());
+                }
+            };
+            let signed = match sign_business_response(&response, keys.response) {
+                Ok(signed) => signed,
+                Err(error) => {
+                    // La firma falla antes de completar: se libera el reclamo.
+                    replay.release(request);
+                    return Err(error.into());
+                }
+            };
+
+            if !replay.complete(request, response) {
+                replay.release(request);
+                return Err(AuthorizationError::ReplayState);
+            }
+            Ok(signed)
+        }
+        ReplayDecision::Duplicate(cached) => {
+            // La respuesta cacheada no lleva MAC: se firma con la inbound
+            // vigente, no con la del momento original.
+            Ok(sign_business_response(&cached, keys.response)?)
+        }
+        ReplayDecision::Conflict | ReplayDecision::Pending | ReplayDecision::Full => {
+            // La petición sí autenticó; el rechazo se firma con la inbound
+            // vigente.
+            let response = response_with_code(request, ResponseCode::FormatError)?;
+            Ok(sign_business_response(&response, keys.response)?)
+        }
+    }
+}
+
+/// Construye la respuesta con el código indicado y los campos de eco.
+fn response_with_code(request: &Message, code: ResponseCode) -> Result<Message, MessageError> {
+    let mut response = request.response()?;
+    response.set_response_code(code)?;
+    echo_administrative_fields(request, &mut response)?;
+    Ok(response)
+}
+
+/// Firma una respuesta de negocio que todavía no lleva MAC.
+fn sign_business_response(response: &Message, key: TestKey) -> Result<Message, MessageError> {
+    let mut signed = response.clone();
+    let field = MacField::for_message(&signed);
+    mac_keys::hsm_for_key(key).sign(&mut signed, field)?;
+    Ok(signed)
 }
 
 /// Copia los campos administrativos que sí pueden volver en el `0810`.
@@ -151,11 +289,14 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{
-        MacKeyManagementPolicy, Rejection, authorize, authorize_with_state,
+        MacKeyManagementPolicy, Rejection, authorize, authorize_with_replay, authorize_with_state,
         authorize_with_state_and_policy, error_response, rejection_code,
     };
     use crate::switch::KeyStore;
+    use crate::switch::replay::{ReplayDecision, ReplayGuard};
     use crate::{
         MacField, Message, ResponseCode, SemanticError, SimulatedHsm, TestKey, TestKeyStore,
     };
@@ -642,5 +783,138 @@ mod tests {
         assert_eq!(response.mti(), "0210");
         assert_eq!(response.field(11), Some("000001"));
         assert_eq!(response.field(39), Some("30"));
+    }
+
+    #[test]
+    fn replay_returns_the_original_decision_resigned() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::new();
+        let now = Instant::now();
+        let request = signed(purchase("000000010000", "000000"));
+
+        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(first.field(39), Some("00"));
+        assert!(verify_with(TestKey::synthetic(), &first));
+
+        let second = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(second.field(39), Some("00"));
+        assert_eq!(second.field(11), Some("000001"));
+        assert!(verify_with(TestKey::synthetic(), &second));
+        assert_eq!(replay.recorded_entries(), 1);
+    }
+
+    #[test]
+    fn replay_caches_declinations_too() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::new();
+        let now = Instant::now();
+        let request = signed(purchase("000000060000", "000000"));
+
+        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(first.field(39), Some("51"));
+
+        let second = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(second.field(39), Some("51"));
+        assert!(verify_with(TestKey::synthetic(), &second));
+        assert_eq!(replay.recorded_entries(), 1);
+    }
+
+    #[test]
+    fn replay_rejects_the_same_identity_with_different_content() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::new();
+        let now = Instant::now();
+
+        let first = signed(purchase("000000010000", "000000"));
+        authorize_with_replay(&first, &mut store, &mut replay, now).unwrap();
+
+        // Mismo P-41, P-11 y P-7 con otro monto: es otra operación, no un
+        // reintento. Se responde 30 firmado y se conserva la entrada original.
+        let changed = signed(purchase("000000020000", "000000"));
+        let response = authorize_with_replay(&changed, &mut store, &mut replay, now).unwrap();
+        assert_eq!(response.field(39), Some("30"));
+        assert!(verify_with(TestKey::synthetic(), &response));
+        assert_eq!(replay.recorded_entries(), 1);
+    }
+
+    #[test]
+    fn an_invalid_mac_does_not_consume_a_replay_entry() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::new();
+        let now = Instant::now();
+
+        let mut tampered = signed(purchase("000000010000", "000000"));
+        tampered.set_field(4, "000000020000").unwrap();
+        let response = authorize_with_replay(&tampered, &mut store, &mut replay, now).unwrap();
+        assert_eq!(response.field(39), Some("30"));
+        assert!(response.field(64).is_none() && response.field(128).is_none());
+        assert_eq!(replay.recorded_entries(), 0);
+
+        // La identidad con el contenido legítimo sigue siendo una operación
+        // nueva: el MAC inválido no la bloqueó.
+        let valid = signed(purchase("000000010000", "000000"));
+        let response = authorize_with_replay(&valid, &mut store, &mut replay, now).unwrap();
+        assert_eq!(response.field(39), Some("00"));
+        assert_eq!(replay.recorded_entries(), 1);
+    }
+
+    #[test]
+    fn replay_resigns_a_duplicate_with_the_current_inbound_key() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::new();
+        let now = Instant::now();
+        let request = signed(purchase("000000010000", "000000"));
+
+        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert!(verify_with(TestKey::synthetic(), &first));
+
+        // La inbound rota; la outbound y el contenido de la petición no.
+        rotate_slot(&mut store, "0102");
+        let duplicate = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+
+        assert_eq!(duplicate.field(39), Some("00"));
+        assert!(verify_with(TestKey::synthetic_rotated(), &duplicate));
+        assert!(!verify_with(TestKey::synthetic(), &duplicate));
+    }
+
+    #[test]
+    fn a_pending_claim_is_rejected_as_a_format_error() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::new();
+        let now = Instant::now();
+        let request = signed(purchase("000000010000", "000000"));
+
+        // Simula un reclamo que nunca se completó, como tras un pánico.
+        assert_eq!(replay.claim(&request, now), Some(ReplayDecision::New));
+
+        let response = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(response.field(39), Some("30"));
+        assert!(verify_with(TestKey::synthetic(), &response));
+    }
+
+    #[test]
+    fn a_full_replay_registry_rejects_new_operations() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::with_limits(Duration::from_secs(60), 0, 1, 1);
+        let now = Instant::now();
+
+        let request = signed(purchase("000000010000", "000000"));
+        let response = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+
+        assert_eq!(response.field(39), Some("30"));
+        assert!(verify_with(TestKey::synthetic(), &response));
+        assert_eq!(replay.recorded_entries(), 0);
+    }
+
+    #[test]
+    fn administrative_messages_are_not_recorded() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::new();
+        let now = Instant::now();
+
+        let request = key_message("161", false, true);
+        let response = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(response.field(39), Some("00"));
+        assert_eq!(replay.recorded_entries(), 0);
     }
 }

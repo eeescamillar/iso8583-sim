@@ -328,7 +328,7 @@ impl ReplayGuard {
     }
 
     #[cfg(test)]
-    fn recorded_entries(&self) -> usize {
+    pub(crate) fn recorded_entries(&self) -> usize {
         self.terminals.values().map(BTreeMap::len).sum()
     }
 }

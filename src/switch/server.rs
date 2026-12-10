@@ -6,13 +6,13 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Message;
 use crate::framing::{read_frame, write_frame};
 
 use super::administrative::key_management::KeyStore;
-use super::{authorize_with_state, error_response};
+use super::{ReplayGuard, authorize_with_replay, error_response};
 
 /// Hilos que atienden conexiones cuando no se indica otra cosa.
 pub const DEFAULT_WORKERS: usize = 4;
@@ -28,18 +28,31 @@ pub const DEFAULT_QUEUE_CAPACITY: usize = 16;
 /// siempre.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Estado de cambio de llaves compartido por todos los workers.
+/// Estado compartido por todos los workers: llaves administrativas y registro
+/// de operaciones vistas.
 ///
-/// El flujo administrativo es una secuencia de mensajes: si cada worker
-/// tuviera su propio estado, un `162` podría no ver el `161` que atendió otro
-/// hilo. El mutex se sujeta sólo durante la decisión, no mientras se espera
-/// al cliente.
-type SharedKeyStore = Arc<Mutex<KeyStore>>;
+/// El flujo administrativo es una secuencia de mensajes y una compra no debe
+/// decidirse dos veces: si cada worker tuviera su propio estado, un `162` podría
+/// no ver el `161` que atendió otro hilo y dos reenvíos concurrentes podrían
+/// ejecutar la compra dos veces. El mutex se sujeta durante autenticación,
+/// reclamo, decisión y finalización, pero no mientras se espera al cliente.
+struct SwitchState {
+    keys: KeyStore,
+    replay: ReplayGuard,
+}
 
-fn handle(
-    mut stream: TcpStream,
-    keys: &SharedKeyStore,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+impl SwitchState {
+    fn new() -> Self {
+        Self {
+            keys: KeyStore::new(),
+            replay: ReplayGuard::new(),
+        }
+    }
+}
+
+type SharedState = Arc<Mutex<SwitchState>>;
+
+fn handle(mut stream: TcpStream, state: &SharedState) -> Result<(), Box<dyn Error + Send + Sync>> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
     loop {
@@ -59,8 +72,14 @@ fn handle(
         print!("{msg}");
 
         let decision = {
-            let mut keys = keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            authorize_with_state(&msg, &mut keys)
+            // Un único bloqueo cubre autenticación, reclamo, decisión y
+            // finalización. Así un duplicado concurrente no puede colarse entre
+            // la comprobación y el registro.
+            let mut state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let SwitchState { keys, replay } = &mut *state;
+            authorize_with_replay(&msg, keys, replay, Instant::now())
         };
         let response = match decision {
             Ok(response) => response,
@@ -97,7 +116,7 @@ fn handle(
 fn worker_loop(
     receiver: Arc<Mutex<mpsc::Receiver<TcpStream>>>,
     stop: Arc<AtomicBool>,
-    keys: SharedKeyStore,
+    state: SharedState,
 ) {
     loop {
         // Sólo se sujeta el mutex mientras se espera una conexión. Al soltarlo,
@@ -116,7 +135,7 @@ fn worker_loop(
                     break;
                 }
 
-                if let Err(error) = handle(stream, &keys) {
+                if let Err(error) = handle(stream, &state) {
                     eprintln!("error al atender la conexión: {error}");
                 }
             }
@@ -264,17 +283,17 @@ fn serve_with_stop(listener: TcpListener, workers: usize, stop: Arc<AtomicBool>)
 
     let (sender, receiver) = mpsc::sync_channel::<TcpStream>(DEFAULT_QUEUE_CAPACITY);
     let receiver = Arc::new(Mutex::new(receiver));
-    let keys: SharedKeyStore = Arc::new(Mutex::new(KeyStore::new()));
+    let state: SharedState = Arc::new(Mutex::new(SwitchState::new()));
 
     let mut handles = Vec::with_capacity(workers);
     for index in 0..workers {
         let receiver = Arc::clone(&receiver);
         let worker_stop = Arc::clone(&stop);
-        let worker_keys = Arc::clone(&keys);
+        let worker_state = Arc::clone(&state);
         handles.push(
             thread::Builder::new()
                 .name(format!("switch-worker-{index}"))
-                .spawn(move || worker_loop(receiver, worker_stop, worker_keys))?,
+                .spawn(move || worker_loop(receiver, worker_stop, worker_state))?,
         );
     }
 
@@ -362,7 +381,7 @@ mod tests {
 
         let receiver = Arc::new(Mutex::new(receiver));
         let stop = Arc::new(AtomicBool::new(true));
-        let keys: SharedKeyStore = Arc::new(Mutex::new(KeyStore::new()));
+        let keys: SharedState = Arc::new(Mutex::new(SwitchState::new()));
         let (done_sender, done_receiver) = mpsc::channel();
 
         let worker = thread::spawn(move || {

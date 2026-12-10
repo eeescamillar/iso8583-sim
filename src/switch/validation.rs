@@ -212,6 +212,14 @@ pub(crate) fn decide(request: &Message, key_store: &mut KeyStore) -> Result<(), 
         return Err(Rejection::UnsupportedMti);
     }
 
+    decide_purchase(request)
+}
+
+/// Reglas de negocio de una compra `0200` ya autenticada.
+///
+/// No consulta ni muta el [`KeyStore`]: la compra no cambia el estado
+/// administrativo y su llave ya se eligió al autenticar.
+pub(crate) fn decide_purchase(request: &Message) -> Result<(), Rejection> {
     // Sólo soportamos compra (`000000`).
     if request.field(3) != Some("000000") {
         return Err(Rejection::UnsupportedProcessingCode);
