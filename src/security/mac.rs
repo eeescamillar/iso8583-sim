@@ -22,8 +22,20 @@ pub const MAC_LEN: usize = 8;
 pub const MAC_FIELD_LEN: usize = 16;
 
 /// MAC X9.9 de 64 bits.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// La igualdad se resuelve con [`constant_time_eq`], no con la comparación
+/// derivada, para que los usos de `==` no corten en el primer byte distinto.
+/// No implementa `Hash`: el simulador no usa MAC como clave de colecciones.
+#[derive(Clone, Copy)]
 pub struct Mac([u8; MAC_LEN]);
+
+impl PartialEq for Mac {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Mac {}
 
 impl Mac {
     /// Crea un MAC a partir de sus 8 bytes.
@@ -320,5 +332,26 @@ mod tests {
             constant_time_eq(&left, &right),
             constant_time_eq(&right, &left)
         );
+    }
+
+    #[test]
+    fn equality_rejects_every_single_bit_change() {
+        let mac = Mac::from_bytes(hex_bytes("70A30640CC76DD8B"));
+        assert_eq!(mac, mac);
+
+        for index in 0..MAC_LEN {
+            for bit in 0..8 {
+                let mut bytes = mac.as_bytes();
+                bytes[index] ^= 1 << bit;
+                let changed = Mac::from_bytes(bytes);
+                assert_ne!(
+                    mac, changed,
+                    "no detectó el cambio del bit {bit} del byte {index}"
+                );
+            }
+        }
+
+        assert_ne!(mac, Mac::from_bytes([0u8; MAC_LEN]));
+        assert_ne!(mac, Mac::from_bytes([0xFF; MAC_LEN]));
     }
 }
