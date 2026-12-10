@@ -205,6 +205,8 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   de nuevo con `161`. Los cuatro mensajes exigen los campos 41 y 53; `161` exige
   además el 123, `162` y `163` el 120 y el 123, y `164` el 120. Un `161`–`164`
   sin P-41 se rechaza (`39 = 30`) y no crea ninguna partición.
+  P-120 se transporta y se devuelve en el `0810`, pero no se valida como KCV
+  contra la llave nueva: el simulador no intercambia material de llave real.
 - La ranura de llave son los cuatro primeros caracteres del campo 53 (tipo y
   dirección). Para MAC, `0101` (outbound) y `0102` (inbound) tienen
   generaciones independientes; `0103` es un alias compuesto de ambas, no una
