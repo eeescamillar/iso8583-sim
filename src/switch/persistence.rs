@@ -43,8 +43,9 @@ pub(crate) fn load(path: &Path) -> io::Result<KeyStore> {
         snapshots.push(parse_line(&line, index + 2)?);
     }
 
-    KeyStore::from_snapshots(snapshots)
-        .ok_or_else(|| invalid("el archivo de estado contiene un terminal inválido"))
+    KeyStore::from_snapshots(snapshots).ok_or_else(|| {
+        invalid("el archivo de estado contiene un terminal inválido o una fila duplicada")
+    })
 }
 
 /// Guarda el estado en `path` de forma atómica.
@@ -240,6 +241,21 @@ mod tests {
             let error = load(&path).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData, "fila: {row:?}");
         }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reports_duplicate_rows_as_invalid_state() {
+        let path = temp_path("duplicate");
+        fs::write(
+            &path,
+            format!("{HEADER}\n5445524d30303031 0101 completed 1\n5445524d30303031 0101 idle 0\n"),
+        )
+        .unwrap();
+
+        let error = load(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("fila duplicada"));
         let _ = fs::remove_file(&path);
     }
 
