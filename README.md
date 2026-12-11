@@ -152,7 +152,12 @@ src/
 │  │  └─ key_management.rs     # cambio de llaves (S-70 161–164) + estado
 │  ├─ validation.rs            # reglas de la petición
 │  ├─ authorization.rs         # reglas puras de autorización
-│  └─ server.rs                # accept + pool + cola acotada
+│  └─ server/
+│     ├─ mod.rs                # ciclo de vida de Server + wake_addr
+│     ├─ config.rs             # ServerConfig + validación
+│     ├─ state.rs              # SwitchState/SharedState + persistencia
+│     ├─ connection.rs         # lectura, process y escritura
+│     └─ pool.rs               # workers, cola y accept
 └─ bin/
    ├─ switch.rs                # wrapper del servidor
    ├─ pos.rs                   # cliente síncrono
