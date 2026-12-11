@@ -41,22 +41,22 @@ fn validate_125(value: &str) -> Result<(), SemanticError> {
     if value.len() != 15 {
         return Err(invalid(125, "la longitud debe ser 15"));
     }
-    if &value[0..3] != "012" {
+    if value.get(0..3) != Some("012") {
         return Err(invalid(125, "la longitud interna debe ser 012"));
     }
-    if &value[3..5] != "  " {
+    if value.get(3..5) != Some("  ") {
         return Err(invalid(125, "el servicio deben ser espacios"));
     }
-    if &value[5..9] != SETTLEMENT_ORIGINATOR {
+    if value.get(5..9) != Some(SETTLEMENT_ORIGINATOR) {
         return Err(invalid(125, "originador inesperado"));
     }
-    if &value[9..13] != SETTLEMENT_DESTINATION {
+    if value.get(9..13) != Some(SETTLEMENT_DESTINATION) {
         return Err(invalid(125, "destino inesperado"));
     }
-    if &value[13..14] != "1" {
+    if value.get(13..14) != Some("1") {
         return Err(invalid(125, "el flag de captura debe ser '1'"));
     }
-    if &value[14..15] != " " {
+    if value.get(14..15) != Some(" ") {
         return Err(invalid(125, "el flag de liquidación debe ser un espacio"));
     }
     Ok(())
@@ -74,22 +74,22 @@ fn validate_48(value: &str) -> Result<(), SemanticError> {
     if value.len() != 30 {
         return Err(invalid(48, "la longitud debe ser 30"));
     }
-    if &value[0..3] != RETAILER_INNER_LENGTH {
+    if value.get(0..3) != Some(RETAILER_INNER_LENGTH) {
         return Err(invalid(48, "la longitud interna debe ser 027"));
     }
-    if !left_justified_non_blank(&value[3..22]) {
+    if !value.get(3..22).is_some_and(left_justified_non_blank) {
         return Err(invalid(
             48,
             "la identificación debe ir a la izquierda y no estar vacía",
         ));
     }
-    if !left_justified_non_blank(&value[22..26]) {
+    if !value.get(22..26).is_some_and(left_justified_non_blank) {
         return Err(invalid(
             48,
             "el grupo debe ir a la izquierda y no estar vacío",
         ));
     }
-    if !left_justified_non_blank(&value[26..30]) {
+    if !value.get(26..30).is_some_and(left_justified_non_blank) {
         return Err(invalid(
             48,
             "la región debe ir a la izquierda y no estar vacía",
@@ -106,13 +106,17 @@ fn validate_53(value: &str) -> Result<(), SemanticError> {
         return Err(invalid(53, "la longitud debe ser 16"));
     }
 
-    let key_type = &value[0..2];
-    if !KEY_TYPES.contains(&key_type) {
+    if !value
+        .get(0..2)
+        .is_some_and(|key_type| KEY_TYPES.contains(&key_type))
+    {
         return Err(invalid(53, "el tipo de llave debe ser 00 (PIN) o 01 (MAC)"));
     }
 
-    let direction = &value[2..4];
-    if !KEY_DIRECTIONS.contains(&direction) {
+    if !value
+        .get(2..4)
+        .is_some_and(|direction| KEY_DIRECTIONS.contains(&direction))
+    {
         return Err(invalid(53, "la dirección de la llave debe ser 01, 02 o 03"));
     }
     Ok(())
@@ -142,7 +146,7 @@ fn validate_123(value: &str) -> Result<(), SemanticError> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
+    use super::{validate, validate_48, validate_53};
     use crate::{Message, SemanticError};
 
     fn msg_with_125(value: &str) -> Message {
@@ -208,6 +212,51 @@ mod tests {
         assert!(validate(&msg).is_err());
     }
 
+    #[test]
+    fn field_48_length_boundary_rejects_short_and_long_values() {
+        let valid = "027MERCH001           GR1 R1  ";
+        assert_eq!(valid.len(), 30);
+        assert_eq!(validate_48(valid), Ok(()));
+
+        let too_long = format!("{valid}X");
+        for value in [valid.get(..29).unwrap(), too_long.as_str()] {
+            assert!(
+                matches!(
+                    validate_48(value),
+                    Err(SemanticError::InvalidField { field: 48, .. })
+                ),
+                "longitud {}",
+                value.len()
+            );
+        }
+    }
+
+    #[test]
+    fn field_48_too_short_values_do_not_panic() {
+        for len in [0, 1, 3, 29] {
+            let value = "0".repeat(len);
+            assert!(
+                matches!(
+                    validate_48(&value),
+                    Err(SemanticError::InvalidField { field: 48, .. })
+                ),
+                "longitud {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_48_multibyte_input_returns_an_error_instead_of_panicking() {
+        // 30 bytes, pero el índice 3 cae dentro de `é`: el corte comprobado
+        // debe devolver el error de longitud interna, no entrar en pánico.
+        let value = format!("00é{}", "0".repeat(26));
+        assert_eq!(value.len(), 30);
+        assert!(matches!(
+            validate_48(&value),
+            Err(SemanticError::InvalidField { field: 48, .. })
+        ));
+    }
+
     fn msg_with_53(value: &str) -> Message {
         let mut msg = Message::new("0800").unwrap();
         msg.set_field(53, value).unwrap();
@@ -236,6 +285,37 @@ mod tests {
     fn rejects_unknown_key_direction() {
         let msg = msg_with_53("0004000000000000");
         assert!(validate(&msg).is_err());
+    }
+
+    #[test]
+    fn field_53_length_boundary_rejects_short_and_long_values() {
+        let valid = "0001000000000000";
+        assert_eq!(valid.len(), 16);
+        assert_eq!(validate_53(valid), Ok(()));
+
+        let too_long = format!("{valid}0");
+        for value in ["", "0", "00", "000100000000000", too_long.as_str()] {
+            assert!(
+                matches!(
+                    validate_53(value),
+                    Err(SemanticError::InvalidField { field: 53, .. })
+                ),
+                "longitud {}",
+                value.len()
+            );
+        }
+    }
+
+    #[test]
+    fn field_53_multibyte_input_returns_an_error_instead_of_panicking() {
+        // 16 bytes, pero el índice 2 cae dentro de `é`: el acceso comprobado
+        // debe devolver el error de tipo de llave, no entrar en pánico.
+        let value = format!("0é{}", "0".repeat(13));
+        assert_eq!(value.len(), 16);
+        assert!(matches!(
+            validate_53(&value),
+            Err(SemanticError::InvalidField { field: 53, .. })
+        ));
     }
 
     #[test]

@@ -355,8 +355,10 @@ pub(crate) fn check(
         .field(53)
         .ok_or(KeyManagementError::MissingField(53))?;
     // P-53 es `N Fixed(16)` y la validación semántica ya comprobó sus cuatro
-    // primeros caracteres; cortar el prefijo no puede fallar.
-    let slots = managed_slots(&slot[..4]);
+    // primeros caracteres. Usamos `get` para que una entrada anómala que llegue
+    // aquí directamente devuelva un error en vez de provocar un pánico.
+    let prefix = slot.get(..4).ok_or(KeyManagementError::MissingField(53))?;
+    let slots = managed_slots(prefix);
 
     let result = transition(code, request, store, &terminal, &slots);
     if matches!(result, Err(KeyManagementError::Sequence)) {
@@ -462,6 +464,7 @@ fn ensure_statuses(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FieldSpec, Kind, Length, Profile};
 
     const DEFAULT_TERMINAL: &str = "TERM0001";
 
@@ -586,6 +589,25 @@ mod tests {
 
         assert_eq!(
             check(KeyCode::ChangeRequest, &request, &mut store),
+            Err(KeyManagementError::MissingField(53))
+        );
+    }
+
+    #[test]
+    fn p53_shorter_than_four_bytes_is_rejected_without_panicking() {
+        // Perfil alternativo sólo para construir un P-53 no canónico; el
+        // perfil del simulador lo rellenaría a 16 dígitos.
+        let profile = Profile::simulator()
+            .with_field(53, FieldSpec::new(Kind::ANS, Length::LllVar(16)))
+            .unwrap();
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(41, DEFAULT_TERMINAL).unwrap();
+        request.set_field(70, CHANGE_REQUEST).unwrap();
+        request.set_field_with(&profile, 53, "01").unwrap();
+        request.set_field(123, "CSM(SIM/OK)").unwrap();
+
+        assert_eq!(
+            check(KeyCode::ChangeRequest, &request, &mut KeyStore::new()),
             Err(KeyManagementError::MissingField(53))
         );
     }
