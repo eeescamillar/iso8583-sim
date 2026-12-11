@@ -137,7 +137,7 @@ src/
 │  ├─ response.rs              # construcción de respuestas
 │  └─ response_code.rs         # ResponseCode del campo 39
 ├─ security/
-│  ├─ masking.rs               # SAFE_FIELDS + mask_field
+│  ├─ masking.rs               # mask_field heredado (obsoleto)
 │  ├─ des.rs                   # DES de FIPS 46 para el CBC-MAC
 │  ├─ mac.rs                   # MAC ANSI X9.9 + formato de P-64/S-128
 │  ├─ key_management.rs        # llaves fijas de prueba
@@ -343,12 +343,15 @@ cargo run --quiet --example real_0200 -- --framed | nc -N 127.0.0.1 8583
 ## Datos y seguridad
 
 Todos los valores de los ejemplos y tests son sintéticos. `Debug` y `Display`
-enmascaran todo lo que no esté en la allow-list `SAFE_FIELDS`, de modo que
-track 2, PIN block y MAC no se filtran en logs.
+aplican la sensibilidad de cada `FieldSpec`: los campos nuevos quedan
+enmascarados por defecto y el perfil del simulador marca explícitamente como
+visibles sólo los campos que ya se mostraban antes. Esto también permite que un
+perfil propio oculte un campo que el perfil del simulador deja visible.
 
-Ese enmascarado es sólo de presentación: `Message::field(35)` devuelve el valor
-real y `mask_field` no cifra ni impide el acceso. Los logs deben imprimir el
-mensaje completo o pasar cada valor por `mask_field`.
+El enmascarado es sólo de presentación: `Message::field(35)` devuelve el valor
+real. `mask_field` se conserva como API obsoleta por compatibilidad y usa una
+lista fija por número de campo; no la uses para mensajes con perfiles
+personalizados.
 
 El HSM de `security` es igualmente simulado. Sus llaves son constantes del
 código (`SIMKEY01` por defecto y `SIMKEY02` como llave posterior a la rotación),

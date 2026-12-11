@@ -4,6 +4,7 @@
 use std::io;
 
 use iso8583_sim::framing::{MAX_FRAME, read_frame, write_frame};
+#[allow(deprecated)]
 use iso8583_sim::{Message, mask_field};
 use proptest::prelude::*;
 
@@ -41,6 +42,7 @@ fn sampled_fields() -> impl Strategy<Value = Vec<(u8, &'static str)>> {
 
 proptest! {
     #[test]
+    #[allow(deprecated)]
     fn encode_decode_round_trips_any_subset_of_valid_fields(
         fields in sampled_fields(),
         mti in prop::sample::select(vec!["0200", "0800", "0220"]),
@@ -94,6 +96,7 @@ proptest! {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn sensitive_fields_are_fully_masked(
         field in prop::sample::select(vec![35u8, 52, 64, 128]),
         value in "[0-9A-F=]{8,16}",

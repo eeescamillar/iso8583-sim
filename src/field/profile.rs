@@ -11,6 +11,8 @@ use crate::ProfileError;
 /// El perfil por defecto es [`Profile::simulator`]; `Message::set_field`,
 /// `encode` y `decode` lo usan sin que tengas que pasarlo. Para un perfil
 /// propio, constrúyelo y usa las variantes `*_with`:
+/// La sensibilidad de cada `FieldSpec` se conserva en el mensaje para que
+/// `Debug` y `Display` la apliquen incluso después de decodificarlo.
 ///
 /// ```
 /// use iso8583_sim::{FieldSpec, Kind, Length, Message, Profile};

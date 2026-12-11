@@ -7,5 +7,5 @@ mod validation;
 
 pub use profile::Profile;
 pub use spec::spec;
-pub use types::{FieldSpec, Kind, Length};
+pub use types::{FieldSpec, Kind, Length, Sensitivity};
 pub(crate) use validation::{allows_empty, validate_field};

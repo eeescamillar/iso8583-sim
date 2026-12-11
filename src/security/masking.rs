@@ -15,7 +15,13 @@ const SAFE_FIELDS: &[u8] = &[3, 4, 7, 11, 12, 13, 17, 37, 38, 39, 41, 42, 49, 70
 /// [`Message::field`](crate::Message::field) sigue devolviendo el valor real.
 /// El enmascarado automático cubre [`Debug`](std::fmt::Debug)/
 /// [`Display`](std::fmt::Display) de [`Message`](crate::Message), no cualquier
-/// uso del mensaje.
+/// uso del mensaje. Para mensajes nuevos, configura el enmascarado mediante
+/// [`FieldSpec::with_sensitivity`](crate::FieldSpec::with_sensitivity), ya que
+/// esta función no conoce el perfil usado por el mensaje.
+#[deprecated(
+    since = "0.1.0",
+    note = "usa la sensibilidad del FieldSpec; esta función no conoce el perfil"
+)]
 pub fn mask_field(field: u8, value: &str) -> String {
     if SAFE_FIELDS.contains(&field) {
         value.to_string()
@@ -25,6 +31,7 @@ pub fn mask_field(field: u8, value: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::mask_field;
 

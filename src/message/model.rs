@@ -5,22 +5,36 @@ use std::collections::BTreeMap;
 use crate::codec::{canonical, decode_bitmap, decode_field, encode_bitmap, encode_field};
 use crate::error::{DecodeError, MessageError};
 use crate::field::{FieldSpec, Kind, Length, Profile, allows_empty, spec, validate_field};
-use crate::mask_field;
 
 use super::Mti;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Message {
     mti: Mti,
     // BTreeMap mantiene las claves ordenadas: perfecto para bitmap y para codificar.
-    fields: BTreeMap<u8, String>,
+    fields: BTreeMap<u8, Field>,
 }
+
+#[derive(Clone)]
+struct Field {
+    value: String,
+    spec: FieldSpec,
+}
+
+impl PartialEq for Message {
+    fn eq(&self, other: &Self) -> bool {
+        self.mti == other.mti && self.fields().eq(other.fields())
+    }
+}
+
+impl Eq for Message {}
 
 impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let masked: BTreeMap<u8, String> = self
-            .fields()
-            .map(|(number, value)| (number, mask_field(number, value)))
+            .fields
+            .iter()
+            .map(|(&number, field)| (number, field.spec.sensitivity().mask(&field.value)))
             .collect();
 
         f.debug_struct("Message")
@@ -33,8 +47,12 @@ impl std::fmt::Debug for Message {
 impl std::fmt::Display for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "MTI: {}", self.mti)?;
-        for (field, value) in self.fields() {
-            writeln!(f, "campo {field:3}: {:?}", mask_field(field, value))?;
+        for (&number, field) in &self.fields {
+            writeln!(
+                f,
+                "campo {number:3}: {:?}",
+                field.spec.sensitivity().mask(&field.value)
+            )?;
         }
         Ok(())
     }
@@ -66,9 +84,10 @@ impl Message {
     /// block o el MAC si están presentes. El enmascarado de
     /// [`Debug`](std::fmt::Debug)/[`Display`](std::fmt::Display) sólo protege
     /// la impresión del mensaje, no este acceso. Para logs, usa
-    /// [`crate::mask_field`] o imprime el mensaje completo.
+    /// `Debug`/`Display` del mensaje, que aplican la sensibilidad del perfil
+    /// con el que se insertó o decodificó cada campo.
     pub fn field(&self, field: u8) -> Option<&str> {
-        self.fields.get(&field).map(String::as_str)
+        self.fields.get(&field).map(|field| field.value.as_str())
     }
 
     /// Añade un campo validando especificación, longitud y caracteres.
@@ -110,7 +129,13 @@ impl Message {
     ) -> Result<(), MessageError> {
         let spec = lookup(field).ok_or(MessageError::UnknownField(field))?;
         validate_field(field, spec, value)?;
-        self.fields.insert(field, canonical(spec, value));
+        self.fields.insert(
+            field,
+            Field {
+                value: canonical(spec, value),
+                spec,
+            },
+        );
         Ok(())
     }
 
@@ -170,7 +195,13 @@ impl Message {
             });
         }
 
-        self.fields.insert(field, canonical(spec, wire));
+        self.fields.insert(
+            field,
+            Field {
+                value: canonical(spec, wire),
+                spec,
+            },
+        );
         Ok(())
     }
 
@@ -178,7 +209,7 @@ impl Message {
     pub fn fields(&self) -> impl Iterator<Item = (u8, &str)> {
         self.fields
             .iter()
-            .map(|(&number, value)| (number, value.as_str()))
+            .map(|(&number, field)| (number, field.value.as_str()))
     }
 
     /// Codifica el mensaje completo: MTI + bitmap + campos en orden ascendente.
@@ -239,12 +270,12 @@ impl Message {
         let bitmap = encode_bitmap(self.fields.keys().copied())?;
         bytes.extend(bitmap);
 
-        for (&field, value) in &self.fields {
+        for (&field, stored) in &self.fields {
             if excluded.contains(&field) {
                 continue;
             }
             let spec = lookup(field).ok_or(MessageError::UnknownField(field))?;
-            bytes.extend(encode_field(spec, value));
+            bytes.extend(encode_field(spec, &stored.value));
         }
 
         Ok(bytes)
@@ -322,6 +353,7 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Sensitivity;
 
     #[test]
     fn debug_does_not_leak_sensitive_fields() {
@@ -356,6 +388,56 @@ mod tests {
         assert!(!display.contains("25122001123456789000"));
         assert!(!display.contains("DEADBEEF"));
         assert!(!display.contains("A1B2C3D4E5F60718"));
+    }
+
+    #[test]
+    fn custom_profile_sensitivity_applies_to_set_and_decode() {
+        let profile = Profile::simulator()
+            .with_field(
+                3,
+                FieldSpec::new(Kind::N, Length::Fixed(6)).with_sensitivity(Sensitivity::Masked),
+            )
+            .unwrap();
+        let mut message = Message::new("0200").unwrap();
+        message.set_field_with(&profile, 3, "411111").unwrap();
+
+        assert_eq!(message.field(3), Some("411111"));
+        assert!(!format!("{message:?}").contains("411111"));
+        assert!(!message.to_string().contains("411111"));
+
+        let decoded =
+            Message::decode_with(&message.encode_with(&profile).unwrap(), &profile).unwrap();
+        assert_eq!(decoded.field(3), Some("411111"));
+        assert!(!format!("{decoded:?}").contains("411111"));
+        assert!(!decoded.to_string().contains("411111"));
+    }
+
+    #[test]
+    fn default_profile_keeps_its_existing_plain_fields() {
+        let mut message = Message::new("0200").unwrap();
+        message.set_field(3, "000000").unwrap();
+
+        assert!(format!("{message:?}").contains("000000"));
+        assert!(message.to_string().contains("000000"));
+    }
+
+    #[test]
+    fn message_equality_ignores_presentation_sensitivity() {
+        let visible = Profile::simulator();
+        let masked = visible
+            .clone()
+            .with_field(
+                3,
+                FieldSpec::new(Kind::N, Length::Fixed(6)).with_sensitivity(Sensitivity::Masked),
+            )
+            .unwrap();
+        let mut plain_message = Message::new("0200").unwrap();
+        plain_message.set_field_with(&visible, 3, "000000").unwrap();
+        let mut masked_message = Message::new("0200").unwrap();
+        masked_message.set_field_with(&masked, 3, "000000").unwrap();
+
+        assert_eq!(plain_message, masked_message);
+        assert_ne!(format!("{plain_message:?}"), format!("{masked_message:?}"));
     }
 
     #[test]
@@ -418,7 +500,7 @@ mod tests {
 
         let keys: Vec<u8> = msg.fields.keys().copied().collect();
         assert_eq!(keys, vec![3, 4, 11]); // BTreeMap ordena solo
-        assert_eq!(msg.fields.get(&11).unwrap(), "000001");
+        assert_eq!(msg.fields.get(&11).unwrap().value, "000001");
     }
 
     #[test]
