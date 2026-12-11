@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use crate::codec::{canonical, decode_bitmap, decode_field, encode_bitmap, encode_field};
 use crate::error::{DecodeError, MessageError};
-use crate::field::{FieldSpec, Kind, Length, Profile, allows_empty, spec, validate_field};
+use crate::field::{
+    FieldSpec, Profile, allows_empty, first_invalid_character, max_length, spec, validate_field,
+};
 
 use super::Mti;
 
@@ -163,13 +165,13 @@ impl Message {
     }
 
     /// Inserta un valor tal como viene en la trama (ya con su padding).
-    /// Aquí los espacios de un `AN` fijo son relleno, no datos: se permiten,
-    /// incluido el caso de un campo completamente en blanco. `canonical` es
-    /// idempotente, así que guardar la forma de cable no rompe el round-trip.
+    /// Comparte con [`validate_field`] la longitud máxima y la aceptación de
+    /// caracteres. Aquí los espacios de un `AN` fijo son relleno, no datos: se
+    /// permiten, incluido el caso de un campo completamente en blanco.
+    /// `canonical` es idempotente, así que guardar la forma de cable no rompe
+    /// el round-trip.
     fn insert_wire(&mut self, field: u8, spec: FieldSpec, wire: &str) -> Result<(), MessageError> {
-        let max = match spec.length() {
-            Length::Fixed(n) | Length::LlVar(n) | Length::LllVar(n) => n,
-        };
+        let max = max_length(spec);
         let actual = wire.chars().count();
         if actual > max {
             return Err(MessageError::InvalidLength { field, max, actual });
@@ -179,15 +181,7 @@ impl Message {
             return Err(MessageError::EmptyField(field));
         }
 
-        let invalid = wire.chars().find(|character| match spec.kind() {
-            Kind::N => !character.is_ascii_digit(),
-            // En la trama un AN puede traer espacios de padding (o estar vacío).
-            Kind::AN => !character.is_ascii_alphanumeric() && *character != ' ',
-            Kind::ANS => !character.is_ascii_graphic() && *character != ' ',
-            Kind::Z => !character.is_ascii_digit() && *character != '=' && *character != 'D',
-            Kind::Hex => !character.is_ascii_hexdigit(),
-        });
-        if let Some(character) = invalid {
+        if let Some(character) = first_invalid_character(spec, wire, true) {
             return Err(MessageError::InvalidCharacter {
                 field,
                 character,
@@ -357,7 +351,7 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Sensitivity;
+    use crate::{Kind, Length, Sensitivity};
 
     #[test]
     fn debug_does_not_leak_sensitive_fields() {
@@ -554,6 +548,91 @@ mod tests {
             msg.set_field(37, "PEÑA"),
             Err(MessageError::InvalidCharacter { .. })
         ));
+    }
+
+    #[test]
+    fn user_and_wire_share_max_length_validation() {
+        let mut msg = Message::new("0200").unwrap();
+        let too_long = "A".repeat(13); // campo 37 es AN(12)
+
+        assert!(matches!(
+            msg.set_field(37, &too_long),
+            Err(MessageError::InvalidLength {
+                field: 37,
+                max: 12,
+                actual: 13
+            })
+        ));
+        assert!(matches!(
+            msg.set_wire_field(37, &too_long),
+            Err(MessageError::InvalidLength {
+                field: 37,
+                max: 12,
+                actual: 13
+            })
+        ));
+    }
+
+    #[test]
+    fn user_and_wire_share_character_validation() {
+        let mut msg = Message::new("0200").unwrap();
+
+        assert!(matches!(
+            msg.set_field(3, "00A000"),
+            Err(MessageError::InvalidCharacter {
+                field: 3,
+                character: 'A',
+                kind: Kind::N,
+            })
+        ));
+        assert!(matches!(
+            msg.set_wire_field(3, "00A000"),
+            Err(MessageError::InvalidCharacter {
+                field: 3,
+                character: 'A',
+                kind: Kind::N,
+            })
+        ));
+    }
+
+    #[test]
+    fn an_padding_spaces_are_only_accepted_on_the_wire() {
+        let mut msg = Message::new("0200").unwrap();
+
+        assert!(matches!(
+            msg.set_field(37, "ABC 123"),
+            Err(MessageError::InvalidCharacter {
+                field: 37,
+                character: ' ',
+                kind: Kind::AN,
+            })
+        ));
+        msg.set_wire_field(37, "ABC123      ").unwrap();
+        assert_eq!(msg.field(37), Some("ABC123      "));
+
+        // `ANS` admite espacios en ambos caminos.
+        msg.set_field(41, "TERM  01").unwrap();
+        msg.set_wire_field(41, "TERM  01        ").unwrap();
+    }
+
+    #[test]
+    fn user_and_wire_share_empty_rules() {
+        let mut msg = Message::new("0200").unwrap();
+
+        // Un numérico fijo vacío sigue siendo inválido en ambos caminos.
+        assert!(matches!(
+            msg.set_field(4, ""),
+            Err(MessageError::EmptyField(4))
+        ));
+        assert!(matches!(
+            msg.set_wire_field(4, ""),
+            Err(MessageError::EmptyField(4))
+        ));
+
+        // Un variable vacío es válido en ambos.
+        msg.set_field(32, "").unwrap();
+        msg.set_wire_field(32, "").unwrap();
+        assert_eq!(msg.field(32), Some(""));
     }
 
     #[test]

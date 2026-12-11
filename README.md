@@ -196,6 +196,11 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
 - `Fixed(n)` es un máximo: `set_field` guarda la forma canónica ya rellena.
   El relleno es ceros a la izquierda para `N`, ceros a la derecha para `Hex`
   y espacios a la derecha para `AN`/`ANS`.
+- La longitud máxima y la aceptación de caracteres son comunes a la entrada
+  del usuario y al wire. La entrada del usuario no admite espacios en un `AN`;
+  al decodificar, un `AN` admite espacios en cualquier posición, también
+  internos, y los espacios finales pueden ser padding. Un `ANS` admite espacios
+  en ambos caminos y los campos variables vacíos siguen siendo válidos.
 - El campo 39 usa `ResponseCode`: `00` aprobada, `12` inválida, `30` formato,
   `51` fondos insuficientes.
 - Antes de autorizar, el switch valida las reglas semánticas de los campos 48,
