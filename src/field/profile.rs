@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::spec::SIMULATOR_FIELDS;
 use super::types::{FieldSpec, Length};
-use crate::ProfileError;
+use crate::{DecodeError, Message, MessageError, ProfileError};
 
 /// Conjunto de campos que un mensaje puede usar.
 ///
@@ -27,8 +27,8 @@ use crate::ProfileError;
 /// msg.set_field_with(&profile, 3, "000000").unwrap();
 /// msg.set_field_with(&profile, 11, "000001").unwrap();
 ///
-/// let bytes = msg.encode_with(&profile).unwrap();
-/// assert_eq!(Message::decode_with(&bytes, &profile).unwrap(), msg);
+/// let bytes = profile.encode(&msg).unwrap();
+/// assert_eq!(profile.decode(&bytes).unwrap(), msg);
 /// ```
 ///
 /// Un `Profile` vacío no acepta ningún campo (`UnknownField`). Los campos
@@ -98,6 +98,51 @@ impl Profile {
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
     }
+
+    /// Codifica `message` usando las especificaciones de este perfil.
+    ///
+    /// Es la entrada directa cuando ya tienes el perfil a mano;
+    /// [`Message::encode_with`] sigue disponible como envoltorio compatible.
+    ///
+    /// ```
+    /// use iso8583_sim::{FieldSpec, Kind, Length, Message, Profile};
+    ///
+    /// let profile = Profile::new()
+    ///     .with_field(3, FieldSpec::new(Kind::N, Length::Fixed(6)))
+    ///     .unwrap()
+    ///     .with_field(11, FieldSpec::new(Kind::N, Length::Fixed(6)))
+    ///     .unwrap();
+    ///
+    /// let mut msg = Message::new("0200").unwrap();
+    /// msg.set_field_with(&profile, 3, "000000").unwrap();
+    /// msg.set_field_with(&profile, 11, "000001").unwrap();
+    ///
+    /// let bytes = profile.encode(&msg).unwrap();
+    /// assert_eq!(profile.decode(&bytes).unwrap(), msg);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`Message::encode`], con `UnknownField` referido a este
+    /// perfil: falla si el mensaje guarda un campo que el perfil no conoce.
+    pub fn encode(&self, message: &Message) -> Result<Vec<u8>, MessageError> {
+        message.encode_with_lookup(|field| self.spec(field))
+    }
+
+    /// Decodifica una trama completa con las especificaciones de este perfil.
+    ///
+    /// La sensibilidad de cada [`FieldSpec`] queda asociada a los campos del
+    /// mensaje devuelto, igual que al insertarlos con
+    /// [`Message::set_field_with`]. [`Message::decode_with`] sigue disponible
+    /// como envoltorio compatible.
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`Message::decode`], con `UnknownField` referido a este
+    /// perfil: falla si el bitmap marca un campo que el perfil no conoce.
+    pub fn decode(&self, bytes: &[u8]) -> Result<Message, DecodeError> {
+        Message::decode_with_lookup(bytes, |field| self.spec(field))
+    }
 }
 
 /// Comprueba que el campo y su especificación se puedan representar en el wire.
@@ -129,7 +174,7 @@ fn validate(field: u8, spec: FieldSpec) -> Result<(), ProfileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{Kind, Length, spec};
+    use crate::field::{Kind, Length, Sensitivity, spec};
     use crate::{DecodeError, Message, MessageError, ProfileError};
 
     #[test]
@@ -197,6 +242,63 @@ mod tests {
 
         let bytes = msg.encode_with(&profile).unwrap();
         assert_eq!(Message::decode_with(&bytes, &profile).unwrap(), msg);
+    }
+
+    #[test]
+    fn profile_is_the_direct_codec_entry_point() {
+        // El campo 4 es N(12) en el simulador, pero aquí es AN(4): la trama
+        // debe medir lo que dice este perfil.
+        let profile = Profile::simulator()
+            .with_field(4, FieldSpec::new(Kind::AN, Length::Fixed(4)))
+            .unwrap();
+
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field_with(&profile, 4, "12").unwrap();
+
+        let bytes = profile.encode(&msg).unwrap();
+        assert_eq!(&bytes[12..], b"12  ");
+
+        let decoded = profile.decode(&bytes).unwrap();
+        assert_eq!(decoded, msg);
+        assert_eq!(decoded.field(4), Some("12  "));
+    }
+
+    #[test]
+    fn profile_round_trip_preserves_the_custom_sensitivity() {
+        let profile = Profile::simulator()
+            .with_field(
+                3,
+                FieldSpec::new(Kind::N, Length::Fixed(6)).with_sensitivity(Sensitivity::Masked),
+            )
+            .unwrap();
+
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field_with(&profile, 3, "411111").unwrap();
+
+        let decoded = profile.decode(&profile.encode(&msg).unwrap()).unwrap();
+
+        assert_eq!(decoded.field(3), Some("411111"));
+        assert!(!format!("{decoded:?}").contains("411111"));
+        assert!(!decoded.to_string().contains("411111"));
+    }
+
+    #[test]
+    fn message_wrappers_match_the_profile_methods() {
+        let profile = Profile::new()
+            .with_field(3, FieldSpec::new(Kind::N, Length::Fixed(6)))
+            .unwrap()
+            .with_field(11, FieldSpec::new(Kind::N, Length::Fixed(6)))
+            .unwrap();
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field_with(&profile, 3, "000000").unwrap();
+        msg.set_field_with(&profile, 11, "000001").unwrap();
+
+        let bytes = profile.encode(&msg).unwrap();
+        assert_eq!(msg.encode_with(&profile).unwrap(), bytes);
+        assert_eq!(
+            Message::decode_with(&bytes, &profile).unwrap(),
+            profile.decode(&bytes).unwrap()
+        );
     }
 
     #[test]

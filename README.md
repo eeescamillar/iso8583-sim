@@ -312,8 +312,9 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   por terminal, 100.000 en total y 10.000 terminales; al llegar al límite se
   limpian las expiradas y se rechaza una clave nueva con `39 = 30`, sin desalojar
   entradas vivas.
-- Un `Profile` propio se usa con `Message::set_field_with`, `encode_with` y
-  `decode_with`; el perfil por defecto es `Profile::simulator()`.
+- Un `Profile` propio se usa con `Message::set_field_with`, `Profile::encode` y
+  `Profile::decode`; `Message::encode_with`/`decode_with` siguen disponibles como
+  envoltorios compatibles. El perfil por defecto es `Profile::simulator()`.
 - `response()` usa el perfil del simulador; `response_with(&Profile)` conserva
   las reglas del perfil con el que se construyó la petición al copiar los campos
   de eco.

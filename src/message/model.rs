@@ -238,15 +238,17 @@ impl Message {
 
     /// Como [`Message::encode`], pero con las especificaciones de `profile`.
     ///
+    /// Es un envoltorio compatible de [`Profile::encode`].
+    ///
     /// # Errors
     ///
     /// Las mismas que [`Message::encode`], con `UnknownField` referido al
     /// perfil recibido.
     pub fn encode_with(&self, profile: &Profile) -> Result<Vec<u8>, MessageError> {
-        self.encode_with_lookup(|field| profile.spec(field))
+        profile.encode(self)
     }
 
-    fn encode_with_lookup(
+    pub(crate) fn encode_with_lookup(
         &self,
         lookup: impl Fn(u8) -> Option<FieldSpec>,
     ) -> Result<Vec<u8>, MessageError> {
@@ -305,15 +307,17 @@ impl Message {
 
     /// Como [`Message::decode`], pero con las especificaciones de `profile`.
     ///
+    /// Es un envoltorio compatible de [`Profile::decode`].
+    ///
     /// # Errors
     ///
     /// Las mismas que [`Message::decode`], con `UnknownField` referido al
     /// perfil recibido.
     pub fn decode_with(bytes: &[u8], profile: &Profile) -> Result<Self, DecodeError> {
-        Self::decode_with_lookup(bytes, |field| profile.spec(field))
+        profile.decode(bytes)
     }
 
-    fn decode_with_lookup(
+    pub(crate) fn decode_with_lookup(
         bytes: &[u8],
         lookup: impl Fn(u8) -> Option<FieldSpec>,
     ) -> Result<Self, DecodeError> {
