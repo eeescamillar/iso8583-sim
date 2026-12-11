@@ -20,7 +20,7 @@ mod common;
 use common::flag_value;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    init_tracing();
+    init_tracing()?;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let addr = flag_value(&args, "--addr").unwrap_or_else(|| DEFAULT_ADDR.to_string());
@@ -39,15 +39,23 @@ fn main() -> Result<(), Box<dyn Error>> {
 ///
 /// La biblioteca emite eventos pero no instala un suscriptor global: quien la
 /// use decide cómo recolectarlos. `RUST_LOG` ajusta el filtro; si no está
-/// definido, se usa `info`.
-fn init_tracing() {
+/// definido, se usa `info`. Un fallo al instalar el suscriptor se propaga en
+/// vez de silenciarse.
+fn init_tracing() -> io::Result<()> {
     #[cfg(feature = "logging")]
     {
         use tracing_subscriber::EnvFilter;
 
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .try_init()
+            .map_err(|error| {
+                io::Error::other(format!("no se pudo inicializar tracing: {error}"))
+            })?;
     }
+
+    Ok(())
 }
 
 fn state_path(args: &[String]) -> io::Result<Option<String>> {
