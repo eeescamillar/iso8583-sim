@@ -283,8 +283,8 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   `authorize_with_state` y `authorize_with_state_and_policy` siguen disponibles
   como wrappers compatibles. El servidor integra un `Authorizer` en su estado
   compartido. El avance se aplica sobre una copia y sólo se confirma si la
-  respuesta se construye y firma correctamente; si falla la persistencia, también
-  se restaura el almacén previo.
+  respuesta se construye y firma correctamente; si falla la escritura o el
+  `rename` del estado, también se restaura el almacén previo.
 - La rotación MAC es simulada y usa dos llaves fijas: `SIMKEY01` al inicio y
   `SIMKEY02` tras completar la secuencia. Sólo las ranuras MAC (`01xx` de P-53)
   avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC.
@@ -293,10 +293,13 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
 - Con `--state <ruta>` el switch carga el estado al arrancar y lo guarda después
   de cada `161`–`164`. El archivo es texto versionado y sólo contiene la
   identidad del terminal, la ranura, la fase y la generación: no guarda material
-  de llave. La escritura usa un temporal y `rename`; si falla, el avance se
-  revierte en memoria y el cliente recibe un rechazo en vez de una rotación que
-  no sobreviviría al reinicio. Si el archivo existe pero es inválido, el switch
-  no arranca. El registro de replay no se persiste.
+  de llave. La escritura usa un temporal, `sync_all`, `rename` y, en Unix, la
+  sincronización del directorio padre. Si falla la escritura o el `rename`, el
+  avance se revierte en memoria y el cliente recibe un rechazo en vez de una
+  rotación que no sobreviviría al reinicio. Si falla la sincronización del
+  directorio después del `rename`, el archivo nuevo ya es visible: el switch
+  conserva el estado nuevo y registra un aviso. Si el archivo existe pero es
+  inválido, el switch no arranca. El registro de replay no se persiste.
 - El POS mantiene dos llaves en memoria, `outbound` e `inbound`, ambas
   `SIMKEY01` al arrancar. Firma sus peticiones con `outbound` y verifica las
   respuestas con `inbound`; la excepción es el `164` que cierra una rotación
@@ -433,13 +436,15 @@ proteger transacciones reales.
   reiniciar. No protege contra un atacante que espere un reinicio ni sustituye
   una deduplicación persistente o coordinada entre nodos.
 - La persistencia del estado administrativo escribe un temporal, hace
-  `sync_all` y lo renombra, pero no sincroniza el directorio: un corte de
-  energía justo después del `rename` puede perder la última rotación. No es un
-  mecanismo de persistencia de producción y no guarda el registro de replay.
-  Además, el estado del `164` se guarda antes de escribir su `0810`: si se pierde
-  esa respuesta, el switch puede conservar la generación nueva mientras el
-  terminal todavía usa la anterior; el simulador no implementa recuperación de
-  esa transición.
+  `sync_all`, lo renombra y sincroniza el directorio padre en Unix. Si esa
+  última sincronización falla, el archivo nuevo ya es visible y el switch
+  conserva el estado nuevo con un aviso; un corte de energía en ese caso aún
+  puede perder la última rotación. Fuera de Unix no se sincroniza el
+  directorio. No es un mecanismo de persistencia de producción y no guarda el
+  registro de replay. Además, el estado del `164` se guarda antes de escribir su
+  `0810`: si se pierde esa respuesta, el switch puede conservar la generación
+  nueva mientras el terminal todavía usa la anterior; el simulador no implementa
+  recuperación de esa transición.
 
 ## Licencia
 

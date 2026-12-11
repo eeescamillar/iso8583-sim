@@ -88,9 +88,11 @@ impl SwitchState {
 
     /// Persiste el estado administrativo después de una secuencia `161`–`164`.
     ///
-    /// Si la escritura falla, se restaura `previous` y se devuelve el error para
-    /// que el cliente reciba un rechazo en vez de un avance que no sobreviviría
-    /// al reinicio.
+    /// Si la escritura o el `rename` fallan, se restaura `previous` y se
+    /// devuelve el error para que el cliente reciba un rechazo en vez de un
+    /// avance que no sobreviviría al reinicio. Si falla la sincronización del
+    /// directorio después del `rename`, el archivo nuevo ya es visible: `save`
+    /// emite un aviso y devuelve `Ok`, así que se conserva el estado nuevo.
     pub(super) fn persist(&mut self, previous: KeyStore) -> io::Result<()> {
         let Some(path) = self.state_file.as_deref() else {
             return Ok(());

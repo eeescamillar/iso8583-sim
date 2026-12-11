@@ -7,11 +7,15 @@
 //! El formato es texto versionado, con una fila por ranura. El terminal se
 //! guarda en hexadecimal para no depender de espacios ni del relleno de P-41.
 //! La escritura usa un archivo temporal y `rename` para que un fallo a mitad de
-//! escritura no deje el estado real truncado.
+//! escritura no deje el estado real truncado. En Unix, después del `rename` se
+//! sincroniza también el directorio padre para reducir la ventana de pérdida
+//! ante un corte de energía.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+
+use tracing::warn;
 
 use super::administrative::key_management::{KeyRotationStatus, KeyStore, SlotSnapshot};
 const HEADER: &str = "iso8583-sim key state v1";
@@ -54,16 +58,56 @@ pub(crate) fn load(path: &Path) -> io::Result<KeyStore> {
 ///
 /// El temporal queda junto al archivo final. Si la escritura o el `rename`
 /// fallan, se intenta borrar el temporal y se devuelve el error original.
+/// Después de un `rename` correcto, el archivo nuevo ya es visible: si falla la
+/// sincronización del directorio padre se emite un aviso, pero no se devuelve
+/// error para no hacer que el llamador revierta la memoria y deje disco y
+/// memoria discrepantes.
 pub(crate) fn save(path: &Path, store: &KeyStore) -> io::Result<()> {
+    save_with_sync(path, store, sync_parent_dir)
+}
+
+fn save_with_sync(
+    path: &Path,
+    store: &KeyStore,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let temp = temp_file_path(path);
+
+    if let Err(error) = write_state(&temp, store).and_then(|()| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+
+    if let Err(error) = sync_parent(path) {
+        warn!(
+            path = %path.display(),
+            %error,
+            "estado renombrado, pero no se pudo sincronizar el directorio"
+        );
+    }
+    Ok(())
+}
+
+fn temp_file_path(path: &Path) -> PathBuf {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
-    let temp = PathBuf::from(temp);
+    PathBuf::from(temp)
+}
 
-    let result = write_state(&temp, store).and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    // Fuera de Unix se omite la sincronización del directorio: la durabilidad
+    // del `rename` depende de la plataforma y del filesystem.
+    Ok(())
 }
 
 fn write_state(path: &Path, store: &KeyStore) -> io::Result<()> {
@@ -299,6 +343,21 @@ mod tests {
         let mut temp = path.as_os_str().to_owned();
         temp.push(".tmp");
         assert!(!Path::new(&temp).exists());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sync_failure_after_rename_keeps_the_new_file() {
+        let path = temp_path("sync-failure");
+        let store = sample_store();
+
+        let result = save_with_sync(&path, &store, |_| {
+            Err(io::Error::other("fallo de sincronización inyectado"))
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(load(&path).unwrap().snapshots(), store.snapshots());
+        assert!(!temp_file_path(&path).exists());
         let _ = fs::remove_file(&path);
     }
 }
