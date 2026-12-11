@@ -1,16 +1,60 @@
 //! Lectura, decisión y escritura de una conexión aceptada.
 
 use std::error::Error;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Instant;
 
 use crate::Message;
 use crate::framing::{read_frame, write_frame};
 
-use super::super::{authorize_with_replay_and_policy, error_response, validation};
+use super::super::authorization::AuthorizationError;
+use super::super::validation::MacKeyManagementPolicy;
+use super::super::{authorize_with_replay_and_policy, error_response};
 use super::config::ServerConfig;
-use super::state::Shared;
+use super::state::{Shared, SwitchState};
+
+/// Fallo al procesar un mensaje ya decodificado.
+///
+/// Un rechazo de negocio no es un error: vuelve como respuesta con su código
+/// 39. Este tipo sólo cubre fallos de autorización o de persistencia.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ProcessError {
+    #[error(transparent)]
+    Authorization(#[from] AuthorizationError),
+    #[error("no se pudo persistir el estado: {0}")]
+    Persistence(#[from] io::Error),
+}
+
+/// Autentica, decide y, si corresponde, persiste bajo un único bloqueo.
+///
+/// El llamador debe sujetar el mutex sobre `state`; esta función no toma
+/// bloqueos propios. Conserva la copia previa del [`KeyStore`] para deshacer el
+/// avance administrativo si la escritura en disco falla.
+///
+/// # Errors
+///
+/// Devuelve [`ProcessError::Authorization`] si no se puede construir o firmar
+/// la respuesta, y [`ProcessError::Persistence`] si el estado administrativo no
+/// se pudo guardar.
+pub(super) fn process(
+    message: &Message,
+    state: &mut SwitchState,
+    policy: MacKeyManagementPolicy,
+    now: Instant,
+) -> Result<Message, ProcessError> {
+    let previous = state.should_persist(message).then(|| state.keys().clone());
+    let response = {
+        let (keys, replay) = state.keys_and_replay();
+        authorize_with_replay_and_policy(message, keys, replay, now, policy)?
+    };
+
+    if let Some(previous) = previous {
+        state.persist(previous)?;
+    }
+
+    Ok(response)
+}
 
 /// Aplica los timeouts de la configuración a una conexión aceptada.
 fn configure_stream(stream: &TcpStream, config: &ServerConfig) -> io::Result<()> {
@@ -25,9 +69,20 @@ pub(super) fn handle(
     config: ServerConfig,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     configure_stream(&stream, &config)?;
+    handle_connection(&mut stream, shared, config)
+}
 
+/// Atiende las tramas de un flujo hasta EOF, timeout o error.
+///
+/// Es genérica para poder probar el orden entre el bloqueo del estado y la
+/// escritura sin depender de un socket real.
+fn handle_connection<S: Read + Write>(
+    stream: &mut S,
+    shared: &Shared,
+    config: ServerConfig,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     loop {
-        let frame = match read_frame(&mut stream) {
+        let frame = match read_frame(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -42,40 +97,19 @@ pub(super) fn handle(
         let msg = Message::decode(&frame)?;
         print!("{msg}");
 
-        let decision: Result<Message, Box<dyn Error + Send + Sync>> = {
+        let decision = {
             // Un único bloqueo cubre autenticación, reclamo, decisión, firma y
             // persistencia. Así un duplicado concurrente no puede colarse entre
             // la comprobación y el registro. Si el mutex se envenenó, `lock`
-            // falla cerrado y detiene el servidor en vez de continuar.
+            // falla cerrado y detiene el servidor en vez de continuar. El guard
+            // se suelta al terminar este bloque, antes de escribir al socket.
             let mut guard = shared.lock()?;
-            let state = &mut *guard;
-
-            // Sólo `161`–`164` pueden cambiar el estado administrativo. Se
-            // conserva una copia para no aceptar un avance que no se pudo
-            // guardar en disco.
-            let persist = validation::may_update_key_state(&msg) && state.state_file.is_some();
-            let previous = persist.then(|| state.keys.clone());
-
-            let outcome = authorize_with_replay_and_policy(
+            process(
                 &msg,
-                &mut state.keys,
-                &mut state.replay,
-                Instant::now(),
+                &mut guard,
                 config.mac_key_management_policy,
-            );
-            match outcome {
-                Ok(response) => match previous {
-                    Some(previous) => match state.persist(previous) {
-                        Ok(()) => Ok(response),
-                        Err(error) => {
-                            eprintln!("{error}");
-                            Err(Box::new(error) as Box<dyn Error + Send + Sync>)
-                        }
-                    },
-                    None => Ok(response),
-                },
-                Err(error) => Err(Box::new(error) as Box<dyn Error + Send + Sync>),
-            }
+                Instant::now(),
+            )
         };
         let response = match decision {
             Ok(response) => response,
@@ -92,7 +126,7 @@ pub(super) fn handle(
         };
 
         let bytes = response.encode()?;
-        if let Err(error) = write_frame(&mut stream, &bytes) {
+        if let Err(error) = write_frame(stream, &bytes) {
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                 eprintln!("timeout de escritura; cerrando conexión");
                 break;
@@ -112,9 +146,109 @@ pub(super) fn handle(
 
 #[cfg(test)]
 mod tests {
+    use super::super::state::SharedState;
+    use super::super::wake_addr_for;
     use super::*;
+    use crate::{MacField, SimulatedHsm};
+    use std::io::Cursor;
     use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    fn signed_purchase() -> Message {
+        let mut request = Message::new("0200").unwrap();
+        request.set_field(3, "000000").unwrap();
+        request.set_field(4, "000000010000").unwrap();
+        request.set_field(7, "0101120000").unwrap();
+        request.set_field(11, "000001").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
+        let field = MacField::for_message(&request);
+        SimulatedHsm::default()
+            .authenticate(&mut request, field)
+            .unwrap();
+        request
+    }
+
+    fn change_request() -> Message {
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(41, "TERM0001").unwrap();
+        request.set_field(70, "161").unwrap();
+        request.set_field(53, "0001000000000000").unwrap();
+        request.set_field(123, "CSM(SIM/OK)").unwrap();
+        request
+    }
+
+    fn temp_state_path(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "iso8583-sim-process-{name}-{}-{unique}.state",
+            std::process::id()
+        ))
+    }
+
+    fn shared_with(state: SwitchState) -> Shared {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Arc::new(SharedState {
+            state: Mutex::new(state),
+            stop: Arc::new(AtomicBool::new(false)),
+            wake_addr: wake_addr_for(listener.local_addr().unwrap()),
+            fatal: AtomicBool::new(false),
+        })
+    }
+
+    struct ProbeStream {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+        shared: Shared,
+        lock_free_on_write: Vec<bool>,
+    }
+
+    impl ProbeStream {
+        fn for_request(request: &Message, shared: &Shared) -> Self {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &request.encode().unwrap()).unwrap();
+            Self {
+                input: Cursor::new(frame),
+                output: Vec::new(),
+                shared: Arc::clone(shared),
+                lock_free_on_write: Vec::new(),
+            }
+        }
+
+        fn response(&self) -> Message {
+            let mut output = Cursor::new(self.output.clone());
+            let frame = read_frame(&mut output)
+                .unwrap()
+                .expect("el switch debería haber escrito una respuesta");
+            Message::decode(&frame).unwrap()
+        }
+    }
+
+    impl Read for ProbeStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for ProbeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            // `try_lock` falla si el mismo hilo todavía tiene el mutex del
+            // estado; registrarlo prueba el orden entre lock y escritura.
+            let lock_free = self.shared.state.try_lock().is_ok();
+            self.lock_free_on_write.push(lock_free);
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn configured_timeouts_are_applied_to_the_connection() {
@@ -138,5 +272,94 @@ mod tests {
             Some(config.write_timeout)
         );
         drop(client);
+    }
+
+    #[test]
+    fn process_persists_administrative_changes() {
+        let path = temp_state_path("ok");
+        let _ = std::fs::remove_file(&path);
+        let mut state = SwitchState::with_state_file(path.clone()).unwrap();
+
+        let response = process(
+            &change_request(),
+            &mut state,
+            MacKeyManagementPolicy::Optional,
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert_eq!(response.field(39), Some("00"));
+        assert!(path.exists(), "el estado debería quedar persistido");
+        assert!(
+            state
+                .keys()
+                .snapshots()
+                .iter()
+                .any(|snapshot| { snapshot.terminal == "TERM0001" && snapshot.slot == "0001" })
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn process_restores_keys_when_persistence_fails() {
+        // El directorio padre no existe, así que `save` falla después de que la
+        // autorización ya avanzó el estado administrativo.
+        let path = temp_state_path("missing").join("state");
+        let mut state = SwitchState::with_state_file(path).unwrap();
+        let before = state.keys().snapshots();
+
+        let error = process(
+            &change_request(),
+            &mut state,
+            MacKeyManagementPolicy::Optional,
+            Instant::now(),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, ProcessError::Persistence(_)),
+            "error inesperado: {error}"
+        );
+        assert_eq!(
+            state.keys().snapshots(),
+            before,
+            "la copia previa debe restaurarse"
+        );
+    }
+
+    #[test]
+    fn write_happens_after_the_state_lock_is_released() {
+        let request = signed_purchase();
+        let shared = shared_with(SwitchState::new());
+        let mut probe = ProbeStream::for_request(&request, &shared);
+
+        handle_connection(&mut probe, &shared, ServerConfig::default()).unwrap();
+
+        assert!(
+            !probe.lock_free_on_write.is_empty(),
+            "debe escribirse una respuesta"
+        );
+        assert!(
+            probe.lock_free_on_write.iter().all(|free| *free),
+            "la escritura ocurrió con el mutex del estado todavía sujeto"
+        );
+        assert_eq!(probe.response().field(39), Some("00"));
+    }
+
+    #[test]
+    fn connection_answers_a_persistence_failure_with_format_error() {
+        let path = temp_state_path("handle-missing").join("state");
+        let state = SwitchState::with_state_file(path).unwrap();
+        let shared = shared_with(state);
+        let mut probe = ProbeStream::for_request(&change_request(), &shared);
+
+        handle_connection(&mut probe, &shared, ServerConfig::default()).unwrap();
+
+        assert_eq!(
+            probe.response().field(39),
+            Some("30"),
+            "un fallo al persistir debe responderse como error de formato"
+        );
+        assert!(probe.lock_free_on_write.iter().all(|free| *free));
     }
 }

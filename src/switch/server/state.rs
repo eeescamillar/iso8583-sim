@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::Message;
+
 use super::super::administrative::key_management::KeyStore;
-use super::super::{ReplayGuard, persistence};
+use super::super::{ReplayGuard, persistence, validation};
 
 /// Estado compartido por todos los workers: llaves administrativas, registro
 /// de operaciones vistas y, si se pidió, el archivo donde persistir las llaves.
@@ -19,9 +21,9 @@ use super::super::{ReplayGuard, persistence};
 /// reclamo, decisión, firma, persistencia y finalización, pero no mientras se
 /// espera al cliente.
 pub(super) struct SwitchState {
-    pub(super) keys: KeyStore,
-    pub(super) replay: ReplayGuard,
-    pub(super) state_file: Option<PathBuf>,
+    keys: KeyStore,
+    replay: ReplayGuard,
+    state_file: Option<PathBuf>,
 }
 
 impl SwitchState {
@@ -54,6 +56,23 @@ impl SwitchState {
             replay: ReplayGuard::new(),
             state_file: Some(path),
         })
+    }
+
+    /// ¿Este mensaje puede cambiar el estado administrativo que se persiste?
+    ///
+    /// Sólo la secuencia `161`–`164` muta las llaves; además hace falta haber
+    /// arrancado con un archivo de estado.
+    pub(super) fn should_persist(&self, message: &Message) -> bool {
+        self.state_file.is_some() && validation::may_update_key_state(message)
+    }
+
+    pub(super) fn keys(&self) -> &KeyStore {
+        &self.keys
+    }
+
+    /// Presta las dos piezas que necesita la autorización bajo el mismo bloqueo.
+    pub(super) fn keys_and_replay(&mut self) -> (&mut KeyStore, &mut ReplayGuard) {
+        (&mut self.keys, &mut self.replay)
     }
 
     /// Persiste el estado administrativo después de una secuencia `161`–`164`.
