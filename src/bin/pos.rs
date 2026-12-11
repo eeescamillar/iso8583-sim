@@ -45,7 +45,25 @@ const MAC_INBOUND_SLOT: &str = "0102";
 const MAC_BOTH_SLOT: &str = "0103";
 
 /// Códigos que ejecuta la rotación: petición, entrega y verificación.
-const ROTATION_CODES: [&str; 3] = ["161", "162", "164"];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RotationCode {
+    ChangeRequest,
+    NewKey,
+    Verification,
+}
+
+impl RotationCode {
+    const ALL: [Self; 3] = [Self::ChangeRequest, Self::NewKey, Self::Verification];
+
+    /// Valor de S-70 en el wire.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChangeRequest => "161",
+            Self::NewKey => "162",
+            Self::Verification => "164",
+        }
+    }
+}
 
 /// Dirección que se rota con `--slot`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,20 +210,19 @@ fn purchase(amount: &str, stan: &str, p7: &str) -> Result<Message, Box<dyn Error
 }
 
 /// Mensaje administrativo de la secuencia de rotación.
-fn rotation_message(code: &str, slot: Slot) -> Result<Message, Box<dyn Error>> {
+fn rotation_message(code: RotationCode, slot: Slot) -> Result<Message, Box<dyn Error>> {
     let mut request = Message::new("0800")?;
     request.set_field(41, TERMINAL)?;
-    request.set_field(70, code)?;
+    request.set_field(70, code.as_str())?;
     request.set_field(53, &slot.p53())?;
 
     match code {
-        "161" => request.set_field(123, "CSM(SIM/OK)")?,
-        "162" => {
+        RotationCode::ChangeRequest => request.set_field(123, "CSM(SIM/OK)")?,
+        RotationCode::NewKey => {
             request.set_field(120, "CHECK1")?;
             request.set_field(123, "CSM(SIM/OK)")?;
         }
-        "164" => request.set_field(120, "CHECK1")?,
-        _ => unreachable!("sólo se envía 161, 162 y 164"),
+        RotationCode::Verification => request.set_field(120, "CHECK1")?,
     }
 
     Ok(request)
@@ -216,9 +233,9 @@ fn rotation_message(code: &str, slot: Slot) -> Result<Message, Box<dyn Error>> {
 /// El terminal firma con la dirección que está rotando. La respuesta se verifica
 /// con inbound, salvo el `164` de outbound, que se responde con la llave vieja
 /// de esa misma dirección.
-fn rotation_keys(keys: TerminalKeys, slot: Slot, code: &str) -> (TestKey, TestKey) {
+fn rotation_keys(keys: TerminalKeys, slot: Slot, code: RotationCode) -> (TestKey, TestKey) {
     match (code, slot) {
-        ("164", Slot::Outbound) => (keys.outbound, keys.outbound),
+        (RotationCode::Verification, Slot::Outbound) => (keys.outbound, keys.outbound),
         (_, Slot::Inbound) => (keys.inbound, keys.inbound),
         (_, Slot::Outbound | Slot::Both) => (keys.outbound, keys.inbound),
     }
@@ -276,14 +293,18 @@ fn rotate_mac_key(
     keys: &mut TerminalKeys,
     slot: Slot,
 ) -> Result<(), Box<dyn Error>> {
-    for code in ROTATION_CODES {
+    for code in RotationCode::ALL {
         let (sign_key, verify_key) = rotation_keys(*keys, slot, code);
         let response = exchange(stream, rotation_message(code, slot)?, sign_key, verify_key)?;
 
         if response.field(39) != Some("00") {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                format!("el switch rechazó {code}: 39={:?}", response.field(39)),
+                format!(
+                    "el switch rechazó {}: 39={:?}",
+                    code.as_str(),
+                    response.field(39)
+                ),
             )
             .into());
         }
@@ -296,4 +317,63 @@ fn rotate_mac_key(
 
 fn hsm(key: TestKey) -> SimulatedHsm {
     SimulatedHsm::new(TestKeyStore::new(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_rotation_code_has_its_wire_value() {
+        assert_eq!(
+            RotationCode::ALL.map(RotationCode::as_str),
+            ["161", "162", "164"]
+        );
+    }
+
+    #[test]
+    fn rotation_messages_carry_the_conditional_fields() {
+        let change = rotation_message(RotationCode::ChangeRequest, Slot::Both).unwrap();
+        assert_eq!(change.field(70), Some("161"));
+        assert_eq!(change.field(120), None);
+        assert_eq!(change.field(123), Some("CSM(SIM/OK)"));
+
+        let new_key = rotation_message(RotationCode::NewKey, Slot::Both).unwrap();
+        assert_eq!(new_key.field(70), Some("162"));
+        assert_eq!(new_key.field(120), Some("CHECK1"));
+        assert_eq!(new_key.field(123), Some("CSM(SIM/OK)"));
+
+        let verification = rotation_message(RotationCode::Verification, Slot::Both).unwrap();
+        assert_eq!(verification.field(70), Some("164"));
+        assert_eq!(verification.field(120), Some("CHECK1"));
+        assert_eq!(verification.field(123), None);
+    }
+
+    #[test]
+    fn rotation_keys_cover_every_code_and_slot() {
+        let keys = TerminalKeys::initial();
+        let outbound = keys.outbound;
+        let inbound = keys.inbound;
+
+        for code in RotationCode::ALL {
+            for slot in [Slot::Outbound, Slot::Inbound, Slot::Both] {
+                let (sign, verify) = rotation_keys(keys, slot, code);
+
+                match (code, slot) {
+                    (RotationCode::Verification, Slot::Outbound) => {
+                        assert_eq!(sign, outbound);
+                        assert_eq!(verify, outbound);
+                    }
+                    (_, Slot::Inbound) => {
+                        assert_eq!(sign, inbound);
+                        assert_eq!(verify, inbound);
+                    }
+                    (_, Slot::Outbound | Slot::Both) => {
+                        assert_eq!(sign, outbound);
+                        assert_eq!(verify, inbound);
+                    }
+                }
+            }
+        }
+    }
 }

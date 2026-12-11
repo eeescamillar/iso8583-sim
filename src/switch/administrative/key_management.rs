@@ -16,21 +16,71 @@
 //! terminal A no cambia el estado del terminal B, aunque usen la misma ranura.
 //! Es una simplificación del flujo maestro-esclavo, suficiente para el
 //! simulador; P-41 no es una identidad autenticada por sí misma.
+//!
+//! S-70 se interpreta una sola vez al entrar a la validación administrativa
+//! ([`KeyCode`]); la transición siguiente despacha sobre la variante, sin
+//! comparar cadenas.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Message;
 
-/// Solicitud de cambio de llave.
-pub(crate) const CHANGE_REQUEST: &str = "161";
-/// Envío de la llave nueva.
-pub(crate) const NEW_KEY: &str = "162";
-/// Repetición de la llave.
-pub(crate) const KEY_REPETITION: &str = "163";
-/// Verificación de la llave.
-pub(crate) const KEY_VERIFICATION: &str = "164";
+/// Código S-70 de la secuencia de cambio de llaves, ya interpretado.
+///
+/// La conversión desde el wire ocurre una sola vez en el límite de validación;
+/// a partir de ahí el despacho es un `match` exhaustivo sobre estas variantes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyCode {
+    /// Solicitud de cambio de llave (`161`).
+    ChangeRequest,
+    /// Envío de la llave nueva (`162`).
+    NewKey,
+    /// Repetición de la llave (`163`).
+    KeyRepetition,
+    /// Verificación y cierre de la rotación (`164`).
+    KeyVerification,
+}
 
-const KNOWN: &[&str] = &[CHANGE_REQUEST, NEW_KEY, KEY_REPETITION, KEY_VERIFICATION];
+impl KeyCode {
+    /// Todos los códigos de la secuencia, en orden de uso.
+    #[cfg(test)]
+    pub(crate) const ALL: &[Self] = &[
+        Self::ChangeRequest,
+        Self::NewKey,
+        Self::KeyRepetition,
+        Self::KeyVerification,
+    ];
+
+    /// Interpreta un S-70; `None` si no pertenece a la secuencia de llaves.
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        Some(match code {
+            CHANGE_REQUEST => Self::ChangeRequest,
+            NEW_KEY => Self::NewKey,
+            KEY_REPETITION => Self::KeyRepetition,
+            KEY_VERIFICATION => Self::KeyVerification,
+            _ => return None,
+        })
+    }
+
+    /// Valor de S-70 en el wire.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChangeRequest => "161",
+            Self::NewKey => "162",
+            Self::KeyRepetition => "163",
+            Self::KeyVerification => "164",
+        }
+    }
+}
+
+/// Solicitud de cambio de llave.
+pub(crate) const CHANGE_REQUEST: &str = KeyCode::ChangeRequest.as_str();
+/// Envío de la llave nueva.
+pub(crate) const NEW_KEY: &str = KeyCode::NewKey.as_str();
+/// Repetición de la llave.
+pub(crate) const KEY_REPETITION: &str = KeyCode::KeyRepetition.as_str();
+/// Verificación de la llave.
+pub(crate) const KEY_VERIFICATION: &str = KeyCode::KeyVerification.as_str();
 pub(crate) const MAC_OUTBOUND_SLOT: &str = "0101";
 pub(crate) const MAC_INBOUND_SLOT: &str = "0102";
 const MAC_BOTH_SLOT: &str = "0103";
@@ -287,11 +337,6 @@ pub(crate) enum KeyManagementError {
     Sequence,
 }
 
-/// ¿El código S-70 pertenece al cambio de llaves?
-pub(crate) fn is_key_code(code: &str) -> bool {
-    KNOWN.contains(&code)
-}
-
 /// Valida y avanza la secuencia de cambio de llaves.
 ///
 /// Los campos se comprueban antes de mirar el estado, para que un mensaje
@@ -299,7 +344,7 @@ pub(crate) fn is_key_code(code: &str) -> bool {
 /// ranura como [`KeyRotationStatus::Rejected`], de modo que haga falta un nuevo
 /// `161` para reintentar.
 pub(crate) fn check(
-    code: &str,
+    code: KeyCode,
     request: &Message,
     store: &mut KeyStore,
 ) -> Result<(), KeyManagementError> {
@@ -321,18 +366,18 @@ pub(crate) fn check(
 }
 
 fn transition(
-    code: &str,
+    code: KeyCode,
     request: &Message,
     store: &mut KeyStore,
     terminal: &TerminalId,
     slots: &[&str],
 ) -> Result<(), KeyManagementError> {
     match code {
-        CHANGE_REQUEST => {
+        KeyCode::ChangeRequest => {
             require(request, 123)?;
             store.set_statuses(terminal, slots, KeyRotationStatus::ChangeRequested);
         }
-        NEW_KEY => {
+        KeyCode::NewKey => {
             require(request, 120)?;
             require(request, 123)?;
             ensure_statuses(
@@ -343,7 +388,7 @@ fn transition(
             )?;
             store.set_statuses(terminal, slots, KeyRotationStatus::NewKeyReceived);
         }
-        KEY_REPETITION => {
+        KeyCode::KeyRepetition => {
             require(request, 120)?;
             require(request, 123)?;
             let status = ensure_statuses(
@@ -361,7 +406,7 @@ fn transition(
                 store.set_statuses(terminal, slots, KeyRotationStatus::NewKeyReceived);
             }
         }
-        KEY_VERIFICATION => {
+        KeyCode::KeyVerification => {
             require(request, 120)?;
             let status = ensure_statuses(
                 store,
@@ -380,7 +425,6 @@ fn transition(
                 store.complete_mac_rotation(terminal, slots);
             }
         }
-        _ => unreachable!("is_key_code debe filtrar {code}"),
     }
 
     Ok(())
@@ -492,19 +536,19 @@ mod tests {
 
     fn complete_mac_rotation_for_slot(store: &mut KeyStore, terminal_id: &str, slot: &str) {
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &mac_slot_message_for_slot(terminal_id, slot, CHANGE_REQUEST, false, true),
             store,
         )
         .unwrap();
         check(
-            NEW_KEY,
+            KeyCode::NewKey,
             &mac_slot_message_for_slot(terminal_id, slot, NEW_KEY, true, true),
             store,
         )
         .unwrap();
         check(
-            KEY_VERIFICATION,
+            KeyCode::KeyVerification,
             &mac_slot_message_for_slot(terminal_id, slot, KEY_VERIFICATION, true, false),
             store,
         )
@@ -528,7 +572,7 @@ mod tests {
         let mut store = KeyStore::new();
         let request = slot_message(CHANGE_REQUEST, false, true);
 
-        assert_eq!(check(CHANGE_REQUEST, &request, &mut store), Ok(()));
+        assert_eq!(check(KeyCode::ChangeRequest, &request, &mut store), Ok(()));
         assert_eq!(status(&store), KeyRotationStatus::ChangeRequested);
     }
 
@@ -541,7 +585,7 @@ mod tests {
         request.set_field(123, "CSM(SIM/OK)").unwrap();
 
         assert_eq!(
-            check(CHANGE_REQUEST, &request, &mut store),
+            check(KeyCode::ChangeRequest, &request, &mut store),
             Err(KeyManagementError::MissingField(53))
         );
     }
@@ -552,7 +596,7 @@ mod tests {
         let request = slot_message(CHANGE_REQUEST, false, false);
 
         assert_eq!(
-            check(CHANGE_REQUEST, &request, &mut store),
+            check(KeyCode::ChangeRequest, &request, &mut store),
             Err(KeyManagementError::MissingField(123))
         );
         assert_eq!(status(&store), KeyRotationStatus::Idle);
@@ -564,7 +608,7 @@ mod tests {
         let request = slot_message(NEW_KEY, true, true);
 
         assert_eq!(
-            check(NEW_KEY, &request, &mut store),
+            check(KeyCode::NewKey, &request, &mut store),
             Err(KeyManagementError::Sequence)
         );
         assert_eq!(status(&store), KeyRotationStatus::Rejected);
@@ -576,14 +620,18 @@ mod tests {
 
         assert_eq!(
             check(
-                CHANGE_REQUEST,
+                KeyCode::ChangeRequest,
                 &slot_message(CHANGE_REQUEST, false, true),
                 &mut store
             ),
             Ok(())
         );
         assert_eq!(
-            check(NEW_KEY, &slot_message(NEW_KEY, true, true), &mut store),
+            check(
+                KeyCode::NewKey,
+                &slot_message(NEW_KEY, true, true),
+                &mut store
+            ),
             Ok(())
         );
         assert_eq!(status(&store), KeyRotationStatus::NewKeyReceived);
@@ -594,20 +642,25 @@ mod tests {
         let mut store = KeyStore::new();
 
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &slot_message(CHANGE_REQUEST, false, true),
             &mut store,
         )
         .unwrap();
-        check(NEW_KEY, &slot_message(NEW_KEY, true, true), &mut store).unwrap();
         check(
-            KEY_REPETITION,
+            KeyCode::NewKey,
+            &slot_message(NEW_KEY, true, true),
+            &mut store,
+        )
+        .unwrap();
+        check(
+            KeyCode::KeyRepetition,
             &slot_message(KEY_REPETITION, true, true),
             &mut store,
         )
         .unwrap();
         check(
-            KEY_VERIFICATION,
+            KeyCode::KeyVerification,
             &slot_message(KEY_VERIFICATION, true, false),
             &mut store,
         )
@@ -662,7 +715,7 @@ mod tests {
     fn divergent_composite_verification_rejects_both_slots_without_advancing() {
         let mut store = KeyStore::new();
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &mac_slot_message_for_slot(
                 DEFAULT_TERMINAL,
                 MAC_OUTBOUND_SLOT,
@@ -674,7 +727,7 @@ mod tests {
         )
         .unwrap();
         check(
-            NEW_KEY,
+            KeyCode::NewKey,
             &mac_slot_message_for_slot(DEFAULT_TERMINAL, MAC_OUTBOUND_SLOT, NEW_KEY, true, true),
             &mut store,
         )
@@ -682,7 +735,7 @@ mod tests {
 
         assert_eq!(
             check(
-                KEY_VERIFICATION,
+                KeyCode::KeyVerification,
                 &mac_slot_message_for(DEFAULT_TERMINAL, KEY_VERIFICATION, true, false),
                 &mut store,
             ),
@@ -700,14 +753,19 @@ mod tests {
     fn pin_rotation_does_not_change_the_mac_generation() {
         let mut store = KeyStore::new();
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &slot_message(CHANGE_REQUEST, false, true),
             &mut store,
         )
         .unwrap();
-        check(NEW_KEY, &slot_message(NEW_KEY, true, true), &mut store).unwrap();
         check(
-            KEY_VERIFICATION,
+            KeyCode::NewKey,
+            &slot_message(NEW_KEY, true, true),
+            &mut store,
+        )
+        .unwrap();
+        check(
+            KeyCode::KeyVerification,
             &slot_message(KEY_VERIFICATION, true, false),
             &mut store,
         )
@@ -723,7 +781,7 @@ mod tests {
         complete_mac_rotation(&mut store);
 
         check(
-            KEY_VERIFICATION,
+            KeyCode::KeyVerification,
             &mac_slot_message(KEY_VERIFICATION, true, false),
             &mut store,
         )
@@ -745,7 +803,7 @@ mod tests {
         complete_mac_rotation(&mut store);
 
         check(
-            KEY_REPETITION,
+            KeyCode::KeyRepetition,
             &mac_slot_message(KEY_REPETITION, true, true),
             &mut store,
         )
@@ -764,7 +822,7 @@ mod tests {
         let request = slot_message(KEY_VERIFICATION, true, false);
 
         assert_eq!(
-            check(KEY_VERIFICATION, &request, &mut store),
+            check(KeyCode::KeyVerification, &request, &mut store),
             Err(KeyManagementError::Sequence)
         );
     }
@@ -773,16 +831,21 @@ mod tests {
     fn verification_needs_s120_but_not_s123() {
         let mut store = KeyStore::new();
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &slot_message(CHANGE_REQUEST, false, true),
             &mut store,
         )
         .unwrap();
-        check(NEW_KEY, &slot_message(NEW_KEY, true, true), &mut store).unwrap();
+        check(
+            KeyCode::NewKey,
+            &slot_message(NEW_KEY, true, true),
+            &mut store,
+        )
+        .unwrap();
 
         assert_eq!(
             check(
-                KEY_VERIFICATION,
+                KeyCode::KeyVerification,
                 &slot_message(KEY_VERIFICATION, false, false),
                 &mut store
             ),
@@ -790,7 +853,7 @@ mod tests {
         );
         assert_eq!(
             check(
-                KEY_VERIFICATION,
+                KeyCode::KeyVerification,
                 &slot_message(KEY_VERIFICATION, true, false),
                 &mut store
             ),
@@ -802,7 +865,7 @@ mod tests {
     fn slots_are_independent() {
         let mut store = KeyStore::new();
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &slot_message(CHANGE_REQUEST, false, true),
             &mut store,
         )
@@ -810,7 +873,7 @@ mod tests {
 
         let other = message(NEW_KEY, "0101000000000000", true, true);
         assert_eq!(
-            check(NEW_KEY, &other, &mut store),
+            check(KeyCode::NewKey, &other, &mut store),
             Err(KeyManagementError::Sequence)
         );
         assert_eq!(status(&store), KeyRotationStatus::ChangeRequested);
@@ -820,11 +883,16 @@ mod tests {
     fn rejected_slot_can_start_again() {
         let mut store = KeyStore::new();
 
-        check(NEW_KEY, &slot_message(NEW_KEY, true, true), &mut store).unwrap_err();
+        check(
+            KeyCode::NewKey,
+            &slot_message(NEW_KEY, true, true),
+            &mut store,
+        )
+        .unwrap_err();
         assert_eq!(status(&store), KeyRotationStatus::Rejected);
         assert_eq!(
             check(
-                CHANGE_REQUEST,
+                KeyCode::ChangeRequest,
                 &slot_message(CHANGE_REQUEST, false, true),
                 &mut store
             ),
@@ -837,12 +905,13 @@ mod tests {
     fn key_messages_without_p41_are_rejected() {
         let mut store = KeyStore::new();
 
-        for code in KNOWN {
-            let request = message_without_terminal(code, true, true);
+        for &code in KeyCode::ALL {
+            let request = message_without_terminal(code.as_str(), true, true);
             assert_eq!(
                 check(code, &request, &mut store),
                 Err(KeyManagementError::MissingField(41)),
-                "{code} sin P-41 debe rechazarse"
+                "{} sin P-41 debe rechazarse",
+                code.as_str()
             );
         }
 
@@ -859,7 +928,7 @@ mod tests {
         request.set_field(41, "        ").unwrap();
 
         assert_eq!(
-            check(CHANGE_REQUEST, &request, &mut store),
+            check(KeyCode::ChangeRequest, &request, &mut store),
             Err(KeyManagementError::MissingField(41))
         );
         assert!(store.terminals.is_empty());
@@ -921,7 +990,7 @@ mod tests {
     fn an_open_sequence_in_one_terminal_does_not_unblock_another() {
         let mut store = KeyStore::new();
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &mac_slot_message_for("TERM0001", CHANGE_REQUEST, false, true),
             &mut store,
         )
@@ -929,7 +998,7 @@ mod tests {
 
         assert_eq!(
             check(
-                NEW_KEY,
+                KeyCode::NewKey,
                 &mac_slot_message_for("TERM0002", NEW_KEY, true, true),
                 &mut store
             ),
@@ -954,7 +1023,7 @@ mod tests {
         complete_mac_rotation_for(&mut store, "TERM0001");
 
         check(
-            KEY_REPETITION,
+            KeyCode::KeyRepetition,
             &mac_slot_message_for("TERM0001", KEY_REPETITION, true, true),
             &mut store,
         )
@@ -988,11 +1057,19 @@ mod tests {
     }
 
     #[test]
-    fn every_key_code_is_known() {
-        for code in KNOWN {
-            assert!(is_key_code(code));
+    fn every_key_code_round_trips_through_its_wire_value() {
+        for &code in KeyCode::ALL {
+            assert_eq!(KeyCode::from_code(code.as_str()), Some(code));
         }
-        assert!(!is_key_code("001"));
-        assert!(!is_key_code("999"));
+        assert_eq!(KeyCode::from_code("001"), None);
+        assert_eq!(KeyCode::from_code("999"), None);
+    }
+
+    #[test]
+    fn key_code_wire_values_match_the_protocol() {
+        assert_eq!(KeyCode::ChangeRequest.as_str(), "161");
+        assert_eq!(KeyCode::NewKey.as_str(), "162");
+        assert_eq!(KeyCode::KeyRepetition.as_str(), "163");
+        assert_eq!(KeyCode::KeyVerification.as_str(), "164");
     }
 }

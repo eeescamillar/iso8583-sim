@@ -7,10 +7,8 @@
 use crate::security::{HsmError, MacField};
 use crate::{Message, SemanticError, semantic};
 
-use super::administrative::key_management::{
-    KeyManagementError, KeyStore, TerminalId, is_key_code,
-};
-use super::administrative::{self, AdministrativeError};
+use super::administrative::key_management::{KeyCode, KeyManagementError, KeyStore, TerminalId};
+use super::administrative::{self, AdministrativeCode, AdministrativeError};
 use super::mac_keys;
 
 /// Límite de aprobación en centavos (50.000 = 500,00).
@@ -105,7 +103,7 @@ impl MacKeyManagementPolicy {
 /// Sólo la secuencia `161`–`164` muta el `KeyStore`; compras y gestión de red
 /// no lo tocan.
 pub(crate) fn may_update_key_state(request: &Message) -> bool {
-    request.mti() == "0800" && is_key_code(request.field(70).unwrap_or_default())
+    request.mti() == "0800" && request.field(70).and_then(KeyCode::from_code).is_some()
 }
 
 /// ¿El mensaje necesita una identidad de terminal válida para elegir llaves?
@@ -275,11 +273,11 @@ pub(crate) fn mac_rule_with_policy(
 ) -> MacRule {
     match request.mti().as_str() {
         "0200" => MacRule::Required,
-        "0800" => match request.field(70) {
-            Some("001" | "002" | "301") => MacRule::Forbidden,
-            Some("161" | "162" | "163" | "164") => key_mac_policy.as_rule(),
+        "0800" => match request.field(70).and_then(AdministrativeCode::from_code) {
+            Some(AdministrativeCode::Network(_)) => MacRule::Forbidden,
+            Some(AdministrativeCode::Key(_)) => key_mac_policy.as_rule(),
             // Sin código o con uno desconocido manda el error administrativo.
-            _ => MacRule::Optional,
+            None => MacRule::Optional,
         },
         _ => MacRule::Optional,
     }

@@ -14,7 +14,9 @@ use crate::Message;
 use crate::security::{SimulatedHsm, TestKey, TestKeyStore};
 
 use super::KeyStore;
-use super::administrative::key_management::{MAC_INBOUND_SLOT, MAC_OUTBOUND_SLOT, TerminalId};
+use super::administrative::key_management::{
+    KeyCode, MAC_INBOUND_SLOT, MAC_OUTBOUND_SLOT, TerminalId,
+};
 
 /// Par de llaves MAC que corresponden a una petición.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +99,12 @@ fn key_slot(request: &Message) -> Option<&str> {
     request.field(53).and_then(|value| value.get(..4))
 }
 
+fn key_code(request: &Message) -> Option<KeyCode> {
+    request.field(70).and_then(KeyCode::from_code)
+}
+
 fn is_key_administration(request: &Message) -> bool {
-    request.mti() == "0800" && matches!(request.field(70), Some("161" | "162" | "163" | "164"))
+    request.mti() == "0800" && key_code(request).is_some()
 }
 
 fn targets_inbound(request: &Message) -> bool {
@@ -107,7 +113,7 @@ fn targets_inbound(request: &Message) -> bool {
 
 fn closes_outbound_rotation(request: &Message) -> bool {
     request.mti() == "0800"
-        && request.field(70) == Some("164")
+        && key_code(request) == Some(KeyCode::KeyVerification)
         && key_slot(request) == Some(MAC_OUTBOUND_SLOT)
 }
 
@@ -115,7 +121,7 @@ fn closes_outbound_rotation(request: &Message) -> bool {
 mod tests {
     use super::*;
     use crate::switch::administrative::key_management::{
-        CHANGE_REQUEST, KEY_VERIFICATION, KeyStore, NEW_KEY, check,
+        CHANGE_REQUEST, KEY_VERIFICATION, KeyCode, KeyStore, NEW_KEY, check,
     };
 
     fn message(code: &str, with_120: bool, with_123: bool) -> Message {
@@ -169,19 +175,19 @@ mod tests {
 
     fn rotate_mac_for_slot(store: &mut KeyStore, terminal: &str, slot: &str) {
         check(
-            CHANGE_REQUEST,
+            KeyCode::ChangeRequest,
             &message_for_slot(terminal, slot, CHANGE_REQUEST, false, true),
             store,
         )
         .unwrap();
         check(
-            NEW_KEY,
+            KeyCode::NewKey,
             &message_for_slot(terminal, slot, NEW_KEY, true, true),
             store,
         )
         .unwrap();
         check(
-            KEY_VERIFICATION,
+            KeyCode::KeyVerification,
             &message_for_slot(terminal, slot, KEY_VERIFICATION, true, false),
             store,
         )

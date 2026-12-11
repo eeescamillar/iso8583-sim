@@ -195,7 +195,9 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   criptografía.
 - Un `0800` es un mensaje administrativo. El campo 70 distingue gestión de red
   (`001` LOGON, `002` LOGOFF, `301` ECHO TEST) de cambio de llaves
-  (`161`–`164`). Sin campo 70 la respuesta es `39 = 30`; un código desconocido
+  (`161`–`164`). El switch interpreta una sola vez los códigos conocidos como
+  enums internos y despacha con `match` exhaustivo; la tabla del wire no cambia.
+  Sin campo 70 la respuesta es `39 = 30`; un código desconocido
   es `39 = 12`.
 - LOGON, LOGOFF y ECHO TEST no llevan MAC ni cambian el estado del switch.
   Si un `001`, `002` o `301` trae P-64/S-128, el switch lo rechaza con

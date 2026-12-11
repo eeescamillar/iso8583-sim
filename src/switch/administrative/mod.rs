@@ -1,9 +1,36 @@
 //! Reglas de los mensajes administrativos `0800`/`0810`.
+//!
+//! El campo 70 se convierte una sola vez a [`AdministrativeCode`] y el despacho
+//! usa un `match` exhaustivo sobre gestión de red o cambio de llaves.
 
 pub(crate) mod key_management;
 pub(crate) mod network_management;
 
 use crate::Message;
+
+use key_management::KeyCode;
+use network_management::NetworkCode;
+
+/// Código administrativo ya interpretado: gestión de red o cambio de llaves.
+///
+/// La conversión desde S-70 ocurre una sola vez aquí, en el límite de
+/// validación; después el despacho no vuelve a comparar cadenas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdministrativeCode {
+    /// LOGON, LOGOFF o ECHO TEST.
+    Network(NetworkCode),
+    /// `161`–`164`.
+    Key(KeyCode),
+}
+
+impl AdministrativeCode {
+    /// Interpreta un S-70; `None` si no es un código administrativo conocido.
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        NetworkCode::from_code(code)
+            .map(Self::Network)
+            .or_else(|| KeyCode::from_code(code).map(Self::Key))
+    }
+}
 
 /// Motivo por el que un `0800` no es aceptable.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,19 +50,14 @@ pub(crate) fn check(
 ) -> Result<(), AdministrativeError> {
     let code = request.field(70).ok_or(AdministrativeError::MissingCode)?;
 
-    if network_management::is_known(code) {
-        network_management::check(request).map_err(|error| match error {
-            network_management::NetworkManagementError::MissingCode => {
-                AdministrativeError::MissingCode
-            }
-            network_management::NetworkManagementError::UnsupportedCode => {
-                AdministrativeError::UnsupportedCode
-            }
-        })
-    } else if key_management::is_key_code(code) {
-        key_management::check(code, request, key_store).map_err(AdministrativeError::Key)
-    } else {
-        Err(AdministrativeError::UnsupportedCode)
+    match AdministrativeCode::from_code(code) {
+        Some(AdministrativeCode::Network(
+            NetworkCode::Logon | NetworkCode::Logoff | NetworkCode::EchoTest,
+        )) => Ok(()),
+        Some(AdministrativeCode::Key(code)) => {
+            key_management::check(code, request, key_store).map_err(AdministrativeError::Key)
+        }
+        None => Err(AdministrativeError::UnsupportedCode),
     }
 }
 
@@ -58,6 +80,23 @@ mod tests {
         assert_eq!(check(&message("001"), &mut store), Ok(()));
         assert_eq!(check(&message("002"), &mut store), Ok(()));
         assert_eq!(check(&message("301"), &mut store), Ok(()));
+    }
+
+    #[test]
+    fn classifies_every_known_code_once() {
+        for &code in NetworkCode::ALL {
+            assert_eq!(
+                AdministrativeCode::from_code(code.as_str()),
+                Some(AdministrativeCode::Network(code))
+            );
+        }
+        for &code in KeyCode::ALL {
+            assert_eq!(
+                AdministrativeCode::from_code(code.as_str()),
+                Some(AdministrativeCode::Key(code))
+            );
+        }
+        assert_eq!(AdministrativeCode::from_code("999"), None);
     }
 
     #[test]
