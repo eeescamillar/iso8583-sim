@@ -13,23 +13,41 @@ use std::net::TcpListener;
 
 use iso8583_sim::DEFAULT_ADDR;
 use iso8583_sim::switch::{serve, serve_with_state_file};
+use tracing::info;
 
 mod common;
 
 use common::flag_value;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let addr = flag_value(&args, "--addr").unwrap_or_else(|| DEFAULT_ADDR.to_string());
     let state = state_path(&args)?;
 
     let listener = TcpListener::bind(&addr)?;
-    println!("switch escuchando en {addr}");
+    info!(addr = %addr, "switch escuchando");
     match state {
         Some(path) => serve_with_state_file(listener, path)?,
         None => serve(listener)?,
     }
     Ok(())
+}
+
+/// Configura el suscriptor de `tracing` sólo para este binario.
+///
+/// La biblioteca emite eventos pero no instala un suscriptor global: quien la
+/// use decide cómo recolectarlos. `RUST_LOG` ajusta el filtro; si no está
+/// definido, se usa `info`.
+fn init_tracing() {
+    #[cfg(feature = "logging")]
+    {
+        use tracing_subscriber::EnvFilter;
+
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
 }
 
 fn state_path(args: &[String]) -> io::Result<Option<String>> {

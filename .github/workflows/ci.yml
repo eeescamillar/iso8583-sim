@@ -21,6 +21,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo test --doc --locked
+      - run: cargo build --no-default-features --locked
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
   msrv:

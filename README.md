@@ -62,6 +62,19 @@ cargo run --quiet --bin switch -- --state switch-state.txt
 
 Sin `--state` el switch no escribe nada en disco.
 
+El binario `switch` configura `tracing` con el filtro `RUST_LOG` y nivel
+predeterminado `info`:
+
+```sh
+RUST_LOG=debug cargo run --quiet --bin switch
+```
+
+Los eventos que incluyen mensajes usan `Display`, así que track 2, PIN block y
+MAC siguen enmascarados. La biblioteca emite eventos pero no instala un
+suscriptor global: eso lo decide quien la usa. Con
+`cargo build --no-default-features` se compila sin `tracing-subscriber`
+(feature `logging` desactivada).
+
 Como biblioteca también puedes arrancar el servidor en segundo plano y pararlo:
 
 ```rust

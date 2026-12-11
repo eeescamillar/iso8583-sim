@@ -8,8 +8,16 @@ readme = "README.md"
 documentation = "https://docs.rs/iso8583-sim"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = ["logging"]
+# El suscriptor se configura sólo en el binario `switch`. La biblioteca compila
+# sin él con `--no-default-features`, manteniendo los eventos de `tracing`.
+logging = ["dep:tracing-subscriber"]
+
 [dependencies]
 thiserror = "2.0.21"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::Message;
+use tracing::error;
 
 use super::super::administrative::key_management::KeyStore;
 use super::super::authorization::{AuthorizationError, Authorizer};
@@ -132,7 +133,7 @@ impl SharedState {
 
     /// Detiene el servidor y despierta al `accept` bloqueado.
     pub(super) fn fail_closed(&self, reason: &str) {
-        eprintln!("{reason}; el switch deja de aceptar trabajo");
+        error!("{reason}; el switch deja de aceptar trabajo");
         self.fatal.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
         // El `accept` está bloqueado: una conexión local lo despierta. El bucle

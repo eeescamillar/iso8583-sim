@@ -6,6 +6,9 @@
 //! mantienen estables mediante re-exports. `mask_field` se conserva por
 //! compatibilidad, pero está obsoleta: el enmascarado de mensajes depende de
 //! la sensibilidad de cada [`FieldSpec`].
+//!
+//! Los eventos operativos del servidor usan `tracing`; el suscriptor se instala
+//! sólo en el binario `switch` (feature `logging`), no en la biblioteca.
 
 mod codec;
 mod error;

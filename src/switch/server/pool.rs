@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
+use tracing::{error, info, warn};
+
 use super::config::ServerConfig;
 use super::connection::handle;
 use super::state::{Shared, SharedState, SwitchState};
@@ -43,7 +45,7 @@ fn worker_loop(
                 }
 
                 if let Err(error) = handle(stream, &state, config) {
-                    eprintln!("error al atender la conexión: {error}");
+                    warn!("error al atender la conexión: {error}");
                 }
             }
             // El emisor se cerró: no vendrán más conexiones.
@@ -109,18 +111,18 @@ pub(super) fn serve_with_stop(
         let stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
-                eprintln!("error al aceptar conexión: {error}");
+                warn!("error al aceptar conexión: {error}");
                 continue;
             }
         };
 
         match stream.peer_addr() {
-            Ok(peer) => println!("conectado: {peer}"),
-            Err(error) => eprintln!("conectado: no se pudo obtener peer_addr: {error}"),
+            Ok(peer) => info!(peer = %peer, "conectado"),
+            Err(error) => warn!("conectado: no se pudo obtener peer_addr: {error}"),
         }
 
         if sender.send(stream).is_err() {
-            eprintln!("todos los workers terminaron; cerrando el switch");
+            error!("todos los workers terminaron; cerrando el switch");
             break;
         }
     }

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::Message;
 use crate::framing::{read_frame, write_frame};
+use tracing::{debug, error, info, warn};
 
 use super::super::authorization::AuthorizationError;
 use super::super::error_response;
@@ -80,16 +81,16 @@ fn handle_connection<S: Read + Write>(
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                eprintln!("timeout de lectura; cerrando conexión");
+                warn!("timeout de lectura; cerrando conexión");
                 break;
             }
             Err(error) => return Err(error.into()),
         };
 
-        println!("trama recibida: {} bytes", frame.len());
+        debug!(bytes = frame.len(), "trama recibida");
 
         let msg = Message::decode(&frame)?;
-        print!("{msg}");
+        info!(message = %msg, "mensaje decodificado");
 
         let decision = {
             // Un único bloqueo cubre autenticación, reclamo, decisión, firma y
@@ -103,11 +104,11 @@ fn handle_connection<S: Read + Write>(
         let response = match decision {
             Ok(response) => response,
             Err(error) => {
-                eprintln!("no se pudo construir la respuesta: {error}");
+                error!("no se pudo construir la respuesta: {error}");
                 match error_response(&msg) {
                     Ok(response) => response,
                     Err(error) => {
-                        eprintln!("no se pudo construir la respuesta de error: {error}");
+                        error!("no se pudo construir la respuesta de error: {error}");
                         return Err(error.into());
                     }
                 }
@@ -117,19 +118,19 @@ fn handle_connection<S: Read + Write>(
         let bytes = response.encode()?;
         if let Err(error) = write_frame(stream, &bytes) {
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-                eprintln!("timeout de escritura; cerrando conexión");
+                warn!("timeout de escritura; cerrando conexión");
                 break;
             }
             return Err(error.into());
         }
-        println!(
-            "respuesta enviada: MTI {}, campo 39 = {:?}",
-            response.mti(),
-            response.field(39)
+        info!(
+            mti = %response.mti(),
+            field_39 = ?response.field(39),
+            "respuesta enviada"
         );
     }
 
-    println!("conexión cerrada");
+    info!("conexión cerrada");
     Ok(())
 }
 

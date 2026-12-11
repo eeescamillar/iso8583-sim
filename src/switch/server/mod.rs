@@ -1,4 +1,8 @@
 //! Servidor TCP del switch.
+//!
+//! Las conexiones, respuestas y fallos se reportan como eventos de `tracing`.
+//! La biblioteca no instala un suscriptor global: el binario `switch` configura
+//! el suyo con filtro `RUST_LOG` y nivel predeterminado `info`.
 
 mod config;
 mod connection;
