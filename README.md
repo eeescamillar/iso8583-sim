@@ -14,7 +14,8 @@ producción; está pensado para aprender y para probar integraciones con datos
 - HSM simulado con llaves fijas de prueba y MAC CBC de DES conforme a ANSI
   X9.9 (64 bits), con verificación por recálculo.
 - Switch TCP con framing `[u16 big-endian][mensaje]`, pool de workers y cola
-  acotada (`DEFAULT_QUEUE_CAPACITY = 16`).
+  acotada (`DEFAULT_QUEUE_CAPACITY = 16`), configurables con `--workers`,
+  `--queue-capacity`, `--read-timeout-ms` y `--write-timeout-ms`.
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
   forma ordenada. `Server::spawn_with_state_file` y `switch --state <ruta>`
   persisten la fase y la generación de las ranuras entre ejecuciones.
@@ -61,6 +62,24 @@ cargo run --quiet --bin switch -- --state switch-state.txt
 ```
 
 Sin `--state` el switch no escribe nada en disco.
+
+El pool y los timeouts se ajustan sin recompilar. Ambas unidades de tiempo son
+milisegundos y los valores deben ser mayores que cero:
+
+```sh
+cargo run --quiet --bin switch -- \
+  --workers 8 --queue-capacity 32 \
+  --read-timeout-ms 5000 --write-timeout-ms 5000
+```
+
+`--help` muestra todas las opciones e indica que la política MAC administrativa
+de `161`–`164` no se configura por CLI: se conserva el valor por defecto de
+`ServerConfig`. Una opción desconocida, un valor ausente o un argumento
+posicional producen un error antes de abrir el listener.
+
+Un timeout de lectura menor reduce la espera de apagado ante una conexión
+ociosa, pero no impone un límite total: un cliente que sigue enviando datos
+puede mantener activa cada lectura.
 
 El binario `switch` configura `tracing` con el filtro `RUST_LOG` y nivel
 predeterminado `info`:
