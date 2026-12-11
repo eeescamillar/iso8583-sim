@@ -184,6 +184,9 @@ src/
 │  │  └─ key_management.rs     # cambio de llaves (S-70 161–164) + estado
 │  ├─ validation.rs            # reglas de la petición
 │  ├─ authorization.rs         # Authorizer + decisión de autorización
+│  ├─ mac_keys.rs              # generación → llave de prueba
+│  ├─ persistence.rs           # archivo de estado versionado
+│  ├─ replay.rs                # anti-replay en memoria
 │  └─ server/
 │     ├─ mod.rs                # ciclo de vida de Server + wake_addr
 │     ├─ config.rs             # ServerConfig + validación
@@ -421,12 +424,14 @@ proteger transacciones reales.
 
 ## Limitaciones conocidas
 
-- El pool es fijo (`DEFAULT_WORKERS = 4`) y la cola de conexiones está acotada
-  (`DEFAULT_QUEUE_CAPACITY = 16`): si se llena, el `accept` deja de aceptar
-  hasta que un worker quede libre. No hay un límite de conexiones por cliente.
+- El pool arranca con `DEFAULT_WORKERS = 4` y la cola con
+  `DEFAULT_QUEUE_CAPACITY = 16`; ambos se pueden cambiar con `--workers` y
+  `--queue-capacity`. Si la cola se llena, el `accept` deja de aceptar hasta que
+  un worker quede libre. No hay un límite de conexiones por cliente.
 - El apagado espera a las conexiones activas; un cliente conectado y callado
-  puede retrasarlo hasta el timeout de lectura de 60 s. Las conexiones que aún
-  están en la cola se descartan al apagar.
+  puede retrasarlo hasta el timeout de lectura (60 s por defecto, configurable
+  con `--read-timeout-ms`). Las conexiones que aún están en la cola se
+  descartan al apagar.
 - Es un simulador: no hay HSM hardware, gestión real de secretos ni reglas de
   una red real. El cálculo del MAC sí sigue ANSI X9.9 (CBC-MAC de DES), pero el
   DES es didáctico y no está endurecido, las llaves son fijas y la cobertura del
