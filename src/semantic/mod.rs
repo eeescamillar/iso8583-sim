@@ -101,6 +101,21 @@ fn validate_48(value: &str) -> Result<(), SemanticError> {
 const KEY_TYPES: &[&str] = &["00", "01"]; // PIN, MAC
 const KEY_DIRECTIONS: &[&str] = &["01", "02", "03"]; // outbound, inbound, both
 
+/// ¿La ranura de cuatro caracteres de P-53 tiene tipo y dirección válidos?
+///
+/// Es la misma regla que aplica [`validate_53`]. La comparten los mensajes y el
+/// archivo de estado, para que una ranura no válida no entre por una vía
+/// distinta a la del wire.
+pub(crate) fn is_valid_key_slot(slot: &str) -> bool {
+    slot.len() == 4
+        && slot
+            .get(0..2)
+            .is_some_and(|key_type| KEY_TYPES.contains(&key_type))
+        && slot
+            .get(2..4)
+            .is_some_and(|direction| KEY_DIRECTIONS.contains(&direction))
+}
+
 fn validate_53(value: &str) -> Result<(), SemanticError> {
     if value.len() != 16 {
         return Err(invalid(53, "la longitud debe ser 16"));
