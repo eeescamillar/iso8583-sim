@@ -5,10 +5,13 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use crate::Message;
 
 use super::super::administrative::key_management::KeyStore;
+use super::super::authorization::{AuthorizationError, Authorizer};
+use super::super::validation::MacKeyManagementPolicy;
 use super::super::{ReplayGuard, persistence, validation};
 
 /// Estado compartido por todos los workers: llaves administrativas, registro
@@ -21,15 +24,15 @@ use super::super::{ReplayGuard, persistence, validation};
 /// reclamo, decisión, firma, persistencia y finalización, pero no mientras se
 /// espera al cliente.
 pub(super) struct SwitchState {
-    keys: KeyStore,
+    authorizer: Authorizer,
     replay: ReplayGuard,
     state_file: Option<PathBuf>,
 }
 
 impl SwitchState {
-    pub(super) fn new() -> Self {
+    pub(super) fn with_policy(policy: MacKeyManagementPolicy) -> Self {
         Self {
-            keys: KeyStore::new(),
+            authorizer: Authorizer::new(policy),
             replay: ReplayGuard::new(),
             state_file: None,
         }
@@ -39,7 +42,10 @@ impl SwitchState {
     ///
     /// Un archivo ausente arranca con un [`KeyStore`] vacío; un archivo
     /// presente pero inválido falla cerrado antes de aceptar conexiones.
-    pub(super) fn with_state_file(path: PathBuf) -> io::Result<Self> {
+    pub(super) fn with_state_file_and_policy(
+        path: PathBuf,
+        policy: MacKeyManagementPolicy,
+    ) -> io::Result<Self> {
         let keys = match persistence::load(&path) {
             Ok(keys) => keys,
             Err(error) if error.kind() == ErrorKind::NotFound => KeyStore::new(),
@@ -52,7 +58,7 @@ impl SwitchState {
         };
 
         Ok(Self {
-            keys,
+            authorizer: Authorizer::with_key_store(keys, policy),
             replay: ReplayGuard::new(),
             state_file: Some(path),
         })
@@ -67,12 +73,16 @@ impl SwitchState {
     }
 
     pub(super) fn keys(&self) -> &KeyStore {
-        &self.keys
+        self.authorizer.key_store()
     }
 
-    /// Presta las dos piezas que necesita la autorización bajo el mismo bloqueo.
-    pub(super) fn keys_and_replay(&mut self) -> (&mut KeyStore, &mut ReplayGuard) {
-        (&mut self.keys, &mut self.replay)
+    pub(super) fn authorize(
+        &mut self,
+        message: &Message,
+        now: Instant,
+    ) -> Result<Message, AuthorizationError> {
+        self.authorizer
+            .authorize_with_replay(message, &mut self.replay, now)
     }
 
     /// Persiste el estado administrativo después de una secuencia `161`–`164`.
@@ -85,8 +95,8 @@ impl SwitchState {
             return Ok(());
         };
 
-        if let Err(error) = persistence::save(path, &self.keys) {
-            self.keys = previous;
+        if let Err(error) = persistence::save(path, self.authorizer.key_store()) {
+            self.authorizer.restore_key_store(previous);
             return Err(io::Error::new(
                 error.kind(),
                 format!("no se pudo guardar {}: {error}", path.display()),
@@ -144,7 +154,9 @@ mod tests {
     fn poisoned_state_fails_closed_and_sets_stop() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let state: Shared = Arc::new(SharedState {
-            state: Mutex::new(SwitchState::new()),
+            state: Mutex::new(SwitchState::with_policy(
+                crate::switch::MacKeyManagementPolicy::Optional,
+            )),
             stop: Arc::new(AtomicBool::new(false)),
             wake_addr: wake_addr_for(listener.local_addr().unwrap()),
             fatal: AtomicBool::new(false),

@@ -197,7 +197,9 @@ mod tests {
 
         let receiver = Arc::new(Mutex::new(receiver));
         let state: Shared = Arc::new(SharedState {
-            state: Mutex::new(SwitchState::new()),
+            state: Mutex::new(SwitchState::with_policy(
+                crate::switch::MacKeyManagementPolicy::Optional,
+            )),
             stop: Arc::new(AtomicBool::new(true)),
             wake_addr: wake_addr_for(listener.local_addr().unwrap()),
             fatal: AtomicBool::new(false),

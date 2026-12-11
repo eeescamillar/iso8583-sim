@@ -9,8 +9,7 @@ use crate::Message;
 use crate::framing::{read_frame, write_frame};
 
 use super::super::authorization::AuthorizationError;
-use super::super::validation::MacKeyManagementPolicy;
-use super::super::{authorize_with_replay_and_policy, error_response};
+use super::super::error_response;
 use super::config::ServerConfig;
 use super::state::{Shared, SwitchState};
 
@@ -40,14 +39,10 @@ pub(super) enum ProcessError {
 pub(super) fn process(
     message: &Message,
     state: &mut SwitchState,
-    policy: MacKeyManagementPolicy,
     now: Instant,
 ) -> Result<Message, ProcessError> {
     let previous = state.should_persist(message).then(|| state.keys().clone());
-    let response = {
-        let (keys, replay) = state.keys_and_replay();
-        authorize_with_replay_and_policy(message, keys, replay, now, policy)?
-    };
+    let response = state.authorize(message, now)?;
 
     if let Some(previous) = previous {
         state.persist(previous)?;
@@ -69,7 +64,7 @@ pub(super) fn handle(
     config: ServerConfig,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     configure_stream(&stream, &config)?;
-    handle_connection(&mut stream, shared, config)
+    handle_connection(&mut stream, shared)
 }
 
 /// Atiende las tramas de un flujo hasta EOF, timeout o error.
@@ -79,7 +74,6 @@ pub(super) fn handle(
 fn handle_connection<S: Read + Write>(
     stream: &mut S,
     shared: &Shared,
-    config: ServerConfig,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     loop {
         let frame = match read_frame(stream) {
@@ -104,12 +98,7 @@ fn handle_connection<S: Read + Write>(
             // falla cerrado y detiene el servidor en vez de continuar. El guard
             // se suelta al terminar este bloque, antes de escribir al socket.
             let mut guard = shared.lock()?;
-            process(
-                &msg,
-                &mut guard,
-                config.mac_key_management_policy,
-                Instant::now(),
-            )
+            process(&msg, &mut guard, Instant::now())
         };
         let response = match decision {
             Ok(response) => response,
@@ -149,6 +138,7 @@ mod tests {
     use super::super::state::SharedState;
     use super::super::wake_addr_for;
     use super::*;
+    use crate::switch::MacKeyManagementPolicy;
     use crate::{MacField, SimulatedHsm};
     use std::io::Cursor;
     use std::net::TcpListener;
@@ -278,15 +268,11 @@ mod tests {
     fn process_persists_administrative_changes() {
         let path = temp_state_path("ok");
         let _ = std::fs::remove_file(&path);
-        let mut state = SwitchState::with_state_file(path.clone()).unwrap();
+        let mut state =
+            SwitchState::with_state_file_and_policy(path.clone(), MacKeyManagementPolicy::Optional)
+                .unwrap();
 
-        let response = process(
-            &change_request(),
-            &mut state,
-            MacKeyManagementPolicy::Optional,
-            Instant::now(),
-        )
-        .unwrap();
+        let response = process(&change_request(), &mut state, Instant::now()).unwrap();
 
         assert_eq!(response.field(39), Some("00"));
         assert!(path.exists(), "el estado debería quedar persistido");
@@ -305,16 +291,12 @@ mod tests {
         // El directorio padre no existe, así que `save` falla después de que la
         // autorización ya avanzó el estado administrativo.
         let path = temp_state_path("missing").join("state");
-        let mut state = SwitchState::with_state_file(path).unwrap();
+        let mut state =
+            SwitchState::with_state_file_and_policy(path, MacKeyManagementPolicy::Optional)
+                .unwrap();
         let before = state.keys().snapshots();
 
-        let error = process(
-            &change_request(),
-            &mut state,
-            MacKeyManagementPolicy::Optional,
-            Instant::now(),
-        )
-        .unwrap_err();
+        let error = process(&change_request(), &mut state, Instant::now()).unwrap_err();
 
         assert!(
             matches!(error, ProcessError::Persistence(_)),
@@ -330,10 +312,10 @@ mod tests {
     #[test]
     fn write_happens_after_the_state_lock_is_released() {
         let request = signed_purchase();
-        let shared = shared_with(SwitchState::new());
+        let shared = shared_with(SwitchState::with_policy(MacKeyManagementPolicy::Optional));
         let mut probe = ProbeStream::for_request(&request, &shared);
 
-        handle_connection(&mut probe, &shared, ServerConfig::default()).unwrap();
+        handle_connection(&mut probe, &shared).unwrap();
 
         assert!(
             !probe.lock_free_on_write.is_empty(),
@@ -349,11 +331,12 @@ mod tests {
     #[test]
     fn connection_answers_a_persistence_failure_with_format_error() {
         let path = temp_state_path("handle-missing").join("state");
-        let state = SwitchState::with_state_file(path).unwrap();
+        let state = SwitchState::with_state_file_and_policy(path, MacKeyManagementPolicy::Optional)
+            .unwrap();
         let shared = shared_with(state);
         let mut probe = ProbeStream::for_request(&change_request(), &shared);
 
-        handle_connection(&mut probe, &shared, ServerConfig::default()).unwrap();
+        handle_connection(&mut probe, &shared).unwrap();
 
         assert_eq!(
             probe.response().field(39),

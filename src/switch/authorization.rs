@@ -26,6 +26,71 @@ pub(crate) enum AuthorizationError {
     ReplayState,
 }
 
+/// Autorizador con estado de llaves y política MAC administrativa propios.
+///
+/// Conserva las transiciones `161`–`164` entre llamadas. Para el servidor,
+/// también coordina la autorización con el registro anti-replay bajo el mismo
+/// bloqueo compartido.
+///
+/// ```
+/// use iso8583_sim::switch::{Authorizer, MacKeyManagementPolicy};
+///
+/// let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Required);
+/// assert_eq!(authorizer.policy(), MacKeyManagementPolicy::Required);
+/// ```
+#[derive(Debug)]
+pub struct Authorizer {
+    key_store: KeyStore,
+    policy: MacKeyManagementPolicy,
+}
+
+impl Authorizer {
+    /// Crea un autorizador con un almacén vacío y la política indicada.
+    pub fn new(policy: MacKeyManagementPolicy) -> Self {
+        Self::with_key_store(KeyStore::new(), policy)
+    }
+
+    /// Crea un autorizador con un almacén de llaves existente.
+    pub fn with_key_store(key_store: KeyStore, policy: MacKeyManagementPolicy) -> Self {
+        Self { key_store, policy }
+    }
+
+    /// Política MAC aplicada a las secuencias administrativas `161`–`164`.
+    pub fn policy(&self) -> MacKeyManagementPolicy {
+        self.policy
+    }
+
+    /// Autoriza un mensaje y conserva las transiciones de llaves entre llamadas.
+    ///
+    /// Para deduplicar compras como hace el servidor, el registro anti-replay
+    /// también debe compartirse; esa integración es interna al switch.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`MessageError`] si no se puede construir o firmar la respuesta.
+    /// Un rechazo de negocio se devuelve como respuesta con el código 39.
+    pub fn authorize(&mut self, request: &Message) -> Result<Message, MessageError> {
+        authorize_store_with_policy(request, &mut self.key_store, self.policy)
+    }
+
+    pub(crate) fn key_store(&self) -> &KeyStore {
+        &self.key_store
+    }
+
+    pub(crate) fn restore_key_store(&mut self, key_store: KeyStore) {
+        self.key_store = key_store;
+    }
+
+    pub(crate) fn authorize_with_replay(
+        &mut self,
+        request: &Message,
+        replay: &mut ReplayGuard,
+        now: Instant,
+    ) -> Result<Message, AuthorizationError> {
+        authorize_with_replay_and_policy(request, &mut self.key_store, replay, now, self.policy)
+    }
+}
+
 /// Campos administrativos que se devuelven en el `0810` para que el cliente
 /// pueda correlacionar la respuesta. El 123 (CSM) no se copia: contiene el
 /// material del cambio de llaves.
@@ -46,15 +111,14 @@ const ADMIN_ECHO_FIELDS: &[u8] = &[53, 120];
 /// ejemplo, si el mensaje ya era una respuesta o un campo de eco no encaja con
 /// el perfil). Un rechazo de negocio no es un error: vuelve con su código 39.
 pub fn authorize(request: &Message) -> Result<Message, MessageError> {
-    let mut key_store = KeyStore::new();
-    authorize_with_state(request, &mut key_store)
+    Authorizer::new(MacKeyManagementPolicy::Optional).authorize(request)
 }
 
 /// Como [`authorize`], pero conserva el estado del cambio de llaves.
 ///
-/// El servidor comparte un [`KeyStore`] entre todos los workers y conexiones,
-/// así que una secuencia `161 → 162 → 164` funciona aunque cada mensaje lo
-/// atienda un hilo distinto.
+/// El servidor usa internamente un [`Authorizer`] compartido entre todos los
+/// workers y conexiones. Para código nuevo que necesite conservar también la
+/// política MAC, puede usarse [`Authorizer`] directamente.
 ///
 /// # Errors
 ///
@@ -69,6 +133,14 @@ pub fn authorize_with_state(
 /// Como [`authorize_with_state`], pero permite fijar la política MAC de
 /// `161`–`164`.
 pub fn authorize_with_state_and_policy(
+    request: &Message,
+    key_store: &mut KeyStore,
+    key_mac_policy: MacKeyManagementPolicy,
+) -> Result<Message, MessageError> {
+    authorize_store_with_policy(request, key_store, key_mac_policy)
+}
+
+fn authorize_store_with_policy(
     request: &Message,
     key_store: &mut KeyStore,
     key_mac_policy: MacKeyManagementPolicy,
@@ -145,6 +217,16 @@ pub fn authorize_with_state_and_policy(
 ///
 /// Las mismas que [`authorize_with_replay`].
 pub(crate) fn authorize_with_replay_and_policy(
+    request: &Message,
+    key_store: &mut KeyStore,
+    replay: &mut ReplayGuard,
+    now: Instant,
+    key_mac_policy: MacKeyManagementPolicy,
+) -> Result<Message, AuthorizationError> {
+    authorize_store_with_replay_and_policy(request, key_store, replay, now, key_mac_policy)
+}
+
+fn authorize_store_with_replay_and_policy(
     request: &Message,
     key_store: &mut KeyStore,
     replay: &mut ReplayGuard,
@@ -326,8 +408,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        MacKeyManagementPolicy, Rejection, authorize, authorize_with_replay, authorize_with_state,
-        authorize_with_state_and_policy, error_response, rejection_code,
+        Authorizer, MacKeyManagementPolicy, Rejection, authorize, authorize_with_replay,
+        authorize_with_state, authorize_with_state_and_policy, error_response, rejection_code,
     };
     use crate::switch::KeyStore;
     use crate::switch::replay::{ReplayDecision, ReplayGuard};
@@ -488,6 +570,40 @@ mod tests {
         assert_eq!(response.field(39), Some("30"));
         assert!(response.field(64).is_none());
         assert!(response.field(128).is_none());
+    }
+
+    #[test]
+    fn authorizer_applies_its_mac_policy() {
+        let request = key_message("161", false, true);
+
+        let mut required = Authorizer::new(MacKeyManagementPolicy::Required);
+        assert_eq!(required.policy(), MacKeyManagementPolicy::Required);
+        let rejected = required.authorize(&request).unwrap();
+        assert_eq!(rejected.field(39), Some("30"));
+        assert!(rejected.field(64).is_none() && rejected.field(128).is_none());
+
+        let mut disabled = Authorizer::new(MacKeyManagementPolicy::Disabled);
+        let accepted = disabled.authorize(&request).unwrap();
+        assert_eq!(accepted.field(39), Some("00"));
+        assert!(accepted.field(64).is_none() && accepted.field(128).is_none());
+    }
+
+    #[test]
+    fn authorizer_retains_state_across_the_key_sequence() {
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Required);
+
+        for (code, with_120, with_123) in [
+            ("161", false, true),
+            ("162", true, true),
+            ("163", true, true),
+            ("164", true, false),
+        ] {
+            let request = signed(key_message(code, with_120, with_123));
+            let response = authorizer.authorize(&request).unwrap();
+
+            assert_eq!(response.field(39), Some("00"), "S-70 = {code}");
+            assert!(verify_with(TestKey::synthetic(), &response));
+        }
     }
 
     #[test]

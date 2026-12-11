@@ -56,7 +56,7 @@ pub fn serve_with_config(listener: TcpListener, config: ServerConfig) -> io::Res
         listener,
         config,
         Arc::new(AtomicBool::new(false)),
-        SwitchState::new(),
+        SwitchState::with_policy(config.mac_key_management_policy),
     )
 }
 
@@ -107,7 +107,10 @@ pub fn serve_with_config_and_state_file(
     path: impl AsRef<Path>,
 ) -> io::Result<()> {
     config.validate()?;
-    let state = SwitchState::with_state_file(path.as_ref().to_path_buf())?;
+    let state = SwitchState::with_state_file_and_policy(
+        path.as_ref().to_path_buf(),
+        config.mac_key_management_policy,
+    )?;
     serve_with_stop(listener, config, Arc::new(AtomicBool::new(false)), state)
 }
 
@@ -151,7 +154,11 @@ impl Server {
     /// Las mismas que [`Server::spawn`], más las de [`ServerConfig::validate`].
     pub fn spawn_with_config(listener: TcpListener, config: ServerConfig) -> io::Result<Self> {
         config.validate()?;
-        Self::spawn_inner(listener, config, SwitchState::new())
+        Self::spawn_inner(
+            listener,
+            config,
+            SwitchState::with_policy(config.mac_key_management_policy),
+        )
     }
 
     /// Como [`Server::spawn`], pero carga el estado administrativo de `path` y
@@ -192,7 +199,10 @@ impl Server {
         path: impl AsRef<Path>,
     ) -> io::Result<Self> {
         config.validate()?;
-        let state = SwitchState::with_state_file(path.as_ref().to_path_buf())?;
+        let state = SwitchState::with_state_file_and_policy(
+            path.as_ref().to_path_buf(),
+            config.mac_key_management_policy,
+        )?;
         Self::spawn_inner(listener, config, state)
     }
 

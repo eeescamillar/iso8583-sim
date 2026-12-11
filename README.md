@@ -151,7 +151,7 @@ src/
 │  │  ├─ network_management.rs # LOGON, LOGOFF y ECHO TEST (S-70 001/002/301)
 │  │  └─ key_management.rs     # cambio de llaves (S-70 161–164) + estado
 │  ├─ validation.rs            # reglas de la petición
-│  ├─ authorization.rs         # reglas puras de autorización
+│  ├─ authorization.rs         # Authorizer + decisión de autorización
 │  └─ server/
 │     ├─ mod.rs                # ciclo de vida de Server + wake_addr
 │     ├─ config.rs             # ServerConfig + validación
@@ -238,11 +238,14 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   genera en cada ejecución y `--p7` permite fijarlo con exactamente 10 dígitos
   para pruebas deterministas; un valor con otra longitud o con caracteres no
   numéricos falla antes de conectar.
-- `authorize` no conserva estado entre llamadas. Para mantener una secuencia
-  `161 → 162 → 164` usa `authorize_with_state` con un `KeyStore` propio; el
-  servidor comparte uno internamente. El avance se aplica sobre una copia y
-  sólo se confirma si la respuesta se construye y firma correctamente: si
-  `authorize_with_state` devuelve `Err`, el `KeyStore` no cambia.
+- `authorize` no conserva estado entre llamadas. Para encapsular el almacén y
+  la política MAC usa `switch::Authorizer`; para mantener una secuencia
+  `161 → 162 → 164`, conserva la misma instancia entre llamadas. Las funciones
+  `authorize_with_state` y `authorize_with_state_and_policy` siguen disponibles
+  como wrappers compatibles. El servidor integra un `Authorizer` en su estado
+  compartido. El avance se aplica sobre una copia y sólo se confirma si la
+  respuesta se construye y firma correctamente; si falla la persistencia, también
+  se restaura el almacén previo.
 - La rotación MAC es simulada y usa dos llaves fijas: `SIMKEY01` al inicio y
   `SIMKEY02` tras completar la secuencia. Sólo las ranuras MAC (`01xx` de P-53)
   avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC.
@@ -279,7 +282,9 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   alterado, el switch responde `39 = 30` antes de evaluar el monto. El POS firma
   su petición con el HSM por defecto. El MAC de `161`–`164` es configurable:
   `MacKeyManagementPolicy::Optional` (por defecto) lo verifica si viene,
-  `Required` lo exige y `Disabled` lo ignora. Con `Disabled` tampoco se
+  `Required` lo exige y `Disabled` lo ignora. `Authorizer` conserva esta política
+  junto al estado de llaves; `authorize_with_state_and_policy` se mantiene como
+  wrapper compatible. Con `Disabled` tampoco se
   comprueba la ambigüedad de P-64/S-128: esa validación sólo corre cuando se
   verifica el MAC. La condición no es una regla universal del protocolo.
 - Si la petición venía con un MAC válido, el switch firma la respuesta
