@@ -390,6 +390,7 @@ fn rejection_code(rejection: &Rejection) -> ResponseCode {
         // un error de formato.
         Rejection::MissingAdministrativeField(_)
         | Rejection::KeySequence
+        | Rejection::KeyStoreFull
         | Rejection::MissingMac
         | Rejection::InvalidMac
         | Rejection::UnexpectedMac => ResponseCode::FormatError,

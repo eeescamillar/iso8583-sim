@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
-use super::administrative::key_management::{KeyRotationStatus, KeyStore, SlotSnapshot};
+use super::administrative::key_management::{
+    KeyRotationStatus, KeyStore, SlotSnapshot, TerminalId, is_storable_slot,
+};
 const HEADER: &str = "iso8583-sim key state v1";
 
 /// Carga el estado desde `path`.
@@ -49,7 +51,7 @@ pub(crate) fn load(path: &Path) -> io::Result<KeyStore> {
 
     KeyStore::from_snapshots(snapshots).ok_or_else(|| {
         invalid(
-            "el archivo de estado contiene un terminal inválido, una fila duplicada o una generación MAC en ranura no direccional",
+            "el archivo de estado contiene un terminal o una ranura inválidos, una fila duplicada o una generación MAC en ranura no direccional",
         )
     })
 }
@@ -147,7 +149,10 @@ fn parse_line(line: &str, line_number: usize) -> io::Result<SlotSnapshot> {
             "línea {line_number}: terminal hexadecimal inválido"
         ))
     })?;
-    if !is_slot(slot) {
+    if TerminalId::new(&terminal).is_none() {
+        return Err(invalid(format!("línea {line_number}: terminal inválido")));
+    }
+    if !is_storable_slot(slot) {
         return Err(invalid(format!(
             "línea {line_number}: ranura inválida {slot:?}"
         )));
@@ -169,12 +174,6 @@ fn parse_line(line: &str, line_number: usize) -> io::Result<SlotSnapshot> {
         status,
         mac_generation,
     })
-}
-
-/// La ranura son los cuatro primeros caracteres de P-53 y el perfil la define
-/// numérica.
-fn is_slot(value: &str) -> bool {
-    value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn encode_terminal(terminal: &str) -> String {
@@ -308,18 +307,60 @@ mod tests {
     #[test]
     fn rejects_generations_outside_mac_direction_slots() {
         let path = temp_path("invalid-generation-slot");
-        for slot in ["0001", "0103"] {
+        fs::write(
+            &path,
+            format!("{HEADER}\n5445524d30303031 0001 completed 1\n"),
+        )
+        .unwrap();
+
+        let error = load(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("generación MAC"),
+            "error inesperado: {error}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_slots_outside_the_protocol() {
+        let path = temp_path("invalid-slot");
+        for slot in ["0103", "0104", "9901", "01x1", "0004"] {
             fs::write(
                 &path,
-                format!("{HEADER}\n5445524d30303031 {slot} completed 1\n"),
+                format!("{HEADER}\n5445524d30303031 {slot} completed 0\n"),
             )
             .unwrap();
 
             let error = load(&path).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData, "slot: {slot}");
             assert!(
-                error.to_string().contains("generación MAC"),
+                error.to_string().contains("ranura"),
                 "error inesperado para {slot}: {error}"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_terminals_outside_the_p41_contract() {
+        let path = temp_path("invalid-terminal");
+        for terminal in ["T1", "TERM001", "TERM\t0001", "ÑERM0001", "        "] {
+            fs::write(
+                &path,
+                format!("{HEADER}\n{} 0101 idle 0\n", encode_terminal(terminal)),
+            )
+            .unwrap();
+
+            let error = load(&path).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                ErrorKind::InvalidData,
+                "terminal: {terminal:?}"
+            );
+            assert!(
+                error.to_string().contains("terminal inválido"),
+                "error inesperado para {terminal:?}: {error}"
             );
         }
         let _ = fs::remove_file(&path);

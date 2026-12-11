@@ -128,25 +128,42 @@ impl KeyRotationStatus {
 /// Identidad lógica de un terminal, derivada de P-41.
 ///
 /// Es la clave de partición del estado administrativo. Se normaliza quitando
-/// los espacios de relleno de la derecha del campo `ANS`, de modo que la misma
-/// terminal no genere dos particiones por un padding distinto.
+/// los espacios ASCII de relleno de la derecha del campo `ANS`, de modo que la
+/// misma terminal no genere dos particiones por un padding distinto. No se
+/// cambian mayúsculas ni minúsculas.
+///
+/// El contrato de P-41 es `ANS Fixed(16)` con mínimo 8: tras recortar el
+/// relleno deben quedar entre 8 y 16 caracteres, todos ASCII imprimibles o
+/// espacios. La misma regla se aplica a los mensajes y a las filas del archivo
+/// de estado.
 ///
 /// No es una identidad autenticada: sólo dice qué compartimento del simulador
 /// se usa. La confianza sigue viniendo del MAC.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TerminalId(String);
 
+/// Longitud mínima de la identidad después de recortar el relleno de P-41.
+const MIN_TERMINAL_LEN: usize = 8;
+/// Longitud máxima de P-41.
+const MAX_TERMINAL_LEN: usize = 16;
+
 impl TerminalId {
     /// Construye una identidad a partir del valor de P-41.
     ///
-    /// Devuelve `None` si, tras quitar el relleno, no queda ningún carácter.
+    /// Devuelve `None` si, tras quitar el relleno, no quedan entre 8 y 16
+    /// caracteres o si aparece un carácter fuera de `ANS`.
     pub(crate) fn new(value: &str) -> Option<Self> {
         let trimmed = value.trim_end_matches(' ');
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(Self(trimmed.to_string()))
+        if !(MIN_TERMINAL_LEN..=MAX_TERMINAL_LEN).contains(&trimmed.len()) {
+            return None;
         }
+        if !trimmed
+            .chars()
+            .all(|character| character.is_ascii_graphic() || character == ' ')
+        {
+            return None;
+        }
+        Some(Self(trimmed.to_string()))
     }
 
     /// Identidad del terminal que envía `message`, si trae P-41 utilizable.
@@ -185,6 +202,12 @@ struct TerminalState {
 pub struct KeyStore {
     terminals: BTreeMap<TerminalId, TerminalState>,
 }
+
+/// Máximo de terminales que puede recordar el almacén.
+///
+/// Es un tope fijo y documentado para contener el crecimiento del estado. No
+/// es aún una opción de configuración del CLI.
+const MAX_TERMINALS: usize = 1_024;
 
 /// Fila serializable de una ranura, usada por el archivo de estado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,8 +252,9 @@ impl KeyStore {
 
     /// Reconstruye el estado desde filas serializadas.
     ///
-    /// Devuelve `None` si un terminal es inválido, hay una fila duplicada o
-    /// una generación MAC no pertenece a una ranura direccional (`0101`/`0102`).
+    /// Devuelve `None` si un terminal o una ranura no son válidos, hay una fila
+    /// duplicada o una generación MAC no pertenece a una ranura direccional
+    /// (`0101`/`0102`).
     pub(crate) fn from_snapshots(
         snapshots: impl IntoIterator<Item = SlotSnapshot>,
     ) -> Option<Self> {
@@ -238,6 +262,9 @@ impl KeyStore {
         let mut seen = BTreeSet::new();
         for snapshot in snapshots {
             let terminal = TerminalId::new(&snapshot.terminal)?;
+            if !is_storable_slot(&snapshot.slot) {
+                return None;
+            }
             if !seen.insert((terminal.clone(), snapshot.slot.clone())) {
                 return None;
             }
@@ -258,7 +285,15 @@ impl KeyStore {
                     .insert(snapshot.slot, snapshot.mac_generation);
             }
         }
+        if !store.within_terminal_limit() {
+            return None;
+        }
         Some(store)
+    }
+
+    /// Comprueba que el almacén reconstruido no excede el cupo de terminales.
+    fn within_terminal_limit(&self) -> bool {
+        self.terminals.len() <= MAX_TERMINALS
     }
 
     fn terminal(&self, terminal: &TerminalId) -> Option<&TerminalState> {
@@ -328,6 +363,16 @@ pub(crate) fn is_mac_slot(slot: &str) -> bool {
     slot.get(..2) == Some("01")
 }
 
+/// ¿La ranura se puede guardar como fila del estado?
+///
+/// `0103` es un alias compuesto: el estado siempre lo expande a `0101` y
+/// `0102` antes de guardar, así que no es una ranura almacenable. Las demás
+/// ranuras válidas del perfil (`00xx`/`01xx` con dirección `01`, `02` o `03`)
+/// sí lo son.
+pub(crate) fn is_storable_slot(slot: &str) -> bool {
+    crate::semantic::is_valid_key_slot(slot) && slot != MAC_BOTH_SLOT
+}
+
 /// Motivo por el que un mensaje de cambio de llaves no es aceptable.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeyManagementError {
@@ -335,6 +380,9 @@ pub(crate) enum KeyManagementError {
     MissingField(u8),
     /// La ranura no está en una fase que permita este mensaje.
     Sequence,
+    /// El almacén alcanzó el máximo de terminales permitidas
+    /// ([`MAX_TERMINALS`]).
+    StoreFull,
 }
 
 /// Valida y avanza la secuencia de cambio de llaves.
@@ -351,6 +399,11 @@ pub(crate) fn check(
     // P-41 identifica la partición de estado. Sin terminal no hay secuencia
     // administrativa que valga.
     let terminal = TerminalId::required_from_message(request)?;
+    // No se crea una partición nueva si el almacén ya está lleno. Las
+    // terminales existentes siguen operando con normalidad.
+    if !store.terminals.contains_key(&terminal) && store.terminals.len() >= MAX_TERMINALS {
+        return Err(KeyManagementError::StoreFull);
+    }
     let slot = request
         .field(53)
         .ok_or(KeyManagementError::MissingField(53))?;
@@ -957,6 +1010,60 @@ mod tests {
     }
 
     #[test]
+    fn terminal_id_enforces_the_p41_contract() {
+        for value in [
+            "TERM0001",
+            "TERM 001",
+            "TERM0001        ",
+            "1234567890123456",
+        ] {
+            assert!(
+                TerminalId::new(value).is_some(),
+                "{value:?} debe ser una identidad válida"
+            );
+        }
+
+        for value in [
+            "",
+            "        ",
+            "TERM001",
+            "TERM0001234567890",
+            "TERM\t001",
+            "ÑERM0001",
+        ] {
+            assert!(
+                TerminalId::new(value).is_none(),
+                "{value:?} debe rechazarse"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_id_trims_only_trailing_spaces_and_keeps_case() {
+        assert_eq!(TerminalId::new("term0001   ").unwrap().as_str(), "term0001");
+        assert_eq!(TerminalId::new("TERM  01").unwrap().as_str(), "TERM  01");
+    }
+
+    #[test]
+    fn from_snapshots_rejects_invalid_terminals_and_slots() {
+        for (terminal, slot) in [
+            ("T1", "0101"),
+            ("TERM0001", "0103"),
+            ("TERM0001", "9901"),
+            ("TERM0001", "0104"),
+        ] {
+            let store = KeyStore::from_snapshots([SlotSnapshot {
+                terminal: terminal.into(),
+                slot: slot.into(),
+                status: KeyRotationStatus::Completed,
+                mac_generation: 0,
+            }]);
+
+            assert!(store.is_none(), "{terminal:?}/{slot:?} no debe cargarse");
+        }
+    }
+
+    #[test]
     fn terminals_rotate_the_same_slot_independently() {
         let mut store = KeyStore::new();
         complete_mac_rotation_for(&mut store, "TERM0001");
@@ -1093,5 +1200,81 @@ mod tests {
         assert_eq!(KeyCode::NewKey.as_str(), "162");
         assert_eq!(KeyCode::KeyRepetition.as_str(), "163");
         assert_eq!(KeyCode::KeyVerification.as_str(), "164");
+    }
+
+    fn fill_terminals(store: &mut KeyStore, count: usize) {
+        for i in 0..count {
+            let id = format!("TERM{:04}", i);
+            let terminal = TerminalId::new(&id).unwrap();
+            store.terminal_mut(&terminal);
+        }
+    }
+
+    fn change_request_for(terminal_id: &str) -> Message {
+        mac_slot_message_for_slot(terminal_id, MAC_BOTH_SLOT, CHANGE_REQUEST, false, true)
+    }
+
+    #[test]
+    fn store_rejects_new_terminal_beyond_the_limit() {
+        let mut store = KeyStore::new();
+        fill_terminals(&mut store, MAX_TERMINALS);
+        assert_eq!(store.terminals.len(), MAX_TERMINALS);
+
+        // Una partición nueva no cabe.
+        assert_eq!(
+            check(
+                KeyCode::ChangeRequest,
+                &change_request_for("TERM1024"),
+                &mut store
+            ),
+            Err(KeyManagementError::StoreFull)
+        );
+        assert_eq!(store.terminals.len(), MAX_TERMINALS);
+    }
+
+    #[test]
+    fn existing_terminal_keeps_working_when_store_is_full() {
+        let mut store = KeyStore::new();
+        fill_terminals(&mut store, MAX_TERMINALS);
+
+        // La terminal ya creada sigue aceptando la secuencia.
+        assert!(
+            check(
+                KeyCode::ChangeRequest,
+                &change_request_for("TERM0000"),
+                &mut store
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            store.status(&terminal("TERM0000"), MAC_OUTBOUND_SLOT),
+            KeyRotationStatus::ChangeRequested
+        );
+        // Pero ninguna terminal nueva entra.
+        assert_eq!(
+            check(
+                KeyCode::ChangeRequest,
+                &change_request_for("TERM1024"),
+                &mut store
+            ),
+            Err(KeyManagementError::StoreFull)
+        );
+    }
+
+    #[test]
+    fn from_snapshots_rejects_over_the_terminal_limit() {
+        let snapshots: Vec<_> = (0..MAX_TERMINALS + 1)
+            .map(|i| {
+                let id = format!("TERM{:04}", i);
+                SlotSnapshot {
+                    terminal: id,
+                    slot: MAC_OUTBOUND_SLOT.into(),
+                    status: KeyRotationStatus::Idle,
+                    mac_generation: 0,
+                }
+            })
+            .collect();
+
+        assert!(KeyStore::from_snapshots(snapshots).is_none());
     }
 }

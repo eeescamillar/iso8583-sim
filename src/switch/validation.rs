@@ -45,6 +45,8 @@ pub(crate) enum Rejection {
     MissingAdministrativeField(u8),
     /// La secuencia de cambio de llaves no permite este mensaje.
     KeySequence,
+    /// El almacén de estado alcanzó el máximo de terminales permitidas.
+    KeyStoreFull,
     /// La compra no lleva el MAC que exige el perfil.
     MissingMac,
     /// El MAC no cubre el mensaje o no tiene el formato esperado.
@@ -331,6 +333,7 @@ fn admin_rejection(error: AdministrativeError) -> Rejection {
             Rejection::MissingAdministrativeField(field)
         }
         AdministrativeError::Key(KeyManagementError::Sequence) => Rejection::KeySequence,
+        AdministrativeError::Key(KeyManagementError::StoreFull) => Rejection::KeyStoreFull,
     }
 }
 
@@ -341,10 +344,11 @@ fn parse_amount(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MacKeyManagementPolicy, Rejection, authenticate, check_with_state,
+        MacKeyManagementPolicy, Rejection, admin_rejection, authenticate, check_with_state,
         check_with_state_and_policy, decide, parse_amount,
     };
     use crate::switch::KeyStore;
+    use crate::switch::administrative::{AdministrativeError, key_management::KeyManagementError};
     use crate::{
         FieldSpec, Kind, Length, MacField, Message, Profile, SimulatedHsm, TestKey, TestKeyStore,
     };
@@ -856,5 +860,13 @@ mod tests {
         assert_eq!(parse_amount("000000010000"), Some(10_000));
         assert_eq!(parse_amount("12X"), None);
         assert_eq!(parse_amount(""), None);
+    }
+
+    #[test]
+    fn store_full_maps_to_key_store_full_rejection() {
+        assert_eq!(
+            admin_rejection(AdministrativeError::Key(KeyManagementError::StoreFull)),
+            Rejection::KeyStoreFull
+        );
     }
 }

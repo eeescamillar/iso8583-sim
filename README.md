@@ -450,6 +450,10 @@ proteger transacciones reales.
   `0810`: si se pierde esa respuesta, el switch puede conservar la generación
   nueva mientras el terminal todavía usa la anterior; el simulador no implementa
   recuperación de esa transición.
+- El almacén de llaves acepta hasta 1.024 terminales (`MAX_TERMINALS`). Las
+  existentes siguen operando cuando el cupo está lleno, pero crear una nueva
+  partición falla con un error explícito y el archivo de estado se rechaza al
+  arrancar si excede el límite.
 
 ## Licencia
 
