@@ -11,8 +11,10 @@
 //! sólo en el binario `switch` (feature `logging`), no en la biblioteca.
 
 mod codec;
+pub mod domain;
 mod error;
 mod field;
+pub mod infrastructure;
 mod message;
 pub mod security;
 mod transport;
