@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use crate::Message;
-use tracing::error;
-
 use super::super::administrative::key_management::KeyStore;
 use super::super::authorization::{AuthorizationError, Authorizer};
 use super::super::validation::MacKeyManagementPolicy;
 use super::super::{ReplayGuard, persistence, validation};
+use super::config::ServerConfig;
+use crate::Message;
+use tracing::error;
 
 /// Estado compartido por todos los workers: llaves administrativas, registro
 /// de operaciones vistas y, si se pidió, el archivo donde persistir las llaves.
@@ -31,6 +31,26 @@ pub(super) struct SwitchState {
 }
 
 impl SwitchState {
+    /// Crea un estado a partir de la configuración del servidor.
+    ///
+    /// Si `config.state_file` es `Some`, carga el estado administrativo de esa
+    /// ruta; de lo contrario arranca con un [`KeyStore`] vacío. Los límites de
+    /// replay se toman de `config.replay`.
+    pub(super) fn new(config: &ServerConfig) -> io::Result<Self> {
+        match &config.state_file {
+            Some(path) => {
+                Self::with_state_file_and_policy(path.clone(), config.mac_key_management_policy)
+            }
+            None => Ok(Self::with_policy(config.mac_key_management_policy)),
+        }
+        .map(|mut state| {
+            // Los límites de replay se inyectan tras la construcción.
+            state.replay = ReplayGuard::with_limits(config.replay);
+            state
+        })
+    }
+
+    /// Crea un estado con la política MAC indicada y sin persistencia.
     pub(super) fn with_policy(policy: MacKeyManagementPolicy) -> Self {
         Self {
             authorizer: Authorizer::new(policy),

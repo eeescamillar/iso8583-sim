@@ -44,7 +44,8 @@ fn worker_loop(
                     break;
                 }
 
-                if let Err(error) = handle(stream, &state, config) {
+                let worker_config = config.clone();
+                if let Err(error) = handle(stream, &state, worker_config) {
                     warn!("error al atender la conexión: {error}");
                 }
             }
@@ -95,10 +96,11 @@ pub(super) fn serve_with_stop(
     for index in 0..config.workers {
         let receiver = Arc::clone(&receiver);
         let worker_state = Arc::clone(&state);
+        let worker_config = config.clone();
         handles.push(
             thread::Builder::new()
                 .name(format!("switch-worker-{index}"))
-                .spawn(move || worker_loop(receiver, worker_state, config))?,
+                .spawn(move || worker_loop(receiver, worker_state, worker_config))?,
         );
     }
 

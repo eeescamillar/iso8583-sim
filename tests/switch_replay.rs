@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::switch::Server;
+use iso8583_sim::switch::{Server, ServerConfig};
 use iso8583_sim::{MacField, Message, SimulatedHsm, TestKey, TestKeyStore};
 
 const INBOUND_SLOT: &str = "0102";
@@ -17,7 +17,14 @@ const INBOUND_SLOT: &str = "0102";
 fn start(workers: usize) -> (Server, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, workers).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     (server, addr)
 }

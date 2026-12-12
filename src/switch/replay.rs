@@ -35,13 +35,42 @@ use super::fingerprint::Fingerprint;
 pub(crate) const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Máximo de operaciones vivas que se recuerdan por terminal.
-pub(crate) const MAX_ENTRIES_PER_TERMINAL: usize = 10_000;
+pub(crate) const DEFAULT_MAX_ENTRIES_PER_TERMINAL: usize = 10_000;
 
 /// Máximo de operaciones vivas que se recuerdan en total.
-pub(crate) const MAX_ENTRIES: usize = 100_000;
+pub(crate) const DEFAULT_MAX_ENTRIES: usize = 100_000;
 
 /// Máximo de terminales con alguna operación recordada.
-pub(crate) const MAX_TERMINALS: usize = 10_000;
+pub(crate) const DEFAULT_MAX_TERMINALS: usize = 10_000;
+
+/// Límites del registro de replay, inyectables por terminal y globales.
+///
+/// Los límites se aplican después de limpiar las entradas expiradas; nunca se
+/// desaloja una entrada viva. Un límite de `0` en cualquier campo rechaza
+/// cualquier operación nueva (salvo duplicados ya conocidos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayLimits {
+    /// Tiempo de vida de una operación desde su primer reclamo.
+    pub ttl: Duration,
+    /// Máximo de operaciones vivas por terminal.
+    pub max_entries_per_terminal: usize,
+    /// Máximo de operaciones vivas en todas las terminales.
+    pub max_entries: usize,
+    /// Máximo de terminales con operaciones vivas.
+    pub max_terminals: usize,
+}
+
+impl ReplayLimits {
+    /// Límites documentados como valores por defecto del switch.
+    pub fn default_limits() -> Self {
+        Self {
+            ttl: DEFAULT_TTL,
+            max_entries_per_terminal: DEFAULT_MAX_ENTRIES_PER_TERMINAL,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_terminals: DEFAULT_MAX_TERMINALS,
+        }
+    }
+}
 
 /// Resultado de intentar reclamar una operación.
 #[derive(Debug, PartialEq, Eq)]
@@ -112,23 +141,24 @@ impl Entry {
 /// llega a producir una respuesta, [`ReplayGuard::release`] libera el reclamo.
 #[derive(Debug)]
 pub(crate) struct ReplayGuard {
-    ttl: Duration,
-    max_entries_per_terminal: usize,
-    max_entries: usize,
-    max_terminals: usize,
+    limits: ReplayLimits,
     total_entries: usize,
     terminals: BTreeMap<TerminalId, BTreeMap<ReplayKey, Entry>>,
 }
 
 impl ReplayGuard {
+    #[allow(dead_code)]
     /// Crea un registro con la retención y los límites documentados.
     pub(crate) fn new() -> Self {
-        Self::with_ttl(DEFAULT_TTL)
+        Self::with_limits(ReplayLimits::default_limits())
     }
 
+    #[allow(dead_code)]
     /// Crea un registro con una retención distinta.
     pub(crate) fn with_ttl(ttl: Duration) -> Self {
-        Self::with_limits(ttl, MAX_ENTRIES_PER_TERMINAL, MAX_ENTRIES, MAX_TERMINALS)
+        let mut limits = ReplayLimits::default_limits();
+        limits.ttl = ttl;
+        Self::with_limits(limits)
     }
 
     /// Crea un registro con retención y límites explícitos.
@@ -136,20 +166,55 @@ impl ReplayGuard {
     /// Los límites se aplican por terminal, al total de entradas y al número de
     /// terminales. Las entradas expiradas se limpian antes de decidir si hay
     /// hueco.
-    pub(crate) fn with_limits(
+    pub(crate) fn with_limits(limits: ReplayLimits) -> Self {
+        Self {
+            limits,
+            total_entries: 0,
+            terminals: BTreeMap::new(),
+        }
+    }
+
+    /// Crea un registro con límites individuales, sin importar `ReplayLimits`.
+    ///
+    /// Es útil para llamar desde módulos que no quieren depender del tipo
+    /// `ReplayLimits` directamente.
+    #[allow(dead_code)]
+    pub(crate) fn with_limits_values(
         ttl: Duration,
         max_entries_per_terminal: usize,
         max_entries: usize,
         max_terminals: usize,
     ) -> Self {
-        Self {
+        Self::with_limits(ReplayLimits {
             ttl,
             max_entries_per_terminal,
             max_entries,
             max_terminals,
-            total_entries: 0,
-            terminals: BTreeMap::new(),
-        }
+        })
+    }
+
+    #[allow(dead_code)]
+    /// Retención de una operación recordada.
+    pub(crate) fn ttl(&self) -> Duration {
+        self.limits.ttl
+    }
+
+    #[allow(dead_code)]
+    /// Máximo de operaciones vivas por terminal.
+    pub(crate) fn max_entries_per_terminal(&self) -> usize {
+        self.limits.max_entries_per_terminal
+    }
+
+    #[allow(dead_code)]
+    /// Máximo de operaciones vivas en todas las terminales.
+    pub(crate) fn max_entries(&self) -> usize {
+        self.limits.max_entries
+    }
+
+    #[allow(dead_code)]
+    /// Máximo de terminales con operaciones vivas.
+    pub(crate) fn max_terminals(&self) -> usize {
+        self.limits.max_terminals
     }
 
     /// Intenta reclamar una operación.
@@ -180,16 +245,16 @@ impl ReplayGuard {
         // Una operación nueva puede necesitar hueco. Si estamos en el límite,
         // una limpieza global libera las expiradas de terminales inactivas.
         let terminal_is_known = self.terminals.contains_key(&key.terminal);
-        let needs_global_purge = self.total_entries >= self.max_entries
-            || (!terminal_is_known && self.terminals.len() >= self.max_terminals);
+        let needs_global_purge = self.total_entries >= self.limits.max_entries
+            || (!terminal_is_known && self.terminals.len() >= self.limits.max_terminals);
         if needs_global_purge {
             self.purge_expired(now);
         }
 
         let terminal_entries = self.terminals.get(&key.terminal).map_or(0, BTreeMap::len);
-        if terminal_entries >= self.max_entries_per_terminal
-            || self.total_entries >= self.max_entries
-            || (self.terminals.len() >= self.max_terminals
+        if terminal_entries >= self.limits.max_entries_per_terminal
+            || self.total_entries >= self.limits.max_entries
+            || (self.terminals.len() >= self.limits.max_terminals
                 && !self.terminals.contains_key(&key.terminal))
         {
             return Some(ReplayDecision::Full);
@@ -263,7 +328,7 @@ impl ReplayGuard {
     /// Limpia las entradas expiradas de una terminal y elimina su partición si
     /// queda vacía.
     fn purge_terminal(&mut self, terminal: &TerminalId, now: Instant) {
-        let ttl = self.ttl;
+        let ttl = self.limits.ttl;
         let (removed, empty) = {
             let Some(entries) = self.terminals.get_mut(terminal) else {
                 return;
@@ -282,7 +347,7 @@ impl ReplayGuard {
     /// Limpia las entradas expiradas de todas las terminales y elimina las
     /// particiones que quedan vacías.
     fn purge_expired(&mut self, now: Instant) {
-        let ttl = self.ttl;
+        let ttl = self.limits.ttl;
         let mut removed = 0;
         self.terminals.retain(|_, entries| {
             let before = entries.len();
@@ -610,7 +675,12 @@ mod tests {
     #[test]
     fn per_terminal_capacity_rejects_new_keys_without_evicting_live_entries() {
         let clock = TestClock::new();
-        let mut guard = ReplayGuard::with_limits(Duration::from_secs(60), 2, 100, 100);
+        let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            ttl: Duration::from_secs(60),
+            max_entries_per_terminal: 2,
+            max_entries: 100,
+            max_terminals: 100,
+        });
         let first = purchase(TERMINAL, "000001", TRANSMISSION);
         let second = purchase(TERMINAL, "000002", TRANSMISSION);
         let third = purchase(TERMINAL, "000003", TRANSMISSION);
@@ -635,7 +705,12 @@ mod tests {
     #[test]
     fn global_capacity_rejects_new_keys_until_expired_entries_are_purged() {
         let clock = TestClock::new();
-        let mut guard = ReplayGuard::with_limits(Duration::from_secs(60), 10, 2, 100);
+        let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            ttl: Duration::from_secs(60),
+            max_entries_per_terminal: 10,
+            max_entries: 2,
+            max_terminals: 100,
+        });
         let first = purchase("TERM0001", "000001", TRANSMISSION);
         let second = purchase("TERM0002", "000002", TRANSMISSION);
         let third = purchase("TERM0003", "000003", TRANSMISSION);
@@ -666,7 +741,12 @@ mod tests {
     #[test]
     fn terminal_capacity_is_enforced_and_expired_partitions_are_removed() {
         let clock = TestClock::new();
-        let mut guard = ReplayGuard::with_limits(Duration::from_secs(60), 10, 100, 2);
+        let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            ttl: Duration::from_secs(60),
+            max_entries_per_terminal: 10,
+            max_entries: 100,
+            max_terminals: 2,
+        });
         let first = purchase("TERM0001", STAN, TRANSMISSION);
         let second = purchase("TERM0002", STAN, TRANSMISSION);
         let third = purchase("TERM0003", STAN, TRANSMISSION);
@@ -748,12 +828,15 @@ mod tests {
     fn default_guard_uses_the_documented_ttl_and_limits() {
         let guard = ReplayGuard::new();
 
-        assert_eq!(guard.ttl, DEFAULT_TTL);
-        assert_eq!(guard.max_entries_per_terminal, MAX_ENTRIES_PER_TERMINAL);
-        assert_eq!(guard.max_entries, MAX_ENTRIES);
-        assert_eq!(guard.max_terminals, MAX_TERMINALS);
-        assert_eq!(MAX_ENTRIES_PER_TERMINAL, 10_000);
-        assert_eq!(MAX_ENTRIES, 100_000);
-        assert_eq!(MAX_TERMINALS, 10_000);
+        assert_eq!(guard.ttl(), DEFAULT_TTL);
+        assert_eq!(
+            guard.max_entries_per_terminal(),
+            DEFAULT_MAX_ENTRIES_PER_TERMINAL
+        );
+        assert_eq!(guard.max_entries(), DEFAULT_MAX_ENTRIES);
+        assert_eq!(guard.max_terminals(), DEFAULT_MAX_TERMINALS);
+        assert_eq!(DEFAULT_MAX_ENTRIES_PER_TERMINAL, 10_000);
+        assert_eq!(DEFAULT_MAX_ENTRIES, 100_000);
+        assert_eq!(DEFAULT_MAX_TERMINALS, 10_000);
     }
 }

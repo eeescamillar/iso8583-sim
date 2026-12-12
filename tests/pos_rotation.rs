@@ -7,7 +7,7 @@
 use std::net::TcpListener;
 use std::process::{Command, Output};
 
-use iso8583_sim::switch::Server;
+use iso8583_sim::switch::{Server, ServerConfig};
 
 fn run_pos(addr: &str, rotate: bool, slot: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pos"));
@@ -61,7 +61,14 @@ fn assert_rejected(output: &Output) {
 fn pos_rotates_and_buys_with_the_new_key() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 2).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     let rotated = run_pos(&addr.to_string(), true, None);
     assert_approved(&rotated);
@@ -78,7 +85,14 @@ fn pos_rotates_and_buys_with_the_new_key() {
 fn pos_rotates_only_outbound() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 2).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     // La compra posterior usa outbound SIMKEY02 y verifica la respuesta con
     // inbound SIMKEY01.
@@ -96,7 +110,14 @@ fn pos_rotates_only_outbound() {
 fn pos_rotates_only_inbound() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 2).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     // La compra sigue firmándose con outbound SIMKEY01, pero la respuesta se
     // verifica con inbound SIMKEY02.

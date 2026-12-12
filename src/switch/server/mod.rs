@@ -39,29 +39,27 @@ fn wake_addr_for(local: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Atiende conexiones para siempre con [`DEFAULT_WORKERS`] hilos.
-///
-/// # Errors
-///
-/// Devuelve error si no se puede arrancar el pool (por ejemplo, con `0`
-/// workers) o si un worker paniquea.
-pub fn serve(listener: TcpListener) -> io::Result<()> {
-    serve_with_config(listener, ServerConfig::default())
-}
-
 /// Atiende conexiones con la configuración indicada.
 ///
 /// # Errors
 ///
 /// Propaga los errores de [`ServerConfig::validate`], de creación o unión de
 /// hilos y de un worker que paniquee.
-pub fn serve_with_config(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
-    serve_with_stop(
-        listener,
-        config,
-        Arc::new(AtomicBool::new(false)),
-        SwitchState::with_policy(config.mac_key_management_policy),
-    )
+pub fn serve(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
+    let state = SwitchState::new(&config)?;
+    serve_with_stop(listener, config, Arc::new(AtomicBool::new(false)), state)
+}
+
+/// Atiende conexiones para siempre con [`DEFAULT_WORKERS`] hilos y la
+/// configuración por defecto.
+///
+/// # Errors
+///
+/// Devuelve error si no se puede arrancar el pool (por ejemplo, con `0`
+/// workers) o si un worker paniquea.
+#[deprecated(note = "usa `serve(listener, ServerConfig::default())`")]
+pub fn serve_with_default_config(listener: TcpListener) -> io::Result<()> {
+    serve(listener, ServerConfig::default())
 }
 
 /// Atiende conexiones con un pool fijo de `workers` hilos.
@@ -76,8 +74,9 @@ pub fn serve_with_config(listener: TcpListener, config: ServerConfig) -> io::Res
 /// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0`, propaga los
 /// errores al crear o unir los hilos y devuelve un error si algún worker
 /// paniquea.
+#[deprecated(note = "usa `serve(listener, ServerConfig { workers, ..ServerConfig::default() })`")]
 pub fn serve_with_workers(listener: TcpListener, workers: usize) -> io::Result<()> {
-    serve_with_config(
+    serve(
         listener,
         ServerConfig {
             workers,
@@ -95,9 +94,18 @@ pub fn serve_with_workers(listener: TcpListener, workers: usize) -> io::Result<(
 /// # Errors
 ///
 /// Propaga los errores de lectura/escritura del archivo de estado, además de
-/// los de [`serve_with_config`].
+/// los de [`serve`].
+#[deprecated(
+    note = "usa `serve(listener, ServerConfig { state_file: Some(path), ..ServerConfig::default() })`"
+)]
 pub fn serve_with_state_file(listener: TcpListener, path: impl AsRef<Path>) -> io::Result<()> {
-    serve_with_config_and_state_file(listener, ServerConfig::default(), path)
+    serve(
+        listener,
+        ServerConfig {
+            state_file: Some(path.as_ref().to_path_buf()),
+            ..ServerConfig::default()
+        },
+    )
 }
 
 /// Como [`serve_with_state_file`], con configuración explícita.
@@ -105,27 +113,24 @@ pub fn serve_with_state_file(listener: TcpListener, path: impl AsRef<Path>) -> i
 /// # Errors
 ///
 /// Las mismas que [`serve_with_state_file`].
+#[deprecated(note = "usa `serve(listener, config)` donde `config.state_file` apunte a `path`")]
 pub fn serve_with_config_and_state_file(
     listener: TcpListener,
-    config: ServerConfig,
+    mut config: ServerConfig,
     path: impl AsRef<Path>,
 ) -> io::Result<()> {
-    config.validate()?;
-    let state = SwitchState::with_state_file_and_policy(
-        path.as_ref().to_path_buf(),
-        config.mac_key_management_policy,
-    )?;
-    serve_with_stop(listener, config, Arc::new(AtomicBool::new(false)), state)
+    config.state_file = Some(path.as_ref().to_path_buf());
+    serve(listener, config)
 }
 
 /// Servidor en segundo plano con parada ordenada.
 ///
 /// ```
 /// use std::net::TcpListener;
-/// use iso8583_sim::switch::Server;
+/// use iso8583_sim::switch::{Server, ServerConfig};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-/// let server = Server::spawn(listener, 2).unwrap();
+/// let server = Server::spawn(listener, ServerConfig::default()).unwrap();
 /// server.shutdown().unwrap();
 /// ```
 pub struct Server {
@@ -141,14 +146,10 @@ impl Server {
     ///
     /// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0`, y propaga
     /// los errores de `local_addr` o de creación del hilo.
-    pub fn spawn(listener: TcpListener, workers: usize) -> io::Result<Self> {
-        Self::spawn_with_config(
-            listener,
-            ServerConfig {
-                workers,
-                ..ServerConfig::default()
-            },
-        )
+    pub fn spawn(listener: TcpListener, config: ServerConfig) -> io::Result<Self> {
+        config.validate()?;
+        let state = SwitchState::new(&config)?;
+        Self::spawn_inner(listener, config, state)
     }
 
     /// Como [`Server::spawn`], con configuración explícita.
@@ -156,13 +157,9 @@ impl Server {
     /// # Errors
     ///
     /// Las mismas que [`Server::spawn`], más las de [`ServerConfig::validate`].
+    #[deprecated(note = "usa `Server::spawn(listener, config)` directamente")]
     pub fn spawn_with_config(listener: TcpListener, config: ServerConfig) -> io::Result<Self> {
-        config.validate()?;
-        Self::spawn_inner(
-            listener,
-            config,
-            SwitchState::with_policy(config.mac_key_management_policy),
-        )
+        Self::spawn(listener, config)
     }
 
     /// Como [`Server::spawn`], pero carga el estado administrativo de `path` y
@@ -176,18 +173,21 @@ impl Server {
     ///
     /// Las mismas que [`Server::spawn`], más los errores al leer el archivo de
     /// estado.
+    #[deprecated(
+        note = "usa `Server::spawn(listener, ServerConfig { state_file: Some(path), ..ServerConfig::default() })`"
+    )]
     pub fn spawn_with_state_file(
         listener: TcpListener,
         workers: usize,
         path: impl AsRef<Path>,
     ) -> io::Result<Self> {
-        Self::spawn_with_config_and_state_file(
+        Self::spawn(
             listener,
             ServerConfig {
                 workers,
+                state_file: Some(path.as_ref().to_path_buf()),
                 ..ServerConfig::default()
             },
-            path,
         )
     }
 
@@ -197,17 +197,16 @@ impl Server {
     ///
     /// Las mismas que [`Server::spawn_with_state_file`], más las de
     /// [`ServerConfig::validate`].
+    #[deprecated(
+        note = "usa `Server::spawn(listener, config)` donde `config.state_file` apunte a `path`"
+    )]
     pub fn spawn_with_config_and_state_file(
         listener: TcpListener,
-        config: ServerConfig,
+        mut config: ServerConfig,
         path: impl AsRef<Path>,
     ) -> io::Result<Self> {
-        config.validate()?;
-        let state = SwitchState::with_state_file_and_policy(
-            path.as_ref().to_path_buf(),
-            config.mac_key_management_policy,
-        )?;
-        Self::spawn_inner(listener, config, state)
+        config.state_file = Some(path.as_ref().to_path_buf());
+        Self::spawn(listener, config)
     }
 
     fn spawn_inner(

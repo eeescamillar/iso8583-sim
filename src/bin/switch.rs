@@ -14,12 +14,13 @@
 use std::error::Error;
 use std::io::{self, ErrorKind};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use iso8583_sim::DEFAULT_ADDR;
 use iso8583_sim::switch::{
     DEFAULT_QUEUE_CAPACITY, DEFAULT_READ_TIMEOUT, DEFAULT_WORKERS, DEFAULT_WRITE_TIMEOUT,
-    MacKeyManagementPolicy, ServerConfig, serve_with_config, serve_with_config_and_state_file,
+    MacKeyManagementPolicy, ReplayLimits, ServerConfig, serve,
 };
 use tracing::info;
 
@@ -41,12 +42,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         queue_capacity = options.config.queue_capacity,
         read_timeout = ?options.config.read_timeout,
         write_timeout = ?options.config.write_timeout,
+        state = ?options.config.state_file,
         "switch escuchando"
     );
-    match options.state {
-        Some(path) => serve_with_config_and_state_file(listener, options.config, path)?,
-        None => serve_with_config(listener, options.config)?,
-    }
+    serve(listener, options.config)?;
     Ok(())
 }
 
@@ -54,6 +53,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[derive(Debug)]
 struct SwitchOptions {
     addr: String,
+    #[allow(dead_code)]
     state: Option<String>,
     config: ServerConfig,
 }
@@ -81,6 +81,8 @@ fn options_from_args(args: &[String]) -> io::Result<SwitchOptions> {
         read_timeout: Duration::from_millis(read_timeout_ms),
         write_timeout: Duration::from_millis(write_timeout_ms),
         mac_key_management_policy,
+        state_file: state.as_ref().map(PathBuf::from),
+        replay: ReplayLimits::default_limits(),
     };
     config.validate()?;
 

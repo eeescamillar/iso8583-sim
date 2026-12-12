@@ -1,8 +1,10 @@
 //! Configuración del servidor TCP.
 
 use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use super::super::replay::ReplayLimits;
 use super::super::validation::MacKeyManagementPolicy;
 
 /// Hilos que atienden conexiones cuando no se indica otra cosa.
@@ -26,7 +28,7 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Los valores por defecto reproducen el comportamiento histórico del switch.
 /// `Server::spawn` y `serve` los usan; las variantes `*_with_config` permiten
 /// fijar timeouts, cola y política MAC sin romper la API existente.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Hilos que atienden conexiones.
     pub workers: usize,
@@ -38,6 +40,11 @@ pub struct ServerConfig {
     pub write_timeout: Duration,
     /// Política MAC de la secuencia administrativa `161`–`164`.
     pub mac_key_management_policy: MacKeyManagementPolicy,
+    /// Ruta del archivo de estado administrativo. Si es `None`, no se persiste
+    /// nada en disco.
+    pub state_file: Option<PathBuf>,
+    /// Límites del registro de replay (anti-reenvío en memoria).
+    pub replay: ReplayLimits,
 }
 
 impl Default for ServerConfig {
@@ -48,6 +55,8 @@ impl Default for ServerConfig {
             read_timeout: DEFAULT_READ_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             mac_key_management_policy: MacKeyManagementPolicy::Optional,
+            state_file: None,
+            replay: ReplayLimits::default_limits(),
         }
     }
 }
@@ -131,5 +140,24 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn default_replay_limits_are_documentados() {
+        let config = ServerConfig::default();
+        assert_eq!(config.replay.ttl, ReplayLimits::default_limits().ttl);
+        assert_eq!(
+            config.replay.max_entries_per_terminal,
+            ReplayLimits::default_limits().max_entries_per_terminal
+        );
+        assert_eq!(
+            config.replay.max_entries,
+            ReplayLimits::default_limits().max_entries
+        );
+        assert_eq!(
+            config.replay.max_terminals,
+            ReplayLimits::default_limits().max_terminals
+        );
+        assert_eq!(config.state_file, None);
     }
 }

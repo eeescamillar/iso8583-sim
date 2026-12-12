@@ -1094,7 +1094,7 @@ mod tests {
     #[test]
     fn a_full_replay_registry_rejects_new_operations() {
         let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::with_limits(Duration::from_secs(60), 0, 1, 1);
+        let mut replay = ReplayGuard::with_limits_values(Duration::from_secs(60), 0, 1, 1);
         let now = Instant::now();
 
         let request = signed(purchase("000000010000", "000000"));

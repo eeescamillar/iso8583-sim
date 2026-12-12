@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use std::net::{TcpListener, TcpStream};
 
 use iso8583_sim::framing::{read_frame, write_frame};
@@ -40,7 +42,14 @@ fn verify_with(key: TestKey, response: &Message) -> bool {
 fn send(request: &Message) -> Option<Message> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 2).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     let mut stream = TcpStream::connect(addr).unwrap();
     write_frame(&mut stream, &request.encode().unwrap()).unwrap();
@@ -158,7 +167,14 @@ fn key_message_for_slot(slot: &str, code: &str, with_120: bool, with_123: bool) 
 fn key_rotation_sequence_over_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 2).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
     let mut stream = TcpStream::connect(addr).unwrap();
 
     for (code, with_120, with_123) in [
@@ -187,7 +203,14 @@ fn key_rotation_sequence_over_tcp() {
 fn retried_164_after_completion_is_signed_with_the_old_key_over_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 2).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
     let mut stream = TcpStream::connect(addr).unwrap();
     let old = TestKey::synthetic();
     let new = TestKey::synthetic_rotated();

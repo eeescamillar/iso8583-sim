@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::switch::Server;
+use iso8583_sim::switch::{Server, ServerConfig};
 use iso8583_sim::{MacField, Message, SimulatedHsm};
 
 fn purchase(amount: &str, stan: &str) -> Message {
@@ -28,7 +28,13 @@ fn purchase(amount: &str, stan: &str) -> Message {
 fn spawn_rejects_zero_workers() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 
-    let error = match Server::spawn(listener, 0) {
+    let error = match Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 0,
+            ..ServerConfig::default()
+        },
+    ) {
         Ok(_) => panic!("0 workers debería fallar"),
         Err(error) => error,
     };
@@ -38,7 +44,14 @@ fn spawn_rejects_zero_workers() {
 #[test]
 fn shutdown_returns_without_clients() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server = Server::spawn(listener, 1).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 1,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     server.shutdown().unwrap();
 }
@@ -48,7 +61,14 @@ fn shutdown_wakes_a_wildcard_listener_through_loopback() {
     // Un listener en 0.0.0.0 no se puede despertar conectando a 0.0.0.0;
     // el servidor debe usar la loopback conservando el puerto.
     let listener = TcpListener::bind("0.0.0.0:0").unwrap();
-    let server = Server::spawn(listener, 1).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 1,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     server.shutdown().unwrap();
 }
@@ -57,7 +77,14 @@ fn shutdown_wakes_a_wildcard_listener_through_loopback() {
 fn shutdown_waits_for_a_client_that_already_finished() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 2).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
@@ -83,7 +110,14 @@ fn shutdown_waits_for_a_client_that_already_finished() {
 fn shutdown_waits_for_an_idle_connection_until_it_closes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 1).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 1,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
@@ -126,7 +160,14 @@ fn shutdown_waits_for_an_idle_connection_until_it_closes() {
 fn dropping_the_server_stops_it() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn(listener, 1).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 1,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     // Una conexión que se cierra de inmediato deja al worker libre.
     drop(TcpStream::connect(addr).unwrap());
@@ -136,7 +177,14 @@ fn dropping_the_server_stops_it() {
 #[test]
 fn shutdown_then_drop_does_not_join_twice() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server = Server::spawn(listener, 1).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 1,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
 
     // `shutdown` consume el servidor; su Drop posterior ya no tiene hilo que unir.
     server.shutdown().unwrap();

@@ -1,5 +1,7 @@
 //! Persistencia del estado administrativo entre ejecuciones del switch.
 
+#![allow(deprecated)]
+
 use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
