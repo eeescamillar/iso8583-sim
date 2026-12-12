@@ -451,6 +451,16 @@ mod tests {
     }
 
     #[test]
+    fn disabled_admin_policy_still_requires_a_purchase_mac() {
+        let request = purchase("000000010000", "000000");
+
+        assert_eq!(
+            authenticate(&request, &KeyStore::new(), MacKeyManagementPolicy::Disabled),
+            Err(Rejection::MissingMac)
+        );
+    }
+
+    #[test]
     fn forbidden_mac_is_rejected_during_authentication() {
         let mut request = Message::new("0800").unwrap();
         request.set_field(70, "001").unwrap();

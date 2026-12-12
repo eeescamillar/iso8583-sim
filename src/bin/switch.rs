@@ -7,8 +7,9 @@
 //! `--state <ruta>` persiste el estado de las rotaciones `161`–`164` entre
 //! ejecuciones. Sin `--state` el switch no escribe nada en disco.
 //! `--workers`, `--queue-capacity`, `--read-timeout-ms` y
-//! `--write-timeout-ms` ajustan el pool y los timeouts; `--help` muestra todas
-//! las opciones.
+//! `--write-timeout-ms` ajustan el pool y los timeouts; `--admin-mac-policy`
+//! elige la política MAC de `161`–`164` (`optional`, `required` o `disabled`).
+//! `--help` muestra todas las opciones.
 
 use std::error::Error;
 use std::io::{self, ErrorKind};
@@ -18,7 +19,7 @@ use std::time::Duration;
 use iso8583_sim::DEFAULT_ADDR;
 use iso8583_sim::switch::{
     DEFAULT_QUEUE_CAPACITY, DEFAULT_READ_TIMEOUT, DEFAULT_WORKERS, DEFAULT_WRITE_TIMEOUT,
-    ServerConfig, serve_with_config, serve_with_config_and_state_file,
+    MacKeyManagementPolicy, ServerConfig, serve_with_config, serve_with_config_and_state_file,
 };
 use tracing::info;
 
@@ -72,13 +73,14 @@ fn options_from_args(args: &[String]) -> io::Result<SwitchOptions> {
         parse_u64(args, "--read-timeout-ms")?.unwrap_or(defaults.read_timeout.as_millis() as u64);
     let write_timeout_ms =
         parse_u64(args, "--write-timeout-ms")?.unwrap_or(defaults.write_timeout.as_millis() as u64);
+    let mac_key_management_policy = mac_policy(args)?.unwrap_or(defaults.mac_key_management_policy);
 
     let config = ServerConfig {
         workers,
         queue_capacity,
         read_timeout: Duration::from_millis(read_timeout_ms),
         write_timeout: Duration::from_millis(write_timeout_ms),
-        ..defaults
+        mac_key_management_policy,
     };
     config.validate()?;
 
@@ -98,7 +100,7 @@ fn validate_known_args(args: &[String]) -> io::Result<()> {
     while let Some(arg) = args.get(index) {
         match arg.as_str() {
             "--addr" | "--state" | "--workers" | "--queue-capacity" | "--read-timeout-ms"
-            | "--write-timeout-ms" => {
+            | "--write-timeout-ms" | "--admin-mac-policy" => {
                 args.get(index + 1)
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
                     .ok_or_else(|| invalid_input(format!("falta un valor para {arg}")))?;
@@ -143,6 +145,39 @@ fn parse_u64(args: &[String], name: &str) -> io::Result<Option<u64>> {
         .map_err(|_| invalid_value(name, value))
 }
 
+/// Interpreta la política MAC de la secuencia administrativa `161`–`164`.
+fn mac_policy(args: &[String]) -> io::Result<Option<MacKeyManagementPolicy>> {
+    let Some(value) = single_option_value(args, "--admin-mac-policy")? else {
+        return Ok(None);
+    };
+    match value {
+        "optional" => Ok(Some(MacKeyManagementPolicy::Optional)),
+        "required" => Ok(Some(MacKeyManagementPolicy::Required)),
+        "disabled" => Ok(Some(MacKeyManagementPolicy::Disabled)),
+        _ => Err(invalid_value("--admin-mac-policy", value)),
+    }
+}
+
+/// Como [`option_value`], pero rechaza que la opción aparezca más de una vez.
+fn single_option_value<'a>(args: &'a [String], name: &str) -> io::Result<Option<&'a str>> {
+    let mut matches = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| arg.as_str() == name)
+        .map(|(index, _)| index);
+    let Some(index) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(invalid_input(format!("opción repetida: {name}")));
+    }
+    let value = args
+        .get(index + 1)
+        .filter(|value| !value.is_empty() && !value.starts_with("--"))
+        .ok_or_else(|| invalid_input(format!("falta un valor para {name}")))?;
+    Ok(Some(value))
+}
+
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
 }
@@ -170,10 +205,12 @@ Opciones:
   --queue-capacity <n>       Conexiones en cola (por defecto {queue})
   --read-timeout-ms <ms>     Timeout de lectura en milisegundos (por defecto {read_ms})
   --write-timeout-ms <ms>    Timeout de escritura en milisegundos (por defecto {write_ms})
+  --admin-mac-policy <p>     MAC de 161-164: optional, required o disabled
+                             (por defecto optional)
   -h, --help                 Muestra esta ayuda
 
-La política MAC administrativa de 161-164 no se configura por CLI: se usa el
-valor por defecto de ServerConfig. Sin --state el switch no escribe en disco.
+La política MAC administrativa sólo afecta a 161-164; las compras 0200 siguen
+exigiendo MAC. Sin --state el switch no escribe en disco.
 Este simulador usa datos sintéticos y no sirve para transacciones reales.
 ",
         addr = DEFAULT_ADDR,
@@ -221,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn overrides_pool_and_timeouts_without_touching_mac_policy() {
+    fn overrides_pool_and_timeouts_leaving_the_default_mac_policy() {
         let args = [
             "--workers",
             "2",
@@ -304,6 +341,44 @@ mod tests {
     }
 
     #[test]
+    fn accepts_each_documented_mac_policy() {
+        for (value, expected) in [
+            ("optional", MacKeyManagementPolicy::Optional),
+            ("required", MacKeyManagementPolicy::Required),
+            ("disabled", MacKeyManagementPolicy::Disabled),
+        ] {
+            let args = ["--admin-mac-policy", value].map(String::from);
+            let options = options_from_args(&args).unwrap();
+
+            assert_eq!(options.config.mac_key_management_policy, expected);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_missing_or_repeated_mac_policy() {
+        let invalid = ["--admin-mac-policy", "sometimes"].map(String::from);
+        let error = options_from_args(&invalid).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("--admin-mac-policy"));
+
+        let missing = ["--admin-mac-policy"].map(String::from);
+        let error = options_from_args(&missing).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("--admin-mac-policy"));
+
+        let repeated = [
+            "--admin-mac-policy",
+            "optional",
+            "--admin-mac-policy",
+            "required",
+        ]
+        .map(String::from);
+        let error = options_from_args(&repeated).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("repetida"));
+    }
+
+    #[test]
     fn help_documents_flags_and_mac_policy_scope() {
         let help = help_text();
 
@@ -312,12 +387,16 @@ mod tests {
             "--queue-capacity",
             "--read-timeout-ms",
             "--write-timeout-ms",
+            "--admin-mac-policy",
             "--help",
         ] {
             assert!(help.contains(flag), "falta {flag}");
         }
-        assert!(help.contains("política MAC"));
-        assert!(help.contains("no se configura por CLI"));
+        assert!(help.contains("optional"));
+        assert!(help.contains("required"));
+        assert!(help.contains("disabled"));
+        assert!(help.contains("sólo afecta a 161-164"));
+        assert!(help.contains("0200 siguen"));
     }
 
     #[test]

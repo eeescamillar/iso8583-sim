@@ -15,7 +15,8 @@ producción; está pensado para aprender y para probar integraciones con datos
   X9.9 (64 bits), con verificación por recálculo.
 - Switch TCP con framing `[u16 big-endian][mensaje]`, pool de workers y cola
   acotada (`DEFAULT_QUEUE_CAPACITY = 16`), configurables con `--workers`,
-  `--queue-capacity`, `--read-timeout-ms` y `--write-timeout-ms`.
+  `--queue-capacity`, `--read-timeout-ms`, `--write-timeout-ms` y
+  `--admin-mac-policy`.
 - `Server::spawn` arranca el switch en segundo plano y `shutdown` lo para de
   forma ordenada. `Server::spawn_with_state_file` y `switch --state <ruta>`
   persisten la fase y la generación de las ranuras entre ejecuciones.
@@ -72,9 +73,17 @@ cargo run --quiet --bin switch -- \
   --read-timeout-ms 5000 --write-timeout-ms 5000
 ```
 
-`--help` muestra todas las opciones e indica que la política MAC administrativa
-de `161`–`164` no se configura por CLI: se conserva el valor por defecto de
-`ServerConfig`. Una opción desconocida, un valor ausente o un argumento
+`--help` muestra todas las opciones. La política MAC administrativa de
+`161`–`164` se elige con `--admin-mac-policy`:
+
+```sh
+cargo run --quiet --bin switch -- --admin-mac-policy required
+```
+
+Los valores son `optional` (por defecto: verifica el MAC sólo si viene),
+`required` (exige un MAC válido) y `disabled` (no exige ni verifica MAC). La
+política sólo afecta a `161`–`164`; las compras `0200` siguen exigiendo MAC. Un
+valor inválido, ausente o repetido, una opción desconocida o un argumento
 posicional producen un error antes de abrir el listener.
 
 Un timeout de lectura menor reduce la espera de apagado ante una conexión
