@@ -25,6 +25,20 @@ pub(crate) fn max_length(spec: FieldSpec) -> usize {
     }
 }
 
+/// Indica si un carácter es válido para el tipo de campo.
+///
+/// La lógica es positiva: devuelve `true` cuando el carácter encaja, lo que
+/// permite escribir `first_invalid_character` sin booleanos negados.
+fn is_valid_character(character: char, kind: Kind, allow_padding_space: bool) -> bool {
+    match kind {
+        Kind::N => character.is_ascii_digit(),
+        Kind::AN => character.is_ascii_alphanumeric() || (allow_padding_space && character == ' '),
+        Kind::ANS => character.is_ascii_graphic() || character == ' ',
+        Kind::Z => character.is_ascii_digit() || character == '=' || character == 'D',
+        Kind::Hex => character.is_ascii_hexdigit(),
+    }
+}
+
 /// Primer carácter que no encaja con el tipo del campo.
 ///
 /// `allow_padding_space` distingue los caminos: el usuario no puede enviar
@@ -35,15 +49,9 @@ pub(crate) fn first_invalid_character(
     value: &str,
     allow_padding_space: bool,
 ) -> Option<char> {
-    value.chars().find(|character| match spec.kind() {
-        Kind::N => !character.is_ascii_digit(),
-        Kind::AN => {
-            !character.is_ascii_alphanumeric() && !(allow_padding_space && *character == ' ')
-        }
-        Kind::ANS => !character.is_ascii_graphic() && *character != ' ',
-        Kind::Z => !character.is_ascii_digit() && *character != '=' && *character != 'D',
-        Kind::Hex => !character.is_ascii_hexdigit(),
-    })
+    value
+        .chars()
+        .find(|character| !is_valid_character(*character, spec.kind(), allow_padding_space))
 }
 
 /// Valida la entrada del usuario: vacío primero, luego caracteres y longitud.
@@ -70,4 +78,90 @@ pub(crate) fn validate_field(field: u8, spec: FieldSpec, value: &str) -> Result<
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec_for(kind: Kind) -> FieldSpec {
+        FieldSpec::new(kind, Length::Fixed(16))
+    }
+
+    #[test]
+    fn first_invalid_character_covers_all_kinds() {
+        // N: solo dígitos son válidos.
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::N), "1234567890", false),
+            None
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::N), "12A456", false).unwrap(),
+            'A'
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::N), "12 456", false).unwrap(),
+            ' '
+        );
+
+        // AN: alfanuméricos sin espacios (sin padding).
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::AN), "ABC123", false),
+            None
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::AN), "ABC 123", false).unwrap(),
+            ' '
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::AN), "ABC\t123", false).unwrap(),
+            '\t'
+        );
+
+        // AN con padding (wire): los espacios son válidos.
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::AN), "ABC 123", true),
+            None
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::AN), "ABC\t123", true).unwrap(),
+            '\t'
+        );
+
+        // ANS: gráficos y espacio, sin tabuladores.
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::ANS), "ABC 123", false),
+            None
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::ANS), "ABC\t123", false).unwrap(),
+            '\t'
+        );
+
+        // Z: dígitos, '=' y 'D'.
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::Z), "123=D45", false),
+            None
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::Z), "12A45", false).unwrap(),
+            'A'
+        );
+
+        // Hex: dígitos hexadecimales.
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::Hex), "0123456789ABCDEF", false),
+            None
+        );
+        assert_eq!(
+            first_invalid_character(spec_for(Kind::Hex), "012G456", false).unwrap(),
+            'G'
+        );
+    }
+
+    #[test]
+    fn first_invalid_character_returns_the_first_bad_character() {
+        let spec = spec_for(Kind::N);
+        assert_eq!(first_invalid_character(spec, "12A3B4", false).unwrap(), 'A');
+    }
 }

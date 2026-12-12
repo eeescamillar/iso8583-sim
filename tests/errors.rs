@@ -89,6 +89,26 @@ fn rejects_invalid_characters_per_field_kind() {
             ..
         })
     ));
+
+    // Z: dígitos, '=' y 'D', pero no letras
+    assert!(matches!(
+        msg.set_field(35, "B123456"),
+        Err(MessageError::InvalidCharacter {
+            field: 35,
+            character: 'B',
+            ..
+        })
+    ));
+
+    // Hex: dígitos hexadecimales, pero no letras fuera del rango
+    assert!(matches!(
+        msg.set_field(64, "0123456789ABCG"),
+        Err(MessageError::InvalidCharacter {
+            field: 64,
+            character: 'G',
+            ..
+        })
+    ));
 }
 
 #[test]
