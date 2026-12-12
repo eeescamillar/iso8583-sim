@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::domain::{Bin, BinPrefix, NewBin};
+use crate::domain::{Bin, BinPrefix, NewBin, Pan};
 use crate::infrastructure::database::{Database, DatabaseError};
 
 /// Inserta un BIN y devuelve la fila creada.
@@ -69,6 +69,9 @@ pub fn find_by_prefix(db: &Database, prefix: &BinPrefix) -> Result<Option<Bin>, 
 /// Busca el BIN cuyo prefijo sea el más largo que coincida con el inicio del
 /// `pan`.
 ///
+/// El `pan` ya debe estar validado como [`Pan`]; esta función no repite la
+/// validación de dominio, solo lo usa como clave de búsqueda.
+///
 /// Esto permite resolver un PAN sintético al BIN más específico aunque existan
 /// prefijos más cortos también válidos (por ejemplo, `4` y `400000`).
 ///
@@ -76,7 +79,7 @@ pub fn find_by_prefix(db: &Database, prefix: &BinPrefix) -> Result<Option<Bin>, 
 ///
 /// Devuelve [`DatabaseError`] si falla la consulta o si una fila almacenada no
 /// cumple el dominio.
-pub fn find_by_prefix_longest(db: &Database, pan: &str) -> Result<Option<Bin>, DatabaseError> {
+pub fn find_by_prefix_longest(db: &Database, pan: &Pan) -> Result<Option<Bin>, DatabaseError> {
     let connection = db.connection();
     let row = connection
         .query_row(
@@ -84,7 +87,7 @@ pub fn find_by_prefix_longest(db: &Database, pan: &str) -> Result<Option<Bin>, D
              WHERE ?1 LIKE prefix || '%'
              ORDER BY length(prefix) DESC
              LIMIT 1",
-            params![pan],
+            params![pan.as_str()],
             read_bin,
         )
         .optional()

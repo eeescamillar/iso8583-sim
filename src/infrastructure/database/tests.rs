@@ -607,23 +607,24 @@ fn bin_longest_prefix_resolution() {
     bins::create(&db, NewBin::new("400000", issuer).unwrap()).unwrap();
     bins::create(&db, NewBin::new("4000001", issuer).unwrap()).unwrap();
 
-    let found = bins::find_by_prefix_longest(&db, "4000001234567890")
+    let pan = |s: &str| Pan::new(s).unwrap();
+    let found = bins::find_by_prefix_longest(&db, &pan("4000001234567890"))
         .unwrap()
         .unwrap();
     assert_eq!(found.prefix.as_str(), "4000001");
 
-    let found = bins::find_by_prefix_longest(&db, "4000009999999999")
+    let found = bins::find_by_prefix_longest(&db, &pan("4000009999999999"))
         .unwrap()
         .unwrap();
     assert_eq!(found.prefix.as_str(), "400000");
 
-    let found = bins::find_by_prefix_longest(&db, "4999999999999999")
+    let found = bins::find_by_prefix_longest(&db, &pan("4999999999999999"))
         .unwrap()
         .unwrap();
     assert_eq!(found.prefix.as_str(), "4");
 
     assert!(
-        bins::find_by_prefix_longest(&db, "5999999999999999")
+        bins::find_by_prefix_longest(&db, &pan("5999999999999999"))
             .unwrap()
             .is_none()
     );
@@ -701,4 +702,37 @@ fn sql_checksum_is_deterministic() {
         sql_checksum("CREATE TABLE t (id INTEGER);"),
         sql_checksum("CREATE TABLE t (id TEXT);")
     );
+}
+
+#[test]
+fn migration_mismatch_detects_altered_checksum() {
+    let db = temp_db();
+    // Las migraciones se aplican limpiamente en una base vacía.
+    db.migrate().unwrap();
+
+    // Manipular el checksum almacenado de la versión 1.
+    {
+        let connection = db.connection();
+        let checksum: String = connection
+            .query_row(
+                "SELECT sql_checksum FROM schema_migrations WHERE version = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let flipped = u32::from_str_radix(&checksum, 16).unwrap() ^ 0xffff_ffff;
+        connection
+            .execute(
+                "UPDATE schema_migrations SET sql_checksum = ?1 WHERE version = 1",
+                params![format!("{:08x}", flipped)],
+            )
+            .unwrap();
+    } // se suelta el guard del mutex antes de volver a bloquearlo
+
+    // apply debe detectar el desajuste y devolver MigrationMismatch.
+    let err = db.migrate().unwrap_err();
+    assert!(matches!(
+        err,
+        DatabaseError::MigrationMismatch { version: 1, .. }
+    ));
 }

@@ -5,6 +5,9 @@
 //! checksum del SQL, de modo que aplicar una versión ya registrada verifica
 //! que el archivo no haya sido modificado.
 //! Repetir `apply` no vuelve a ejecutar una versión ya aplicada.
+//! Si la tabla de control ya existía sin la columna `sql_checksum` (formato
+//! previo), se agrega la columna y se completan los checksums de las versiones
+//! ya registradas.
 
 use rusqlite::{Connection, params};
 
@@ -35,6 +38,60 @@ const MIGRATIONS: &[Migration] = &[Migration {
     sql: include_str!("migrations/0001_catalog.sql"),
 }];
 
+/// Devuelve `true` si la tabla `schema_migrations` ya tiene la columna
+/// `sql_checksum`.
+fn has_sql_checksum_column(connection: &mut Connection) -> rusqlite::Result<bool> {
+    let mut statement = connection.prepare("PRAGMA table_info(schema_migrations)")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    Ok(rows
+        .filter_map(Result::ok)
+        .any(|name| name == "sql_checksum"))
+}
+
+/// Asegura que la tabla de control exista y tenga la columna `sql_checksum`.
+///
+/// Si la tabla fue creada en un formato previo sin esa columna, se agrega con
+/// `ALTER TABLE ... ADD COLUMN`.
+fn ensure_schema_migrations_table(connection: &mut Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            sql_checksum TEXT NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );",
+    )?;
+
+    if !has_sql_checksum_column(connection)? {
+        connection.execute_batch("ALTER TABLE schema_migrations ADD COLUMN sql_checksum TEXT;")?;
+    }
+
+    Ok(())
+}
+
+/// Completa los checksums nulos o vacíos de las versiones ya registradas.
+fn backfill_sql_checksums(connection: &mut Connection) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT version FROM schema_migrations WHERE sql_checksum IS NULL OR sql_checksum = ''",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+
+    let pending: Vec<i64> = rows.filter_map(Result::ok).collect();
+    for version in pending {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|m| m.version == version)
+            .expect("la versión debe estar definida en MIGRATIONS");
+        let checksum = format!("{:08x}", sql_checksum(migration.sql));
+        connection.execute(
+            "UPDATE schema_migrations SET sql_checksum = ?1 WHERE version = ?2",
+            params![checksum, version],
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Crea la tabla de control y aplica las versiones pendientes.
 ///
 /// Si una versión ya está registrada, se compara su checksum almacenado con el
@@ -47,16 +104,8 @@ const MIGRATIONS: &[Migration] = &[Migration {
 /// Devuelve un error de base de datos si falla la tabla de control, una
 /// migración o si el checksum de una versión ya aplicada no coincide.
 pub(super) fn apply(connection: &mut Connection) -> Result<(), DatabaseError> {
-    connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                sql_checksum TEXT NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );",
-        )
-        .map_err(DatabaseError::from_sqlite)?;
+    ensure_schema_migrations_table(connection).map_err(DatabaseError::from_sqlite)?;
+    backfill_sql_checksums(connection).map_err(DatabaseError::from_sqlite)?;
 
     let current: i64 = connection
         .query_row(
