@@ -59,6 +59,7 @@ Para conservar las rotaciones entre reinicios, el switch acepta `--state`:
 ```sh
 cargo run --quiet --bin switch -- --state switch-state.txt
 # tras un 161 -> 162 -> 164, la siguiente ejecución carga la generación guardada
+# y también la confirmación pendiente si la respuesta del 164 se perdió
 cargo run --quiet --bin switch -- --state switch-state.txt
 ```
 
@@ -306,10 +307,17 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   exacto del `164` cuya respuesta se perdió devuelve `39 = 00` firmado con la
   llave anterior, o con la nueva si el terminal ya la activó. Una terminal que no
   ha rotado nunca permanece en la generación 0 y no hereda la llave de otra.
-- Con `--state <ruta>` el switch carga el estado al arrancar y lo guarda después
-  de cada `161`–`164`. El archivo es texto versionado y sólo contiene la
-  identidad del terminal, la ranura, la fase y la generación: no guarda material
-  de llave. La escritura usa un temporal, `sync_all`, `rename` y, en Unix, la
+- Con `--state <ruta>` el switch carga el estado al arrancar y lo guarda antes de
+  responder a cada `161`–`164`. El archivo es texto versionado (`v2`) y sólo
+  contiene la identidad del terminal, la ranura, la fase, la generación y una
+  huella FNV-1a de 128 bits de la confirmación pendiente. No guarda material de
+  llave ni los valores en claro de P-120/P-123, aunque todos los campos no MAC
+  participan en la huella. La huella reconoce el reintento; la autenticación
+  sigue siendo el MAC, verificado con la llave anterior. Para que un `164` sea
+  recuperable tras un reinicio, el archivo debe guardarse con éxito después de
+  ese mensaje: el flujo administrativo actual lo hace antes de escribir el
+  `0810`. Un archivo `v1` sin pendientes se acepta y se migra en el siguiente
+  guardado. La escritura usa un temporal, `sync_all`, `rename` y, en Unix, la
   sincronización del directorio padre. Si falla la escritura o el `rename`, el
   avance se revierte en memoria y el cliente recibe un rechazo en vez de una
   rotación que no sobreviviría al reinicio. Si falla la sincronización del
@@ -461,11 +469,14 @@ proteger transacciones reales.
   conserva el estado nuevo con un aviso; un corte de energía en ese caso aún
   puede perder la última rotación. Fuera de Unix no se sincroniza el
   directorio. No es un mecanismo de persistencia de producción y no guarda el
-  registro de replay. Además, el estado del `164` se guarda antes de escribir su
-  `0810`: si se pierde esa respuesta, un reintento exacto se recupera con la
-  llave anterior mientras el proceso siga vivo. El pendiente de acuse vive sólo
-  en memoria: no sobrevive a un reinicio, así que la recuperación no cubre un
-  corte entre la persistencia y la respuesta.
+  registro de replay. El estado del `164` y su confirmación pendiente se guardan
+  antes de escribir el `0810`; si se pierde esa respuesta, un reintento exacto se
+  recupera con la llave anterior incluso tras reiniciar el proceso, siempre que
+  el guardado posterior al `164` haya tenido éxito. El pendiente es sólo el
+  último `164` por terminal y prefijo: un `161` nuevo que solape esas ranuras lo
+  descarta, y no sustituye una deduplicación persistente general. La huella usa
+  FNV-1a de 128 bits: reconoce el mensaje, pero no resiste colisiones
+  deliberadas ni autentica el archivo; la autenticación real es el MAC.
 - El almacén de llaves acepta hasta 1.024 terminales (`MAX_TERMINALS`). Las
   existentes siguen operando cuando el cupo está lleno, pero crear una nueva
   partición falla con un error explícito y el archivo de estado se rechaza al

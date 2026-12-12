@@ -205,8 +205,38 @@ struct TerminalState {
 /// anterior sin avanzar la generación otra vez.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingCompletion {
-    fingerprint: Fingerprint,
+    fingerprint: PendingFingerprint,
     old_generations: BTreeMap<String, u8>,
+}
+
+/// Identidad del mensaje que produjo una confirmación pendiente.
+///
+/// En memoria se conserva la huella exacta. Al cargar desde disco sólo queda el
+/// hash estable y la comparación se hace por digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingFingerprint {
+    Exact(Fingerprint),
+    Digest(u128),
+}
+
+impl PendingFingerprint {
+    fn from_message(message: &Message) -> Self {
+        Self::Exact(Fingerprint::from_message(message))
+    }
+
+    fn matches(&self, message: &Message) -> bool {
+        match self {
+            Self::Exact(fingerprint) => *fingerprint == Fingerprint::from_message(message),
+            Self::Digest(digest) => *digest == Fingerprint::from_message(message).stable_hash(),
+        }
+    }
+
+    fn digest(&self) -> u128 {
+        match self {
+            Self::Exact(fingerprint) => fingerprint.stable_hash(),
+            Self::Digest(digest) => *digest,
+        }
+    }
 }
 
 /// Estado administrativo del switch para el cambio de llaves.
@@ -232,6 +262,15 @@ pub(crate) struct SlotSnapshot {
     pub(crate) slot: String,
     pub(crate) status: KeyRotationStatus,
     pub(crate) mac_generation: u8,
+}
+
+/// Fila serializable de una confirmación `164` pendiente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSnapshot {
+    pub(crate) terminal: String,
+    pub(crate) prefix: String,
+    pub(crate) old_generations: BTreeMap<String, u8>,
+    pub(crate) fingerprint: u128,
 }
 
 impl KeyStore {
@@ -266,13 +305,43 @@ impl KeyStore {
         snapshots
     }
 
-    /// Reconstruye el estado desde filas serializadas.
+    /// Filas serializables de las confirmaciones pendientes.
+    pub(crate) fn pending_snapshots(&self) -> Vec<PendingSnapshot> {
+        let mut snapshots = Vec::new();
+        for (terminal, state) in &self.terminals {
+            for (prefix, pending) in &state.pending {
+                snapshots.push(PendingSnapshot {
+                    terminal: terminal.as_str().to_string(),
+                    prefix: prefix.clone(),
+                    old_generations: pending.old_generations.clone(),
+                    fingerprint: pending.fingerprint.digest(),
+                });
+            }
+        }
+        snapshots
+    }
+
+    /// Reconstruye el estado desde filas serializadas, sin pendientes.
     ///
     /// Devuelve `None` si un terminal o una ranura no son válidos, hay una fila
     /// duplicada o una generación MAC no pertenece a una ranura direccional
     /// (`0101`/`0102`).
+    #[cfg(test)]
     pub(crate) fn from_snapshots(
         snapshots: impl IntoIterator<Item = SlotSnapshot>,
+    ) -> Option<Self> {
+        Self::from_snapshots_with_pending(snapshots, [])
+    }
+
+    /// Reconstruye el estado y sus confirmaciones pendientes.
+    ///
+    /// Además de las reglas de `from_snapshots`, cada pendiente debe apuntar a
+    /// un terminal existente, usar un prefijo MAC coherente con sus ranuras y
+    /// dejar esas ranuras en `Completed` con la generación previa o la
+    /// inmediatamente posterior.
+    pub(crate) fn from_snapshots_with_pending(
+        snapshots: impl IntoIterator<Item = SlotSnapshot>,
+        pending: impl IntoIterator<Item = PendingSnapshot>,
     ) -> Option<Self> {
         let mut store = Self::new();
         let mut seen = BTreeSet::new();
@@ -304,6 +373,47 @@ impl KeyStore {
         if !store.within_terminal_limit() {
             return None;
         }
+
+        for pending in pending {
+            let terminal = TerminalId::new(&pending.terminal)?;
+            let expected: &[&str] = match pending.prefix.as_str() {
+                MAC_OUTBOUND_SLOT => &[MAC_OUTBOUND_SLOT],
+                MAC_INBOUND_SLOT => &[MAC_INBOUND_SLOT],
+                MAC_BOTH_SLOT => &[MAC_OUTBOUND_SLOT, MAC_INBOUND_SLOT],
+                _ => return None,
+            };
+            if pending.old_generations.len() != expected.len()
+                || expected
+                    .iter()
+                    .any(|slot| !pending.old_generations.contains_key(*slot))
+            {
+                return None;
+            }
+
+            let state = store.terminal(&terminal)?;
+            for slot in expected {
+                if state.slots.get(*slot) != Some(&KeyRotationStatus::Completed) {
+                    return None;
+                }
+                let current = state.mac_generations.get(*slot).copied().unwrap_or(0);
+                let previous = pending.old_generations[*slot];
+                if current != previous && current != previous.saturating_add(1) {
+                    return None;
+                }
+            }
+
+            let inserted = store.terminal_mut(&terminal).pending.insert(
+                pending.prefix,
+                PendingCompletion {
+                    fingerprint: PendingFingerprint::Digest(pending.fingerprint),
+                    old_generations: pending.old_generations,
+                },
+            );
+            if inserted.is_some() {
+                return None;
+            }
+        }
+
         Some(store)
     }
 
@@ -404,7 +514,7 @@ impl KeyStore {
         self.terminal_mut(terminal).pending.insert(
             prefix.to_string(),
             PendingCompletion {
-                fingerprint: Fingerprint::from_message(request),
+                fingerprint: PendingFingerprint::from_message(request),
                 old_generations,
             },
         );
@@ -421,7 +531,7 @@ impl KeyStore {
         let terminal = TerminalId::from_message(request)?;
         let prefix = key_verification_prefix(request)?;
         let pending = self.terminal(&terminal)?.pending.get(prefix)?;
-        if pending.fingerprint != Fingerprint::from_message(request) {
+        if !pending.fingerprint.matches(request) {
             return None;
         }
 
@@ -451,7 +561,7 @@ impl KeyStore {
         };
         self.terminal(&terminal)
             .and_then(|state| state.pending.get(prefix))
-            .is_some_and(|pending| pending.fingerprint != Fingerprint::from_message(request))
+            .is_some_and(|pending| !pending.fingerprint.matches(request))
     }
 
     /// Elimina las confirmaciones pendientes que solapan las ranuras de un

@@ -202,6 +202,110 @@ fn intermediate_rotation_survives_restart_and_completes() {
     server.shutdown().unwrap();
 }
 
+fn lost_164_confirmation_survives_a_restart(slot: &str) {
+    let state = TempState::new(&format!("pending-restart-{slot}"));
+    let old = TestKey::synthetic();
+    let new = TestKey::synthetic_rotated();
+    let confirmation;
+
+    {
+        let (server, addr) = start(state.path(), 2);
+        let mut stream = connect(addr);
+
+        for (code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
+            let request = sign_with(old, key_message(slot, code, with_120, with_123));
+            let response = exchange(&mut stream, &request);
+            assert_eq!(response.field(39), Some("00"), "{slot}: S-70 = {code}");
+        }
+
+        // El switch completa y persiste la rotación, pero la respuesta del 164
+        // se pierde: el cliente se desconecta sin verla.
+        confirmation = sign_with(old, key_message(slot, "164", true, false));
+        let response = exchange(&mut stream, &confirmation);
+        assert_eq!(response.field(39), Some("00"), "{slot}: 164");
+        assert!(
+            verify_with(old, &response),
+            "{slot}: respuesta inicial del 164"
+        );
+
+        drop(stream);
+        server.shutdown().unwrap();
+    }
+
+    let contents = fs::read_to_string(state.path()).unwrap();
+    assert!(
+        contents.starts_with("iso8583-sim key state v2"),
+        "{slot}: el archivo migra a v2: {contents}"
+    );
+    assert!(
+        contents.contains(&format!("pending 5445524d30303031 {slot} ")),
+        "{slot}: la confirmación pendiente se persiste: {contents}"
+    );
+
+    // Tras el reinicio, el mismo 164 se valida contra la generación anterior
+    // persistida y se responde con la llave vieja, sin volver a rotar.
+    let (server, addr) = start(state.path(), 2);
+    let mut stream = connect(addr);
+    let retry = exchange(&mut stream, &confirmation);
+    assert_eq!(retry.field(39), Some("00"), "{slot}: reintento");
+    assert!(
+        verify_with(old, &retry),
+        "{slot}: el reintento se firma con la llave anterior"
+    );
+
+    let (purchase_key, response_key) = match slot {
+        "0101" => (new, old),
+        "0102" => (old, new),
+        _ => (new, new),
+    };
+    let approved_request = purchase("000041", purchase_key);
+    let approved = exchange(&mut stream, &approved_request);
+    assert_eq!(approved.field(39), Some("00"), "{slot}: compra posterior");
+    assert!(
+        verify_with(response_key, &approved),
+        "{slot}: la compra usa la generación instalada"
+    );
+
+    // La llave reemplazada deja de autenticar en la dirección que rotó.
+    match slot {
+        "0101" | "0103" => {
+            let stale = purchase("000042", old);
+            let rejected = exchange(&mut stream, &stale);
+            assert_eq!(rejected.field(39), Some("30"), "{slot}: compra vieja");
+            assert!(
+                rejected.field(64).is_none() && rejected.field(128).is_none(),
+                "{slot}: una compra vieja no produce respuesta firmada"
+            );
+        }
+        "0102" => {
+            // Una compra sigue usando outbound, que no rotó. La comprobación de
+            // la llave vieja se hace con un mensaje administrativo inbound.
+            let stale = sign_with(old, key_message(slot, "161", false, true));
+            let rejected = exchange(&mut stream, &stale);
+            assert_eq!(
+                rejected.field(39),
+                Some("30"),
+                "{slot}: administración inbound vieja"
+            );
+            assert!(
+                rejected.field(64).is_none() && rejected.field(128).is_none(),
+                "{slot}: una petición vieja no produce respuesta firmada"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn a_lost_164_confirmation_survives_a_restart_for_every_slot() {
+    for slot in ["0101", "0102", "0103"] {
+        lost_164_confirmation_survives_a_restart(slot);
+    }
+}
+
 #[test]
 fn an_invalid_state_file_fails_before_accepting_connections() {
     let state = TempState::new("invalid");

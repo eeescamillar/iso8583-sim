@@ -1,16 +1,22 @@
 //! Archivo de estado del switch.
 //!
-//! Sólo se persiste el estado administrativo: la fase de cada ranura y la
-//! generación MAC por terminal. El material de las llaves sigue siendo fijo en
-//! el código; el archivo no contiene secretos.
+//! Se persiste el estado administrativo: la fase de cada ranura, la generación
+//! MAC por terminal y las confirmaciones `164` pendientes de acuse. El material
+//! de las llaves sigue siendo fijo en el código; el archivo no contiene
+//! secretos.
 //!
-//! El formato es texto versionado, con una fila por ranura. El terminal se
-//! guarda en hexadecimal para no depender de espacios ni del relleno de P-41.
+//! El formato es texto versionado, con una fila por ranura y otra por pendiente.
+//! El terminal se guarda en hexadecimal para no depender de espacios ni del
+//! relleno de P-41; el pendiente guarda una huella compacta de todos los campos
+//! no MAC y no sus valores en claro. La versión `v2` añade las filas `pending`;
+//! al leer se acepta `v1` sin pendientes y el siguiente guardado migra el
+//! archivo a `v2`.
 //! La escritura usa un archivo temporal y `rename` para que un fallo a mitad de
 //! escritura no deje el estado real truncado. En Unix, después del `rename` se
 //! sincroniza también el directorio padre para reducir la ventana de pérdida
 //! ante un corte de energía.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -18,9 +24,29 @@ use std::path::{Path, PathBuf};
 use tracing::warn;
 
 use super::administrative::key_management::{
-    KeyRotationStatus, KeyStore, SlotSnapshot, TerminalId, is_storable_slot,
+    KeyRotationStatus, KeyStore, PendingSnapshot, SlotSnapshot, TerminalId, is_storable_slot,
 };
-const HEADER: &str = "iso8583-sim key state v1";
+
+const V1_HEADER: &str = "iso8583-sim key state v1";
+const V2_HEADER: &str = "iso8583-sim key state v2";
+const HEADER: &str = V2_HEADER;
+const PENDING_ROW: &str = "pending";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Version {
+    V1,
+    V2,
+}
+
+impl Version {
+    fn from_header(header: &str) -> Option<Self> {
+        match header {
+            V1_HEADER => Some(Self::V1),
+            V2_HEADER => Some(Self::V2),
+            _ => None,
+        }
+    }
+}
 
 /// Carga el estado desde `path`.
 ///
@@ -34,24 +60,35 @@ pub(crate) fn load(path: &Path) -> io::Result<KeyStore> {
     let Some(header) = lines.next().transpose()? else {
         return Err(invalid("el archivo de estado está vacío"));
     };
-    if header != HEADER {
+    let Some(version) = Version::from_header(&header) else {
         return Err(invalid(format!(
             "cabecera de estado desconocida: {header:?}"
         )));
-    }
+    };
 
     let mut snapshots = Vec::new();
+    let mut pending = Vec::new();
     for (index, line) in lines.enumerate() {
         let line = line?;
         if line.is_empty() {
             continue;
         }
-        snapshots.push(parse_line(&line, index + 2)?);
+        if line.starts_with(PENDING_ROW) {
+            if version == Version::V1 {
+                return Err(invalid(format!(
+                    "línea {}: la versión v1 no admite confirmaciones pendientes",
+                    index + 2
+                )));
+            }
+            pending.push(parse_pending_line(&line, index + 2)?);
+        } else {
+            snapshots.push(parse_line(&line, index + 2)?);
+        }
     }
 
-    KeyStore::from_snapshots(snapshots).ok_or_else(|| {
+    KeyStore::from_snapshots_with_pending(snapshots, pending).ok_or_else(|| {
         invalid(
-            "el archivo de estado contiene un terminal o una ranura inválidos, una fila duplicada o una generación MAC en ranura no direccional",
+            "el archivo de estado contiene un terminal, una ranura o una confirmación pendiente inválidos, una fila duplicada o una generación MAC incoherente",
         )
     })
 }
@@ -127,7 +164,106 @@ fn write_state(path: &Path, store: &KeyStore) -> io::Result<()> {
         )?;
     }
 
+    for pending in store.pending_snapshots() {
+        writeln!(
+            file,
+            "{PENDING_ROW} {} {} {} {:032x}",
+            encode_terminal(&pending.terminal),
+            pending.prefix,
+            encode_generations(&pending.old_generations),
+            pending.fingerprint
+        )?;
+    }
+
     file.sync_all()
+}
+
+fn encode_generations(generations: &BTreeMap<String, u8>) -> String {
+    generations
+        .iter()
+        .map(|(slot, generation)| format!("{slot}={generation}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_pending_line(line: &str, line_number: usize) -> io::Result<PendingSnapshot> {
+    let mut parts = line.split(' ');
+    let (
+        Some(PENDING_ROW),
+        Some(terminal),
+        Some(prefix),
+        Some(generations),
+        Some(fingerprint),
+        None,
+    ) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    )
+    else {
+        return Err(invalid(format!(
+            "línea {line_number}: se esperaban cinco columnas en la confirmación pendiente"
+        )));
+    };
+
+    let terminal = decode_terminal(terminal).ok_or_else(|| {
+        invalid(format!(
+            "línea {line_number}: terminal hexadecimal inválido en confirmación pendiente"
+        ))
+    })?;
+    if TerminalId::new(&terminal).is_none() {
+        return Err(invalid(format!(
+            "línea {line_number}: terminal inválido en confirmación pendiente"
+        )));
+    }
+
+    let mut old_generations = BTreeMap::new();
+    for item in generations.split(',') {
+        let Some((slot, generation)) = item.split_once('=') else {
+            return Err(invalid(format!(
+                "línea {line_number}: generación pendiente mal formada {item:?}"
+            )));
+        };
+        if !is_storable_slot(slot) {
+            return Err(invalid(format!(
+                "línea {line_number}: ranura pendiente inválida {slot:?}"
+            )));
+        }
+        let generation: u8 = generation.parse().map_err(|_| {
+            invalid(format!(
+                "línea {line_number}: generación pendiente inválida {generation:?}"
+            ))
+        })?;
+        if old_generations
+            .insert(slot.to_string(), generation)
+            .is_some()
+        {
+            return Err(invalid(format!(
+                "línea {line_number}: ranura pendiente duplicada {slot:?}"
+            )));
+        }
+    }
+
+    if fingerprint.len() != 32 {
+        return Err(invalid(format!(
+            "línea {line_number}: la huella pendiente debe tener 32 dígitos hexadecimales"
+        )));
+    }
+    let fingerprint = u128::from_str_radix(fingerprint, 16).map_err(|_| {
+        invalid(format!(
+            "línea {line_number}: huella pendiente inválida {fingerprint:?}"
+        ))
+    })?;
+
+    Ok(PendingSnapshot {
+        terminal,
+        prefix: prefix.to_string(),
+        old_generations,
+        fingerprint,
+    })
 }
 
 fn parse_line(line: &str, line_number: usize) -> io::Result<SlotSnapshot> {
@@ -215,31 +351,43 @@ mod tests {
     }
 
     fn sample_store() -> KeyStore {
-        KeyStore::from_snapshots([
-            SlotSnapshot {
+        KeyStore::from_snapshots_with_pending(
+            [
+                SlotSnapshot {
+                    terminal: "TERM0001".into(),
+                    slot: "0101".into(),
+                    status: KeyRotationStatus::Completed,
+                    mac_generation: 1,
+                },
+                SlotSnapshot {
+                    terminal: "TERM0001".into(),
+                    slot: "0102".into(),
+                    status: KeyRotationStatus::NewKeyReceived,
+                    mac_generation: 0,
+                },
+                SlotSnapshot {
+                    terminal: "TERM 0002".into(),
+                    slot: "0001".into(),
+                    status: KeyRotationStatus::ChangeRequested,
+                    mac_generation: 0,
+                },
+            ],
+            [PendingSnapshot {
                 terminal: "TERM0001".into(),
-                slot: "0101".into(),
-                status: KeyRotationStatus::Completed,
-                mac_generation: 1,
-            },
-            SlotSnapshot {
-                terminal: "TERM0001".into(),
-                slot: "0102".into(),
-                status: KeyRotationStatus::NewKeyReceived,
-                mac_generation: 0,
-            },
-            SlotSnapshot {
-                terminal: "TERM 0002".into(),
-                slot: "0001".into(),
-                status: KeyRotationStatus::ChangeRequested,
-                mac_generation: 0,
-            },
-        ])
+                prefix: "0101".into(),
+                old_generations: BTreeMap::from([("0101".into(), 0)]),
+                fingerprint: 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef,
+            }],
+        )
         .unwrap()
     }
 
+    fn write_v2(path: &Path, rows: &[&str]) {
+        fs::write(path, format!("{V2_HEADER}\n{}\n", rows.join("\n"))).unwrap();
+    }
+
     #[test]
-    fn roundtrips_statuses_and_generations() {
+    fn roundtrips_statuses_generations_and_pending() {
         let path = temp_path("roundtrip");
         let store = sample_store();
 
@@ -247,6 +395,104 @@ mod tests {
         let loaded = load(&path).unwrap();
 
         assert_eq!(loaded.snapshots(), store.snapshots());
+        assert_eq!(loaded.pending_snapshots(), store.pending_snapshots());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn accepts_a_v1_file_without_pending_and_migrates_it_on_save() {
+        let path = temp_path("v1-migration");
+        fs::write(
+            &path,
+            format!("{V1_HEADER}\n5445524d30303031 0101 completed 1\n"),
+        )
+        .unwrap();
+
+        let store = load(&path).unwrap();
+        assert_eq!(store.snapshots().len(), 1);
+        assert!(store.pending_snapshots().is_empty());
+
+        save(&path, &store).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.starts_with(V2_HEADER));
+        assert!(!contents.contains(PENDING_ROW));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_pending_rows_in_a_v1_file() {
+        let path = temp_path("v1-pending");
+        fs::write(
+            &path,
+            format!(
+                "{V1_HEADER}\n5445524d30303031 0101 completed 1\npending 5445524d30303031 0101 0101=0 0123456789abcdef0123456789abcdef\n"
+            ),
+        )
+        .unwrap();
+
+        let error = load(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("v1"),
+            "error inesperado: {error}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_malformed_pending_rows() {
+        const HASH: &str = "0123456789abcdef0123456789abcdef";
+        let path = temp_path("malformed-pending");
+        let slot = "5445524d30303031 0101 completed 1";
+
+        for row in [
+            "pending 5445524d30303031 0101 0101=0\n".to_string(),
+            format!("pending zz 0101 0101=0 {HASH}"),
+            "pending 5445524d30303031 0101 0101=0 0123".to_string(),
+            format!("pending 5445524d30303031 0101 0101=x {HASH}"),
+            format!("pending 5445524d30303031 0101 0101 {HASH}"),
+            format!("pending 5445524d30303031 0101 0101=0,0101=1 {HASH}"),
+            format!("pending 5445524d30303031 0101 0104=0 {HASH}"),
+            format!("pending 5445524d30303031 0101 0101=0 {HASH} extra"),
+        ] {
+            write_v2(&path, &[slot, &row]);
+            let error = load(&path).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "fila: {row:?}");
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_pending_that_does_not_match_the_slot_state() {
+        const HASH: &str = "0123456789abcdef0123456789abcdef";
+        let path = temp_path("pending-coherence");
+        let completed = "5445524d30303031 0101 completed 1";
+        let completed_both = "5445524d30303031 0101 completed 1\n5445524d30303031 0102 completed 1";
+
+        let cases = [
+            format!("pending 5445524d30303031 0101 0101=0 {HASH}"),
+            format!("5445524d30303031 0101 idle 0\npending 5445524d30303031 0101 0101=0 {HASH}"),
+            format!(
+                "5445524d30303031 0101 completed 2\npending 5445524d30303031 0101 0101=0 {HASH}"
+            ),
+            format!(
+                "{completed}\npending 5445524d30303031 0101 0101=0 {HASH}\npending 5445524d30303031 0101 0101=0 {HASH}"
+            ),
+            format!(
+                "5445524d30303031 0102 completed 1\npending 5445524d30303031 0102 0101=0 {HASH}"
+            ),
+            format!("{completed_both}\npending 5445524d30303031 0103 0101=0 {HASH}"),
+        ];
+
+        for contents in cases {
+            fs::write(&path, format!("{V2_HEADER}\n{contents}\n")).unwrap();
+            let error = load(&path).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                ErrorKind::InvalidData,
+                "contenido: {contents:?}"
+            );
+        }
         let _ = fs::remove_file(&path);
     }
 
@@ -397,7 +643,9 @@ mod tests {
         });
 
         assert!(result.is_ok());
-        assert_eq!(load(&path).unwrap().snapshots(), store.snapshots());
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.snapshots(), store.snapshots());
+        assert_eq!(loaded.pending_snapshots(), store.pending_snapshots());
         assert!(!temp_file_path(&path).exists());
         let _ = fs::remove_file(&path);
     }
