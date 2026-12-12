@@ -2,7 +2,7 @@ use std::net::{TcpListener, TcpStream};
 
 use iso8583_sim::framing::{read_frame, write_frame};
 use iso8583_sim::switch::{MacKeyManagementPolicy, Server, ServerConfig};
-use iso8583_sim::{MacField, Message, SimulatedHsm};
+use iso8583_sim::{MacField, Message, SimulatedHsm, TestKey, TestKeyStore};
 
 fn purchase(amount: &str, stan: &str) -> Message {
     let mut request = Message::new("0200").unwrap();
@@ -21,6 +21,20 @@ fn signed(mut request: Message) -> Message {
         .authenticate(&mut request, field)
         .unwrap();
     request
+}
+
+fn sign_with(key: TestKey, mut request: Message) -> Message {
+    let field = MacField::for_message(&request);
+    SimulatedHsm::new(TestKeyStore::new(key))
+        .authenticate(&mut request, field)
+        .unwrap();
+    request
+}
+
+fn verify_with(key: TestKey, response: &Message) -> bool {
+    SimulatedHsm::new(TestKeyStore::new(key))
+        .verify(response)
+        .unwrap()
 }
 
 fn send(request: &Message) -> Option<Message> {
@@ -121,10 +135,16 @@ fn unknown_network_code_is_rejected_over_tcp() {
 }
 
 fn key_message(code: &str, with_120: bool, with_123: bool) -> Message {
+    key_message_for_slot("0001", code, with_120, with_123)
+}
+
+fn key_message_for_slot(slot: &str, code: &str, with_120: bool, with_123: bool) -> Message {
     let mut request = Message::new("0800").unwrap();
     request.set_field(41, "TERM0001").unwrap();
     request.set_field(70, code).unwrap();
-    request.set_field(53, "0001000000000000").unwrap();
+    request
+        .set_field(53, &format!("{slot}000000000000"))
+        .unwrap();
     if with_120 {
         request.set_field(120, "CHECK1").unwrap();
     }
@@ -158,6 +178,65 @@ fn key_rotation_sequence_over_tcp() {
         assert_eq!(response.field(70), Some(code));
         assert_eq!(response.field(39), Some("00"), "S-70 = {code}");
     }
+
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn retried_164_after_completion_is_signed_with_the_old_key_over_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, 2).unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let old = TestKey::synthetic();
+    let new = TestKey::synthetic_rotated();
+
+    for (code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
+        let request = sign_with(old, key_message_for_slot("0103", code, with_120, with_123));
+        write_frame(&mut stream, &request.encode().unwrap()).unwrap();
+        let response = Message::decode(
+            &read_frame(&mut stream)
+                .unwrap()
+                .expect("el switch debería responder"),
+        )
+        .unwrap();
+        assert_eq!(response.field(39), Some("00"), "S-70 = {code}");
+    }
+
+    let confirmation = sign_with(old, key_message_for_slot("0103", "164", true, false));
+    // Dos copias seguidas por la misma conexión: la primera completa la
+    // rotación y su respuesta se descarta; la segunda modela el reintento de un
+    // terminal que no llegó a leer la confirmación.
+    write_frame(&mut stream, &confirmation.encode().unwrap()).unwrap();
+    write_frame(&mut stream, &confirmation.encode().unwrap()).unwrap();
+
+    for attempt in ["primera", "reintento"] {
+        let response = Message::decode(
+            &read_frame(&mut stream)
+                .unwrap()
+                .expect("el switch debería responder"),
+        )
+        .unwrap();
+        assert_eq!(response.field(39), Some("00"), "{attempt} confirmación");
+        assert!(
+            verify_with(old, &response),
+            "{attempt}: la confirmación se firma con la llave vieja"
+        );
+    }
+
+    // La generación avanzó una sola vez: la compra usa SIMKEY02 en ambas
+    // direcciones.
+    let purchase = sign_with(new, purchase("000000010000", "000101"));
+    write_frame(&mut stream, &purchase.encode().unwrap()).unwrap();
+    let response = Message::decode(
+        &read_frame(&mut stream)
+            .unwrap()
+            .expect("el switch debería responder"),
+    )
+    .unwrap();
+    assert_eq!(response.field(39), Some("00"));
+    assert!(verify_with(new, &response));
 
     drop(stream);
     server.shutdown().unwrap();

@@ -145,12 +145,15 @@ fn authorize_store_with_policy(
     key_store: &mut KeyStore,
     key_mac_policy: MacKeyManagementPolicy,
 ) -> Result<Message, MessageError> {
-    // Sólo la secuencia `161`–`164` modifica el estado administrativo. Para el
-    // resto no hace falta copiar el almacén entero.
-    let mut staged = validation::may_update_key_state(request).then(|| key_store.clone());
-    let store: &mut KeyStore = match staged.as_mut() {
-        Some(staged) => staged,
-        None => key_store,
+    // Un reintento exacto de un `164` ya completado se valida contra una vista
+    // con las generaciones anteriores. Esa vista no se confirma: el estado real
+    // ya está `Completed` y no debe avanzar otra vez. Sólo se copia el almacén
+    // completo cuando la petición va a mutarlo de verdad.
+    let mut retry_view = key_store.pending_retry_view(request);
+    let mut staged = if retry_view.is_none() {
+        validation::may_update_key_state(request).then(|| key_store.clone())
+    } else {
+        None
     };
 
     // El par de llaves se elige antes de validar: un 164 que completa la
@@ -161,20 +164,30 @@ fn authorize_store_with_policy(
     // La transición se aplica sobre una copia. Sólo se confirma si la respuesta
     // se construye y se firma correctamente; si algo falla, el `KeyStore` del
     // llamador no cambia.
-    let keys = mac_keys::keys_for_request(store, request);
-
+    //
     // Autenticación y decisión están separadas: la primera verifica el MAC una
     // sola vez y devuelve el campo que permite decidir si hay que firmar la
     // respuesta. La segunda aplica las reglas de negocio sobre una petición ya
     // autenticada.
-    let authenticated = validation::authenticate(request, store, key_mac_policy);
-    let code = match &authenticated {
-        Ok(_) => match validation::decide(request, store) {
-            Ok(()) => ResponseCode::Approved,
-            Err(rejection) => rejection_code(&rejection),
-        },
-        Err(rejection) => rejection_code(rejection),
+    let (mut keys, mut authenticated, mut code) = {
+        let store = select_store(&mut retry_view, &mut staged, key_store);
+        let keys = mac_keys::keys_for_request(store, request);
+        let authenticated = validation::authenticate(request, store, key_mac_policy);
+        let code = decision_code(request, store, &authenticated);
+        (keys, authenticated, code)
     };
+
+    // Si el reintento no verifica con la llave anterior, el terminal pudo
+    // recibir el `164` y estar firmando ya con la nueva. En ese caso se valida
+    // contra el estado real, que sigue `Completed` y no vuelve a rotar.
+    if retry_view.is_some() && matches!(authenticated, Err(Rejection::InvalidMac)) {
+        retry_view = None;
+        staged = validation::may_update_key_state(request).then(|| key_store.clone());
+        let store = select_store(&mut retry_view, &mut staged, key_store);
+        keys = mac_keys::keys_for_request(store, request);
+        authenticated = validation::authenticate(request, store, key_mac_policy);
+        code = decision_code(request, store, &authenticated);
+    }
 
     let mut response = response_with_code(request, code)?;
 
@@ -187,6 +200,40 @@ fn authorize_store_with_policy(
         *key_store = staged;
     }
     Ok(response)
+}
+
+/// Elige el almacén sobre el que se valida una petición.
+///
+/// `retry_view` tiene prioridad cuando existe; si no, se usa la copia `staged`
+/// de las peticiones que pueden mutar el estado; en último término, el almacén
+/// real.
+fn select_store<'a>(
+    retry_view: &'a mut Option<KeyStore>,
+    staged: &'a mut Option<KeyStore>,
+    key_store: &'a mut KeyStore,
+) -> &'a mut KeyStore {
+    if let Some(view) = retry_view {
+        view
+    } else if let Some(staged) = staged {
+        staged
+    } else {
+        key_store
+    }
+}
+
+/// Traduce el resultado de autenticar y decidir al código de respuesta.
+fn decision_code(
+    request: &Message,
+    store: &mut KeyStore,
+    authenticated: &Result<Option<MacField>, Rejection>,
+) -> ResponseCode {
+    match authenticated {
+        Ok(_) => match validation::decide(request, store) {
+            Ok(()) => ResponseCode::Approved,
+            Err(rejection) => rejection_code(&rejection),
+        },
+        Err(rejection) => rejection_code(rejection),
+    }
 }
 
 /// Como [`authorize_with_state`], pero deduplica compras `0200` con un
@@ -390,6 +437,7 @@ fn rejection_code(rejection: &Rejection) -> ResponseCode {
         // un error de formato.
         Rejection::MissingAdministrativeField(_)
         | Rejection::KeySequence
+        | Rejection::PendingCompletionConflict
         | Rejection::KeyStoreFull
         | Rejection::MissingMac
         | Rejection::InvalidMac

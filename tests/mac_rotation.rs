@@ -238,6 +238,214 @@ fn terminals_rotate_their_keys_independently() {
 }
 
 #[test]
+fn lost_164_confirmation_can_be_replayed_with_the_old_key() {
+    for slot in ["0101", "0102", "0103"] {
+        let mut store = KeyStore::new();
+        let old = TestKey::synthetic();
+        let new = TestKey::synthetic_rotated();
+
+        for (key_code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
+            let request = sign_with(
+                old,
+                terminal_key_message_for_slot("TERM0001", slot, key_code, with_120, with_123),
+            );
+            assert_eq!(
+                code(&authorize(&mut store, request)),
+                Some("00"),
+                "{slot}: {key_code}"
+            );
+        }
+
+        // La respuesta del 164 se pierde: el POS no la lee y conserva la llave
+        // vieja. El switch ya completó la rotación.
+        let request = sign_with(
+            old,
+            terminal_key_message_for_slot("TERM0001", slot, "164", true, false),
+        );
+        let lost = authorize(&mut store, request.clone());
+        assert_eq!(code(&lost), Some("00"), "{slot}: 164");
+        assert!(
+            verify_with(old, &lost),
+            "{slot}: el 164 se confirma con la llave vieja"
+        );
+
+        // El reintento exacto devuelve la misma confirmación, verificable con la
+        // llave vieja, sin avanzar la generación una segunda vez.
+        let retry = authorize(&mut store, request);
+        assert_eq!(code(&retry), Some("00"), "{slot}: reintento del 164");
+        assert!(
+            verify_with(old, &retry),
+            "{slot}: el reintento se firma con la llave vieja"
+        );
+
+        // Una compra posterior usa la generación ya instalada, sin doble avance.
+        let (purchase_key, response_key) = match slot {
+            "0101" => (new, old),
+            "0102" => (old, new),
+            _ => (new, new),
+        };
+        let stan = match slot {
+            "0101" => "000101",
+            "0102" => "000102",
+            _ => "000103",
+        };
+        let purchase = authorize(
+            &mut store,
+            sign_with(purchase_key, purchase_for("TERM0001", stan)),
+        );
+        assert_eq!(code(&purchase), Some("00"), "{slot}: compra posterior");
+        assert!(
+            verify_with(response_key, &purchase),
+            "{slot}: la compra posterior usa la generación esperada"
+        );
+    }
+}
+
+#[test]
+fn a_164_retry_signed_with_the_new_key_is_accepted_per_slot() {
+    for slot in ["0101", "0102", "0103"] {
+        let mut store = KeyStore::new();
+        let old = TestKey::synthetic();
+        let new = TestKey::synthetic_rotated();
+
+        for (key_code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
+            let request = sign_with(
+                old,
+                terminal_key_message_for_slot("TERM0001", slot, key_code, with_120, with_123),
+            );
+            assert_eq!(
+                code(&authorize(&mut store, request)),
+                Some("00"),
+                "{slot}: {key_code}"
+            );
+        }
+
+        let confirmation = sign_with(
+            old,
+            terminal_key_message_for_slot("TERM0001", slot, "164", true, false),
+        );
+        let first = authorize(&mut store, confirmation.clone());
+        assert_eq!(code(&first), Some("00"), "{slot}: 164");
+        assert!(verify_with(old, &first), "{slot}: confirmación inicial");
+
+        // El terminal ya procesó el 164 y repite el mismo contenido firmado con
+        // la llave nueva. El switch cae al estado real y no vuelve a rotar.
+        let retry = authorize(&mut store, sign_with(new, confirmation));
+        assert_eq!(
+            code(&retry),
+            Some("00"),
+            "{slot}: reintento con llave nueva"
+        );
+
+        // El reintento se valida contra el estado ya rotado y se firma con la
+        // generación instalada. En 0101 la respuesta usa outbound, que también
+        // es la nueva; en 0102 y 0103 usa inbound, ya rotada.
+        assert!(
+            verify_with(new, &retry),
+            "{slot}: el reintento se firma con la generación instalada"
+        );
+
+        // La compra posterior confirma que la generación sigue siendo la misma
+        // que dejó el primer 164.
+        let (purchase_key, purchase_response_key) = match slot {
+            "0101" => (new, old),
+            "0102" => (old, new),
+            _ => (new, new),
+        };
+        let stan = match slot {
+            "0101" => "000201",
+            "0102" => "000202",
+            _ => "000203",
+        };
+        let purchase = authorize(
+            &mut store,
+            sign_with(purchase_key, purchase_for("TERM0001", stan)),
+        );
+        assert_eq!(code(&purchase), Some("00"), "{slot}: compra posterior");
+        assert!(
+            verify_with(purchase_response_key, &purchase),
+            "{slot}: compra posterior tras el reintento"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_mac_on_a_164_retry_is_rejected_and_keeps_the_pending() {
+    for slot in ["0101", "0102", "0103"] {
+        let mut store = KeyStore::new();
+        let old = TestKey::synthetic();
+
+        for (key_code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
+            let request = sign_with(
+                old,
+                terminal_key_message_for_slot("TERM0001", slot, key_code, with_120, with_123),
+            );
+            assert_eq!(
+                code(&authorize(&mut store, request)),
+                Some("00"),
+                "{slot}: {key_code}"
+            );
+        }
+
+        let confirmation = sign_with(
+            old,
+            terminal_key_message_for_slot("TERM0001", slot, "164", true, false),
+        );
+        assert_eq!(
+            code(&authorize(&mut store, confirmation.clone())),
+            Some("00"),
+            "{slot}: 164"
+        );
+
+        // Mismo fingerprint, MAC corrupto: no es una confirmación válida.
+        let mut corrupted = confirmation.clone();
+        corrupted.set_field(64, "0123456789ABCDEF").unwrap();
+        let rejected = authorize(&mut store, corrupted);
+        assert_eq!(code(&rejected), Some("30"), "{slot}: MAC inválido");
+        assert!(
+            rejected.field(64).is_none() && rejected.field(128).is_none(),
+            "{slot}: un MAC inválido no produce respuesta firmada"
+        );
+
+        // El rechazo no destruye la confirmación pendiente.
+        let retry = authorize(&mut store, confirmation);
+        assert_eq!(code(&retry), Some("00"), "{slot}: reintento válido");
+        assert!(
+            verify_with(old, &retry),
+            "{slot}: el pendiente sobrevive al MAC inválido"
+        );
+    }
+}
+
+#[test]
+fn a_different_164_does_not_destroy_the_pending_confirmation() {
+    let mut store = KeyStore::new();
+    let old = TestKey::synthetic();
+
+    for (key_code, with_120, with_123) in [
+        ("161", false, true),
+        ("162", true, true),
+        ("164", true, false),
+    ] {
+        let request = sign_with(old, key_message(key_code, with_120, with_123));
+        assert_eq!(code(&authorize(&mut store, request)), Some("00"));
+    }
+
+    // Otro 164 con la misma ranura pero distinto contenido no es un reintento.
+    let mut conflicting = terminal_key_message("TERM0001", "164", true, false);
+    conflicting.set_field(120, "OTHER1").unwrap();
+    assert_eq!(
+        code(&authorize(&mut store, sign_with(old, conflicting))),
+        Some("30")
+    );
+
+    // La confirmación original sigue disponible.
+    let retry = authorize(&mut store, sign_with(old, key_message("164", true, false)));
+    assert_eq!(code(&retry), Some("00"));
+    assert!(verify_with(old, &retry));
+}
+
+#[test]
 fn repetition_after_completion_keeps_the_new_key() {
     let mut store = KeyStore::new();
 

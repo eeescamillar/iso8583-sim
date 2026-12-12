@@ -45,6 +45,8 @@ pub(crate) enum Rejection {
     MissingAdministrativeField(u8),
     /// La secuencia de cambio de llaves no permite este mensaje.
     KeySequence,
+    /// Hay un `164` pendiente de acuse y este mensaje no es un reintento exacto.
+    PendingCompletionConflict,
     /// El almacén de estado alcanzó el máximo de terminales permitidas.
     KeyStoreFull,
     /// La compra no lleva el MAC que exige el perfil.
@@ -333,6 +335,9 @@ fn admin_rejection(error: AdministrativeError) -> Rejection {
             Rejection::MissingAdministrativeField(field)
         }
         AdministrativeError::Key(KeyManagementError::Sequence) => Rejection::KeySequence,
+        AdministrativeError::Key(KeyManagementError::PendingConflict) => {
+            Rejection::PendingCompletionConflict
+        }
         AdministrativeError::Key(KeyManagementError::StoreFull) => Rejection::KeyStoreFull,
     }
 }

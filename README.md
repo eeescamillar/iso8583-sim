@@ -279,7 +279,9 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
   indicada (`0102` usa inbound; `0101` y `0103` usan outbound) y se responden
   con inbound. El `164` se verifica y se responde con la llave vieja de la
   dirección objetivo: `0101` con outbound y `0102`/`0103` con inbound. Esto
-  impide que un P-53 elegido por el emisor seleccione una generación antigua.
+  impide que un P-53 elegido por el emisor seleccione una generación antigua. Un
+  reintento exacto del `164` ya completado se valida primero con esa misma llave
+  vieja y, si no verifica, con la nueva, sin avanzar la generación otra vez.
 - P-41 debe identificar un terminal real, no sólo existir: un valor vacío o de
   espacios se rechaza (`39 = 30`) antes de comprobar el MAC y no crea partición.
   Las compras y los `161`–`164` exigen esa identidad; un mensaje sin P-41 no cae
@@ -300,8 +302,10 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
 - La rotación MAC es simulada y usa dos llaves fijas: `SIMKEY01` al inicio y
   `SIMKEY02` tras completar la secuencia. Sólo las ranuras MAC (`01xx` de P-53)
   avanzan la generación; una rotación PIN (`00xx`) no cambia la llave MAC.
-  Repetir `163` o `164` después de completar no vuelve a rotar. Una terminal que
-  no ha rotado nunca permanece en la generación 0 y no hereda la llave de otra.
+  Repetir `163` o `164` después de completar no vuelve a rotar. Un reintento
+  exacto del `164` cuya respuesta se perdió devuelve `39 = 00` firmado con la
+  llave anterior, o con la nueva si el terminal ya la activó. Una terminal que no
+  ha rotado nunca permanece en la generación 0 y no hereda la llave de otra.
 - Con `--state <ruta>` el switch carga el estado al arrancar y lo guarda después
   de cada `161`–`164`. El archivo es texto versionado y sólo contiene la
   identidad del terminal, la ranura, la fase y la generación: no guarda material
@@ -391,7 +395,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 Los vectores criptográficos, su fuente, llaves, IV, relleno y comandos de
 OpenSSL para reproducirlos están en
-[`docs/crypto-vectors.md`](docs/crypto-vectors.md).
+[`docs/crypto-vectors.md`](docs/crypto-vectors.md). El protocolo de reintento del
+`164` y el alcance de su estado pendiente están en
+[`docs/key-recovery.md`](docs/key-recovery.md).
 
 Prueba de humo con el ejemplo en crudo:
 
@@ -456,9 +462,10 @@ proteger transacciones reales.
   puede perder la última rotación. Fuera de Unix no se sincroniza el
   directorio. No es un mecanismo de persistencia de producción y no guarda el
   registro de replay. Además, el estado del `164` se guarda antes de escribir su
-  `0810`: si se pierde esa respuesta, el switch puede conservar la generación
-  nueva mientras el terminal todavía usa la anterior; el simulador no implementa
-  recuperación de esa transición.
+  `0810`: si se pierde esa respuesta, un reintento exacto se recupera con la
+  llave anterior mientras el proceso siga vivo. El pendiente de acuse vive sólo
+  en memoria: no sobrevive a un reinicio, así que la recuperación no cubre un
+  corte entre la persistencia y la respuesta.
 - El almacén de llaves acepta hasta 1.024 terminales (`MAX_TERMINALS`). Las
   existentes siguen operando cuando el cupo está lleno, pero crear una nueva
   partición falla con un error explícito y el archivo de estado se rechaza al

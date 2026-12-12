@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Message;
 
+use super::super::fingerprint::Fingerprint;
+
 /// Código S-70 de la secuencia de cambio de llaves, ya interpretado.
 ///
 /// La conversión desde el wire ocurre una sola vez en el límite de validación;
@@ -191,6 +193,20 @@ struct TerminalState {
     /// direcciones `0101` (outbound) y `0102` (inbound) evolucionan por
     /// separado.
     mac_generations: BTreeMap<String, u8>,
+    /// Confirmaciones `164` que el switch ya aplicó pero que el terminal puede
+    /// no haber recibido. La clave es el prefijo de P-53 usado en el mensaje.
+    pending: BTreeMap<String, PendingCompletion>,
+}
+
+/// Confirmación `164` pendiente de acuse.
+///
+/// Conserva el contenido que la produjo y la generación previa de cada ranura
+/// MAC. Con eso un reintento exacto se puede validar y responder con la llave
+/// anterior sin avanzar la generación otra vez.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingCompletion {
+    fingerprint: Fingerprint,
+    old_generations: BTreeMap<String, u8>,
 }
 
 /// Estado administrativo del switch para el cambio de llaves.
@@ -349,6 +365,117 @@ impl KeyStore {
             *generation = generation.saturating_add(1);
         }
     }
+
+    /// Generación actual de cada ranura, usando `0` si nunca rotó.
+    fn generations(&self, terminal: &TerminalId, slots: &[&str]) -> BTreeMap<String, u8> {
+        let state = self.terminal(terminal);
+        slots
+            .iter()
+            .map(|slot| {
+                let generation = state
+                    .and_then(|state| state.mac_generations.get(*slot))
+                    .copied()
+                    .unwrap_or(0);
+                ((*slot).to_string(), generation)
+            })
+            .collect()
+    }
+
+    /// Registra la confirmación de un `164` que acaba de completar la rotación.
+    ///
+    /// `old_generations` se captura antes de avanzar el contador. Las ranuras
+    /// PIN no se guardan: no cambian la llave MAC y su reintento ya es
+    /// idempotente.
+    fn record_pending_completion(
+        &mut self,
+        terminal: &TerminalId,
+        prefix: &str,
+        request: &Message,
+        old_generations: BTreeMap<String, u8>,
+    ) {
+        let old_generations: BTreeMap<_, _> = old_generations
+            .into_iter()
+            .filter(|(slot, _)| is_mac_slot(slot))
+            .collect();
+        if old_generations.is_empty() {
+            return;
+        }
+
+        self.terminal_mut(terminal).pending.insert(
+            prefix.to_string(),
+            PendingCompletion {
+                fingerprint: Fingerprint::from_message(request),
+                old_generations,
+            },
+        );
+    }
+
+    /// Vista del almacén con las generaciones rebobinadas para contestar un
+    /// reintento exacto del `164`.
+    ///
+    /// Devuelve `None` si la petición no es un `164`, no hay una confirmación
+    /// pendiente o el contenido no coincide. La vista se usa para validar y
+    /// firmar sin mutar el estado real: el `164` ya está `Completed`, así que la
+    /// transición no vuelve a avanzar la generación.
+    pub(crate) fn pending_retry_view(&self, request: &Message) -> Option<KeyStore> {
+        let terminal = TerminalId::from_message(request)?;
+        let prefix = key_verification_prefix(request)?;
+        let pending = self.terminal(&terminal)?.pending.get(prefix)?;
+        if pending.fingerprint != Fingerprint::from_message(request) {
+            return None;
+        }
+
+        let mut view = self.clone();
+        let state = view.terminal_mut(&terminal);
+        for (slot, generation) in &pending.old_generations {
+            if *generation == 0 {
+                state.mac_generations.remove(slot);
+            } else {
+                state.mac_generations.insert(slot.clone(), *generation);
+            }
+        }
+        Some(view)
+    }
+
+    /// ¿Hay un `164` pendiente para el mismo terminal y prefijo, pero con otro
+    /// contenido?
+    ///
+    /// Ese mensaje no es un reintento: se rechaza sin destruir la confirmación
+    /// pendiente. Para empezar otra rotación hace falta un `161` nuevo.
+    pub(crate) fn pending_conflict(&self, request: &Message) -> bool {
+        let Some(terminal) = TerminalId::from_message(request) else {
+            return false;
+        };
+        let Some(prefix) = key_verification_prefix(request) else {
+            return false;
+        };
+        self.terminal(&terminal)
+            .and_then(|state| state.pending.get(prefix))
+            .is_some_and(|pending| pending.fingerprint != Fingerprint::from_message(request))
+    }
+
+    /// Elimina las confirmaciones pendientes que solapan las ranuras de un
+    /// `161` nuevo.
+    ///
+    /// Una rotación nueva invalida los reintentos de la anterior: de otro modo
+    /// un `164` viejo podría confundirse con la nueva secuencia.
+    fn clear_pending_overlapping(&mut self, terminal: &TerminalId, slots: &[&str]) {
+        let state = self.terminal_mut(terminal);
+        state.pending.retain(|_, pending| {
+            pending
+                .old_generations
+                .keys()
+                .all(|slot| !slots.contains(&slot.as_str()))
+        });
+    }
+}
+
+/// Prefijo de P-53 de un `164`, si la petición es esa verificación.
+fn key_verification_prefix(request: &Message) -> Option<&str> {
+    if request.mti() != "0800" || request.field(70) != Some(KEY_VERIFICATION) {
+        return None;
+    }
+    request.field(53)?.get(..4)
 }
 
 fn managed_slots(slot: &str) -> Vec<&str> {
@@ -383,6 +510,9 @@ pub(crate) enum KeyManagementError {
     /// El almacén alcanzó el máximo de terminales permitidas
     /// ([`MAX_TERMINALS`]).
     StoreFull,
+    /// Hay una confirmación `164` pendiente para esa ranura, pero el mensaje
+    /// tiene otro contenido. No es un reintento exacto.
+    PendingConflict,
 }
 
 /// Valida y avanza la secuencia de cambio de llaves.
@@ -415,7 +545,14 @@ pub(crate) fn check(
         return Err(KeyManagementError::StoreFull);
     }
 
-    let result = transition(code, request, store, &terminal, &slots);
+    // Un `164` con el mismo terminal y ranura que una confirmación pendiente,
+    // pero distinto contenido, no es un reintento. Se rechaza sin marcar la
+    // ranura como `Rejected`: la confirmación anterior sigue siendo recuperable.
+    if code == KeyCode::KeyVerification && store.pending_conflict(request) {
+        return Err(KeyManagementError::PendingConflict);
+    }
+
+    let result = transition(code, request, store, &terminal, prefix, &slots);
     if matches!(result, Err(KeyManagementError::Sequence)) {
         store.set_statuses(&terminal, &slots, KeyRotationStatus::Rejected);
     }
@@ -427,11 +564,15 @@ fn transition(
     request: &Message,
     store: &mut KeyStore,
     terminal: &TerminalId,
+    prefix: &str,
     slots: &[&str],
 ) -> Result<(), KeyManagementError> {
     match code {
         KeyCode::ChangeRequest => {
             require(request, 123)?;
+            // Una solicitud nueva invalida los reintentos de una confirmación
+            // anterior que solape las mismas ranuras.
+            store.clear_pending_overlapping(terminal, slots);
             store.set_statuses(terminal, slots, KeyRotationStatus::ChangeRequested);
         }
         KeyCode::NewKey => {
@@ -475,11 +616,19 @@ fn transition(
                 ],
             )?;
             let was_completed = status == KeyRotationStatus::Completed;
+            // La generación previa se captura antes de completar. Sólo hace
+            // falta para una transición real, no para un `164` ya completado.
+            let old_generations = if was_completed {
+                BTreeMap::new()
+            } else {
+                store.generations(terminal, slots)
+            };
             store.set_statuses(terminal, slots, KeyRotationStatus::Completed);
             // Sólo la transición NewKeyReceived -> Completed instala la llave.
             // Un 164 repetido sobre una ranura ya completada no vuelve a rotar.
             if !was_completed {
                 store.complete_mac_rotation(terminal, slots);
+                store.record_pending_completion(terminal, prefix, request, old_generations);
             }
         }
     }
@@ -872,6 +1021,148 @@ mod tests {
             store.mac_generation(&terminal(DEFAULT_TERMINAL), MAC_INBOUND_SLOT),
             1
         );
+    }
+
+    #[test]
+    fn completion_records_the_previous_generations() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation(&mut store);
+
+        let terminal = terminal(DEFAULT_TERMINAL);
+        let pending = store
+            .terminal(&terminal)
+            .unwrap()
+            .pending
+            .get(MAC_BOTH_SLOT)
+            .expect("el 164 completado debe dejar un pendiente");
+
+        assert_eq!(pending.old_generations.get(MAC_OUTBOUND_SLOT), Some(&0));
+        assert_eq!(pending.old_generations.get(MAC_INBOUND_SLOT), Some(&0));
+    }
+
+    #[test]
+    fn pending_retry_view_rewinds_only_the_copy() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation(&mut store);
+
+        let request = mac_slot_message(KEY_VERIFICATION, true, false);
+        let view = store.pending_retry_view(&request).unwrap();
+        let terminal = terminal(DEFAULT_TERMINAL);
+
+        for slot in [MAC_OUTBOUND_SLOT, MAC_INBOUND_SLOT] {
+            assert_eq!(view.mac_generation(&terminal, slot), 0);
+            assert_eq!(store.mac_generation(&terminal, slot), 1);
+        }
+    }
+
+    #[test]
+    fn pending_retry_view_rejects_different_content() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation(&mut store);
+
+        let mut other = mac_slot_message(KEY_VERIFICATION, true, false);
+        other.set_field(120, "OTHER1").unwrap();
+
+        assert!(store.pending_retry_view(&other).is_none());
+        assert!(store.pending_conflict(&other));
+    }
+
+    #[test]
+    fn pending_conflict_is_rejected_without_marking_the_slot_rejected() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation(&mut store);
+
+        let mut other = mac_slot_message(KEY_VERIFICATION, true, false);
+        other.set_field(120, "OTHER1").unwrap();
+
+        assert_eq!(
+            check(KeyCode::KeyVerification, &other, &mut store),
+            Err(KeyManagementError::PendingConflict)
+        );
+
+        let terminal = terminal(DEFAULT_TERMINAL);
+        for slot in [MAC_OUTBOUND_SLOT, MAC_INBOUND_SLOT] {
+            assert_eq!(store.status(&terminal, slot), KeyRotationStatus::Completed);
+        }
+        assert!(
+            store
+                .terminal(&terminal)
+                .unwrap()
+                .pending
+                .contains_key(MAC_BOTH_SLOT),
+            "la confirmación anterior debe seguir disponible"
+        );
+    }
+
+    #[test]
+    fn new_change_request_clears_overlapping_pending() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation(&mut store);
+
+        check(
+            KeyCode::ChangeRequest,
+            &mac_slot_message(CHANGE_REQUEST, false, true),
+            &mut store,
+        )
+        .unwrap();
+
+        let terminal = terminal(DEFAULT_TERMINAL);
+        assert!(store.terminal(&terminal).unwrap().pending.is_empty());
+        for slot in [MAC_OUTBOUND_SLOT, MAC_INBOUND_SLOT] {
+            assert_eq!(
+                store.status(&terminal, slot),
+                KeyRotationStatus::ChangeRequested
+            );
+        }
+    }
+
+    #[test]
+    fn change_request_for_one_slot_keeps_pending_for_the_other() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation_for_slot(&mut store, DEFAULT_TERMINAL, MAC_OUTBOUND_SLOT);
+
+        check(
+            KeyCode::ChangeRequest,
+            &mac_slot_message_for_slot(
+                DEFAULT_TERMINAL,
+                MAC_INBOUND_SLOT,
+                CHANGE_REQUEST,
+                false,
+                true,
+            ),
+            &mut store,
+        )
+        .unwrap();
+
+        let terminal = terminal(DEFAULT_TERMINAL);
+        assert!(
+            store
+                .terminal(&terminal)
+                .unwrap()
+                .pending
+                .contains_key(MAC_OUTBOUND_SLOT),
+            "la dirección no solapada conserva su confirmación"
+        );
+    }
+
+    #[test]
+    fn pin_completion_does_not_record_pending() {
+        let mut store = KeyStore::new();
+        for (code, with_120, with_123) in [
+            (CHANGE_REQUEST, false, true),
+            (NEW_KEY, true, true),
+            (KEY_VERIFICATION, true, false),
+        ] {
+            check(
+                KeyCode::from_code(code).unwrap(),
+                &slot_message(code, with_120, with_123),
+                &mut store,
+            )
+            .unwrap();
+        }
+
+        let terminal = terminal(DEFAULT_TERMINAL);
+        assert!(store.terminal(&terminal).unwrap().pending.is_empty());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod administrative;
 mod authorization;
+mod fingerprint;
 mod mac_keys;
 mod persistence;
 mod replay;

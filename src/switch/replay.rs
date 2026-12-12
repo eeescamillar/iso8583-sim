@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use crate::Message;
 
 use super::administrative::key_management::TerminalId;
+use super::fingerprint::Fingerprint;
 
 /// Retención por defecto de una operación recordada.
 pub(crate) const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -66,41 +67,6 @@ enum EntryState {
     Claimed,
     /// La decisión ya se tomó y se conserva la respuesta sin MAC.
     Completed(Message),
-}
-
-/// Huella del contenido autenticado de una petición.
-///
-/// Los valores de P-64 y S-128 se sustituyen por `None`, pero su presencia en
-/// el vector conserva la estructura del mensaje.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Fingerprint {
-    mti: String,
-    fields: Vec<(u8, Option<String>)>,
-}
-
-impl Fingerprint {
-    fn from_message(message: &Message) -> Self {
-        let fields = message
-            .fields()
-            .map(|(number, value)| {
-                let value = if is_mac_field(number) {
-                    None
-                } else {
-                    Some(value.to_string())
-                };
-                (number, value)
-            })
-            .collect();
-
-        Self {
-            mti: message.mti().as_str().to_string(),
-            fields,
-        }
-    }
-}
-
-const fn is_mac_field(number: u8) -> bool {
-    matches!(number, 64 | 128)
 }
 
 /// Identidad de una operación dentro de una terminal.
