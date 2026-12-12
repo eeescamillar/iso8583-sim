@@ -399,11 +399,6 @@ pub(crate) fn check(
     // P-41 identifica la partición de estado. Sin terminal no hay secuencia
     // administrativa que valga.
     let terminal = TerminalId::required_from_message(request)?;
-    // No se crea una partición nueva si el almacén ya está lleno. Las
-    // terminales existentes siguen operando con normalidad.
-    if !store.terminals.contains_key(&terminal) && store.terminals.len() >= MAX_TERMINALS {
-        return Err(KeyManagementError::StoreFull);
-    }
     let slot = request
         .field(53)
         .ok_or(KeyManagementError::MissingField(53))?;
@@ -412,6 +407,13 @@ pub(crate) fn check(
     // aquí directamente devuelva un error en vez de provocar un pánico.
     let prefix = slot.get(..4).ok_or(KeyManagementError::MissingField(53))?;
     let slots = managed_slots(prefix);
+
+    // No se crea una partición nueva si el almacén ya está lleno. Las
+    // terminales existentes siguen operando con normalidad. Esta comprobación
+    // va después de los campos obligatorios para no ocultar un P-53 ausente.
+    if !store.terminals.contains_key(&terminal) && store.terminals.len() >= MAX_TERMINALS {
+        return Err(KeyManagementError::StoreFull);
+    }
 
     let result = transition(code, request, store, &terminal, &slots);
     if matches!(result, Err(KeyManagementError::Sequence)) {
@@ -1259,6 +1261,25 @@ mod tests {
             ),
             Err(KeyManagementError::StoreFull)
         );
+    }
+
+    #[test]
+    fn missing_p53_is_reported_before_store_full() {
+        let mut store = KeyStore::new();
+        fill_terminals(&mut store, MAX_TERMINALS);
+
+        let mut request = Message::new("0800").unwrap();
+        request.set_field(41, "TERM1024").unwrap();
+        request.set_field(70, CHANGE_REQUEST).unwrap();
+        request.set_field(123, "CSM(SIM/OK)").unwrap();
+
+        // La terminal es nueva y el almacén está lleno, pero falta P-53: el
+        // contrato de campos debe fallar primero.
+        assert_eq!(
+            check(KeyCode::ChangeRequest, &request, &mut store),
+            Err(KeyManagementError::MissingField(53))
+        );
+        assert_eq!(store.terminals.len(), MAX_TERMINALS);
     }
 
     #[test]
