@@ -69,13 +69,19 @@ impl ServerConfig {
     /// Devuelve [`io::ErrorKind::InvalidInput`] si no hay workers, la cola es
     /// cero o algún timeout es cero.
     ///
-    /// Cualquier cero en `replay` desactiva el registro (capacidad cero) y se
-    /// acepta sin más comprobaciones. Sólo cuando todos los límites son
-    /// mayores que cero se rechazan combinaciones incoherentes: el máximo por
-    /// terminal no puede superar el máximo global, ni el máximo global puede
-    /// superar el espacio que permiten los terminales
-    /// (`max_entries_per_terminal * max_terminals`). Un `ttl` de cero expira
-    /// de inmediato todo lo registrado y se trata como capacidad cero.
+    /// En `replay`, [`ReplayLimits::enabled`] es el único interruptor: con
+    /// `false` se desactiva la protección de forma deliberada y no se validan
+    /// los demás límites (no se usan). Con `true`, `ttl` debe ser mayor que
+    /// cero; `ttl = 0` se rechaza e indica al llamador que use `enabled: false`
+    /// si quiere desactivar el registro.
+    ///
+    /// Los ceros de capacidad son válidos: significan capacidad cero y fallo
+    /// cerrado, no desactivación. Se aceptan sin comprobar relaciones entre
+    /// límites porque no cabe ninguna operación nueva. Sólo cuando ningún
+    /// límite de capacidad es cero se rechazan combinaciones incoherentes: el
+    /// máximo por terminal no puede superar el máximo global, ni el máximo
+    /// global puede superar el espacio que permiten los terminales
+    /// (`max_entries_per_terminal * max_terminals`).
     pub fn validate(&self) -> io::Result<()> {
         if self.workers == 0 {
             return Err(io::Error::new(
@@ -106,9 +112,18 @@ impl ServerConfig {
 
     fn validate_replay_limits(&self) -> io::Result<()> {
         let limits = self.replay;
-        // Un cero desactiva el registro: no hay relaciones que comprobar, aunque
-        // el resto de límites no sean coherentes entre sí.
+        // Desactivar es deliberado: los límites no se usan, así que no se validan.
         if limits.is_disabled() {
+            return Ok(());
+        }
+        if limits.ttl.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "el ttl de replay debe ser mayor que cero; usa `enabled: false` para desactivar el registro",
+            ));
+        }
+        // Capacidad cero = fallo cerrado. No hay relaciones que comprobar.
+        if limits.has_zero_capacity() {
             return Ok(());
         }
         if limits.max_entries_per_terminal > limits.max_entries {
@@ -177,17 +192,10 @@ mod tests {
     }
 
     #[test]
-    fn each_replay_limit_can_be_zero_on_its_own() {
-        // Cada cero desactiva el registro aunque los demás límites sigan con
-        // sus valores por defecto: no se comprueban relaciones entre límites.
-        let disabled = [
-            (
-                "ttl",
-                ReplayLimits {
-                    ttl: Duration::ZERO,
-                    ..ReplayLimits::default()
-                },
-            ),
+    fn each_capacity_limit_can_be_zero_on_its_own() {
+        // Capacidad cero = fallo cerrado. El registro sigue activo; no se
+        // comprueban relaciones porque no cabe ninguna operación nueva.
+        let zero_capacity = [
             (
                 "max_entries_per_terminal",
                 ReplayLimits {
@@ -211,8 +219,12 @@ mod tests {
             ),
         ];
 
-        for (field, limits) in disabled {
-            assert!(limits.is_disabled(), "{field} debería desactivar replay");
+        for (field, limits) in zero_capacity {
+            assert!(limits.is_enabled(), "{field} no debe desactivar replay");
+            assert!(
+                limits.has_zero_capacity(),
+                "{field} debe saturar el registro"
+            );
             ServerConfig {
                 replay: limits,
                 ..ServerConfig::default()
@@ -223,13 +235,47 @@ mod tests {
     }
 
     #[test]
+    fn replay_can_only_be_disabled_explicitly() {
+        let disabled = ReplayLimits {
+            enabled: false,
+            ttl: Duration::ZERO,
+            max_entries_per_terminal: 0,
+            max_entries: 0,
+            max_terminals: 0,
+        };
+        assert!(disabled.is_disabled());
+        ServerConfig {
+            replay: disabled,
+            ..ServerConfig::default()
+        }
+        .validate()
+        .unwrap();
+
+        // `ttl = 0` con el registro activo ya no es una forma implícita de
+        // desactivarlo: se rechaza y se sugiere el interruptor explícito.
+        let zero_ttl = ReplayLimits {
+            ttl: Duration::ZERO,
+            ..ReplayLimits::default()
+        };
+        let error = ServerConfig {
+            replay: zero_ttl,
+            ..ServerConfig::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("enabled: false"));
+    }
+
+    #[test]
     fn inconsistent_replay_limits_are_rejected_when_none_is_zero() {
         let per_terminal_above_global = ReplayLimits {
             max_entries_per_terminal: 11,
             max_entries: 10,
             ..ReplayLimits::default()
         };
-        assert!(!per_terminal_above_global.is_disabled());
+        assert!(per_terminal_above_global.is_enabled());
+        assert!(!per_terminal_above_global.has_zero_capacity());
         assert!(
             ServerConfig {
                 replay: per_terminal_above_global,
@@ -258,6 +304,8 @@ mod tests {
     #[test]
     fn default_replay_limits_are_documentados() {
         let config = ServerConfig::default();
+        assert!(config.replay.is_enabled());
+        assert!(!config.replay.has_zero_capacity());
         assert_eq!(config.replay.ttl, ReplayLimits::default_limits().ttl);
         assert_eq!(
             config.replay.max_entries_per_terminal,

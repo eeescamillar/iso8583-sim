@@ -45,16 +45,20 @@ pub(crate) const DEFAULT_MAX_TERMINALS: usize = 10_000;
 
 /// Límites del registro de replay, inyectables por terminal y globales.
 ///
-/// Los límites se aplican después de limpiar las entradas expiradas; nunca se
-/// desaloja una entrada viva. Un `0` en cualquier campo quiere decir
-/// **capacidad cero**: no caben operaciones nuevas (salvo duplicados ya
-/// conocidos). Es una forma explícita de desactivar el registro, válida aunque
-/// los demás límites no sean coherentes entre sí; por eso
-/// [`ServerConfig::validate`](crate::switch::ServerConfig::validate) comprueba
-/// primero [`ReplayLimits::is_disabled`] y sólo valida las relaciones entre
-/// límites cuando todos son mayores que cero.
+/// `enabled` es el **único** interruptor. Con `enabled = false` no se registra
+/// nada y cada reintento se decide de nuevo: es una decisión deliberada y
+/// visible, porque permite volver a ejecutar compras repetidas.
+///
+/// Con `enabled = true`, los ceros de capacidad significan **capacidad cero**:
+/// no caben operaciones nuevas y el reclamo devuelve `Full` (fallo cerrado).
+/// No desactivan el registro. `ttl` debe ser mayor que cero para que la
+/// retención tenga sentido;
+/// [`ServerConfig::validate`](crate::switch::ServerConfig::validate) rechaza
+/// `ttl = 0` y sugiere usar `enabled: false` si se quiere desactivar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayLimits {
+    /// Protección anti-reenvío activa. `false` la desactiva por completo.
+    pub enabled: bool,
     /// Tiempo de vida de una operación desde su primer reclamo.
     pub ttl: Duration,
     /// Máximo de operaciones vivas por terminal.
@@ -72,20 +76,31 @@ impl Default for ReplayLimits {
 }
 
 impl ReplayLimits {
-    /// ¿Quiere decir este conjunto de límites que el registro está desactivado?
+    /// ¿Está activada la protección anti-reenvío?
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// ¿Se desactivó deliberadamente la protección anti-reenvío?
     ///
-    /// Cualquier campo a cero basta: no se puede registrar ninguna operación
-    /// nueva, así que no tiene sentido comprobar la relación entre los límites.
+    /// Sólo depende de [`ReplayLimits::enabled`]: los ceros de capacidad **no**
+    /// desactivan el registro, lo saturan y lo hacen fallar cerrado.
     pub fn is_disabled(&self) -> bool {
-        self.ttl.is_zero()
-            || self.max_entries_per_terminal == 0
-            || self.max_entries == 0
-            || self.max_terminals == 0
+        !self.enabled
+    }
+
+    /// ¿Algún límite de capacidad es cero?
+    ///
+    /// Con la protección activa significa que no caben operaciones nuevas; se
+    /// falla cerrado en vez de desactivar silenciosamente la protección.
+    pub fn has_zero_capacity(&self) -> bool {
+        self.max_entries_per_terminal == 0 || self.max_entries == 0 || self.max_terminals == 0
     }
 
     /// Límites documentados como valores por defecto del switch.
     pub fn default_limits() -> Self {
         Self {
+            enabled: true,
             ttl: DEFAULT_TTL,
             max_entries_per_terminal: DEFAULT_MAX_ENTRIES_PER_TERMINAL,
             max_entries: DEFAULT_MAX_ENTRIES,
@@ -196,25 +211,6 @@ impl ReplayGuard {
         }
     }
 
-    /// Crea un registro con límites individuales, sin importar `ReplayLimits`.
-    ///
-    /// Es útil para llamar desde módulos que no quieren depender del tipo
-    /// `ReplayLimits` directamente.
-    #[allow(dead_code)]
-    pub(crate) fn with_limits_values(
-        ttl: Duration,
-        max_entries_per_terminal: usize,
-        max_entries: usize,
-        max_terminals: usize,
-    ) -> Self {
-        Self::with_limits(ReplayLimits {
-            ttl,
-            max_entries_per_terminal,
-            max_entries,
-            max_terminals,
-        })
-    }
-
     #[allow(dead_code)]
     /// Retención de una operación recordada.
     pub(crate) fn ttl(&self) -> Duration {
@@ -244,8 +240,14 @@ impl ReplayGuard {
     /// Devuelve `None` si la petición no trae P-41, P-11 o P-7; en ese caso no
     /// se consume ningún hueco. El MAC debe haberse verificado antes de esta
     /// llamada.
+    ///
+    /// Con [`ReplayLimits::enabled`] a `false` la operación se decide siempre
+    /// como nueva y no se registra: los reintentos se vuelven a procesar.
     pub(crate) fn claim(&mut self, request: &Message, now: Instant) -> Option<ReplayDecision> {
         let key = ReplayKey::from_message(request)?;
+        if self.limits.is_disabled() {
+            return Some(ReplayDecision::New);
+        }
         let fingerprint = Fingerprint::from_message(request);
 
         self.purge_terminal(&key.terminal, now);
@@ -298,8 +300,13 @@ impl ReplayGuard {
     /// Completa un reclamo con la respuesta de negocio, todavía sin MAC.
     ///
     /// Devuelve `false` si la operación no estaba reclamada o si el contenido
-    /// de la petición no coincide con el reclamado.
+    /// de la petición no coincide con el reclamado. Con el registro desactivado
+    /// no hay entrada que completar: devuelve `true` para no interrumpir la
+    /// decisión.
     pub(crate) fn complete(&mut self, request: &Message, response: Message) -> bool {
+        if self.limits.is_disabled() {
+            return true;
+        }
         let Some(key) = ReplayKey::from_message(request) else {
             return false;
         };
@@ -695,9 +702,99 @@ mod tests {
     }
 
     #[test]
+    fn disabled_replay_returns_new_for_every_retry_and_records_nothing() {
+        let clock = TestClock::new();
+        let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            enabled: false,
+            ..ReplayLimits::default()
+        });
+        let request = purchase(TERMINAL, STAN, TRANSMISSION);
+        let approved = response(&request, "00");
+
+        assert_eq!(
+            guard.claim(&request, clock.at(0)),
+            Some(ReplayDecision::New)
+        );
+        assert!(guard.complete(&request, approved));
+        assert_eq!(
+            guard.claim(&request, clock.at(1)),
+            Some(ReplayDecision::New),
+            "con replay desactivado el reintento se vuelve a decidir"
+        );
+        assert_eq!(guard.recorded_entries(), 0);
+    }
+
+    #[test]
+    fn zero_capacity_limits_fail_closed_without_disabling_replay() {
+        let clock = TestClock::new();
+        let zero_capacity = [
+            (
+                "max_entries_per_terminal",
+                ReplayLimits {
+                    max_entries_per_terminal: 0,
+                    ..ReplayLimits::default()
+                },
+            ),
+            (
+                "max_entries",
+                ReplayLimits {
+                    max_entries: 0,
+                    ..ReplayLimits::default()
+                },
+            ),
+            (
+                "max_terminals",
+                ReplayLimits {
+                    max_terminals: 0,
+                    ..ReplayLimits::default()
+                },
+            ),
+        ];
+
+        for (field, limits) in zero_capacity {
+            assert!(limits.is_enabled(), "{field} no desactiva replay");
+            assert!(limits.has_zero_capacity(), "{field} satura el registro");
+            let mut guard = ReplayGuard::with_limits(limits);
+            let request = purchase(TERMINAL, STAN, TRANSMISSION);
+
+            assert_eq!(
+                guard.claim(&request, clock.at(0)),
+                Some(ReplayDecision::Full),
+                "{field} debe fallar cerrado"
+            );
+            assert_eq!(
+                guard.recorded_entries(),
+                0,
+                "{field} no debe registrar nada"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_disable_wins_over_zero_capacity() {
+        let clock = TestClock::new();
+        let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            enabled: false,
+            ttl: Duration::from_secs(60),
+            max_entries_per_terminal: 0,
+            max_entries: 0,
+            max_terminals: 0,
+        });
+        let request = purchase(TERMINAL, STAN, TRANSMISSION);
+
+        assert_eq!(
+            guard.claim(&request, clock.at(0)),
+            Some(ReplayDecision::New)
+        );
+        assert!(guard.complete(&request, response(&request, "00")));
+        assert_eq!(guard.recorded_entries(), 0);
+    }
+
+    #[test]
     fn per_terminal_capacity_rejects_new_keys_without_evicting_live_entries() {
         let clock = TestClock::new();
         let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            enabled: true,
             ttl: Duration::from_secs(60),
             max_entries_per_terminal: 2,
             max_entries: 100,
@@ -728,6 +825,7 @@ mod tests {
     fn global_capacity_rejects_new_keys_until_expired_entries_are_purged() {
         let clock = TestClock::new();
         let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            enabled: true,
             ttl: Duration::from_secs(60),
             max_entries_per_terminal: 10,
             max_entries: 2,
@@ -764,6 +862,7 @@ mod tests {
     fn terminal_capacity_is_enforced_and_expired_partitions_are_removed() {
         let clock = TestClock::new();
         let mut guard = ReplayGuard::with_limits(ReplayLimits {
+            enabled: true,
             ttl: Duration::from_secs(60),
             max_entries_per_terminal: 10,
             max_entries: 100,

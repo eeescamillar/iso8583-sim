@@ -461,7 +461,7 @@ mod tests {
         authorize_with_state, authorize_with_state_and_policy, error_response, rejection_code,
     };
     use crate::switch::KeyStore;
-    use crate::switch::replay::{ReplayDecision, ReplayGuard};
+    use crate::switch::replay::{ReplayDecision, ReplayGuard, ReplayLimits};
     use crate::{
         MacField, Message, ResponseCode, SemanticError, SimulatedHsm, TestKey, TestKeyStore,
     };
@@ -1094,7 +1094,13 @@ mod tests {
     #[test]
     fn a_full_replay_registry_rejects_new_operations() {
         let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::with_limits_values(Duration::from_secs(60), 0, 1, 1);
+        let mut replay = ReplayGuard::with_limits(ReplayLimits {
+            ttl: Duration::from_secs(60),
+            max_entries_per_terminal: 0,
+            max_entries: 1,
+            max_terminals: 1,
+            ..ReplayLimits::default()
+        });
         let now = Instant::now();
 
         let request = signed(purchase("000000010000", "000000"));
@@ -1102,6 +1108,29 @@ mod tests {
 
         assert_eq!(response.field(39), Some("30"));
         assert!(verify_with(TestKey::synthetic(), &response));
+        assert_eq!(replay.recorded_entries(), 0);
+    }
+
+    #[test]
+    fn disabled_replay_reprocesses_repeated_purchases() {
+        let mut store = KeyStore::new();
+        let mut replay = ReplayGuard::with_limits(ReplayLimits {
+            enabled: false,
+            ..ReplayLimits::default()
+        });
+        let now = Instant::now();
+        let request = signed(purchase("000000010000", "000000"));
+
+        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(first.field(39), Some("00"));
+        let retry = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        assert_eq!(retry.field(39), Some("00"));
+
+        // Con el registro desactivado tampoco hay conflicto si cambia el
+        // contenido: cada mensaje se decide por separado.
+        let changed = signed(purchase("000000020000", "000000"));
+        let changed = authorize_with_replay(&changed, &mut store, &mut replay, now).unwrap();
+        assert_eq!(changed.field(39), Some("00"));
         assert_eq!(replay.recorded_entries(), 0);
     }
 
