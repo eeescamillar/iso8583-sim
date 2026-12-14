@@ -102,7 +102,8 @@ Los eventos que incluyen mensajes usan `Display`, así que track 2, PIN block y
 MAC siguen enmascarados. La biblioteca emite eventos pero no instala un
 suscriptor global: eso lo decide quien la usa. Con
 `cargo build --no-default-features` se compila sin `tracing-subscriber`
-(feature `logging` desactivada).
+(feature `logging` desactivada) y omite los binarios `switch` y `pos`
+(feature `cli` desactivada). Ambas features están habilitadas por defecto.
 
 Como biblioteca también puedes arrancar el servidor en segundo plano y pararlo:
 

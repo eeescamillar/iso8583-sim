@@ -24,14 +24,11 @@ use std::io::{self, ErrorKind};
 use std::net::TcpStream;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use clap::{Parser, ValueEnum};
 use iso8583_sim::DEFAULT_ADDR;
 use iso8583_sim::Message;
 use iso8583_sim::framing::{read_frame, write_frame};
 use iso8583_sim::{HsmError, MacField, SimulatedHsm, TestKey, TestKeyStore};
-
-mod common;
-
-use common::flag_value;
 
 /// Terminal que ejecuta la rotación. P-41 particiona el estado del switch.
 const TERMINAL: &str = "TERM0001";
@@ -43,6 +40,50 @@ const P7_LEN: usize = 10;
 const MAC_OUTBOUND_SLOT: &str = "0101";
 const MAC_INBOUND_SLOT: &str = "0102";
 const MAC_BOTH_SLOT: &str = "0103";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pos",
+    version,
+    about = "POS de prueba para el switch ISO 8583",
+    disable_help_flag = true,
+    disable_version_flag = true,
+    next_help_heading = "Opciones",
+    help_template = "{about}\n\nUso: {bin} --amount <AMOUNT> --stan <STAN> [OPCIONES]\n\n{all-args}"
+)]
+struct Cli {
+    /// Importe de la compra, en centavos.
+    #[arg(long)]
+    amount: String,
+
+    /// STAN de la compra.
+    #[arg(long)]
+    stan: String,
+
+    /// Dirección del switch.
+    #[arg(long, default_value = DEFAULT_ADDR)]
+    addr: String,
+
+    /// Ejecuta la secuencia de rotación MAC antes de la compra.
+    #[arg(long)]
+    rotate: bool,
+
+    /// Ranura MAC: 0101 outbound, 0102 inbound o 0103 ambas.
+    #[arg(long, value_enum, default_value = MAC_BOTH_SLOT)]
+    slot: Slot,
+
+    /// Campo 7 de diez dígitos; por defecto se genera automáticamente.
+    #[arg(long, value_parser = parse_p7)]
+    p7: Option<String>,
+
+    /// Muestra esta ayuda.
+    #[arg(short = 'h', long, action = clap::ArgAction::Help)]
+    help: Option<bool>,
+
+    /// Muestra la versión.
+    #[arg(short = 'V', long, action = clap::ArgAction::Version)]
+    version: Option<bool>,
+}
 
 /// Códigos que ejecuta la rotación: petición, entrega y verificación.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,30 +107,17 @@ impl RotationCode {
 }
 
 /// Dirección que se rota con `--slot`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Slot {
+    #[value(name = "0101")]
     Outbound,
+    #[value(name = "0102")]
     Inbound,
+    #[value(name = "0103")]
     Both,
 }
 
 impl Slot {
-    /// Valida `--slot` antes de abrir ninguna conexión.
-    fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
-        match value {
-            MAC_OUTBOUND_SLOT => Ok(Self::Outbound),
-            MAC_INBOUND_SLOT => Ok(Self::Inbound),
-            MAC_BOTH_SLOT => Ok(Self::Both),
-            _ => Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "--slot debe ser {MAC_OUTBOUND_SLOT}, {MAC_INBOUND_SLOT} o {MAC_BOTH_SLOT}"
-                ),
-            )
-            .into()),
-        }
-    }
-
     /// Valor completo de P-53: prefijo de dirección y relleno.
     fn p53(self) -> String {
         let prefix = match self {
@@ -99,6 +127,13 @@ impl Slot {
         };
         format!("{prefix}000000000000")
     }
+}
+
+fn parse_p7(value: &str) -> Result<String, String> {
+    if value.len() != P7_LEN || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("--p7 debe tener exactamente 10 dígitos".to_string());
+    }
+    Ok(value.to_string())
 }
 
 /// Par de llaves MAC que el POS conoce para su terminal.
@@ -133,68 +168,28 @@ impl TerminalKeys {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let rotate = args.iter().any(|arg| arg == "--rotate");
-    // La dirección se valida aunque no se use `--rotate`: un argumento erróneo
-    // no debe ignorarse.
-    let slot = match args.iter().position(|arg| arg == "--slot") {
-        Some(index) => {
-            let value = args.get(index + 1).ok_or_else(|| {
-                io::Error::new(ErrorKind::InvalidInput, "falta un valor para --slot")
-            })?;
-            Slot::parse(value)?
-        }
-        None => Slot::Both,
+    let cli = Cli::parse();
+    let p7 = match cli.p7 {
+        Some(value) => value,
+        None => generated_transmission_time()?,
     };
-
-    let amount = flag_value(&args, "--amount")
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta --amount"))?;
-    let stan = flag_value(&args, "--stan")
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta --stan"))?;
-    // P-7 se valida antes de conectar, igual que --slot.
-    let p7 = transmission_time(&args)?;
-    let addr = flag_value(&args, "--addr").unwrap_or_else(|| DEFAULT_ADDR.to_string());
-
-    let mut stream = TcpStream::connect(&addr)?;
+    let mut stream = TcpStream::connect(&cli.addr)?;
     let mut keys = TerminalKeys::initial();
 
-    if rotate {
-        rotate_mac_key(&mut stream, &mut keys, slot)?;
+    if cli.rotate {
+        rotate_mac_key(&mut stream, &mut keys, cli.slot)?;
     }
 
-    let request = purchase(&amount, &stan, &p7)?;
+    let request = purchase(&cli.amount, &cli.stan, &p7)?;
     let response = exchange(&mut stream, request, keys.outbound, keys.inbound)?;
     print!("{response}");
 
     Ok(())
 }
 
-/// P-7 de la compra: `--p7` explícito o un valor opaco por ejecución.
-///
-/// El simulador no interpreta P-7 como fecha; sólo lo usa como parte de la
-/// identidad de la operación. Se exigen exactamente 10 dígitos antes de abrir
-/// la conexión para no depender del padding que aplique el campo ISO.
-fn transmission_time(args: &[String]) -> Result<String, Box<dyn Error>> {
-    let value = match args.iter().position(|arg| arg == "--p7") {
-        Some(index) => args
-            .get(index + 1)
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "falta un valor para --p7"))?
-            .clone(),
-        None => {
-            let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            format!("{:010}", seconds % 10_000_000_000)
-        }
-    };
-
-    if value.len() != P7_LEN || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "--p7 debe tener exactamente 10 dígitos",
-        )
-        .into());
-    }
-
-    Ok(value)
+fn generated_transmission_time() -> Result<String, std::time::SystemTimeError> {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    Ok(format!("{:010}", seconds % 10_000_000_000))
 }
 
 /// Compra mínima que el switch puede autorizar.
@@ -322,6 +317,53 @@ fn hsm(key: TestKey) -> SimulatedHsm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_requires_purchase_fields_and_preserves_defaults() {
+        assert!(Cli::try_parse_from(["pos"]).is_err());
+        let cli = Cli::try_parse_from(["pos", "--amount", "10000", "--stan", "1"]).unwrap();
+
+        assert_eq!(cli.addr, DEFAULT_ADDR);
+        assert!(!cli.rotate);
+        assert_eq!(cli.slot, Slot::Both);
+        assert_eq!(cli.p7, None);
+    }
+
+    #[test]
+    fn cli_accepts_supported_slots_and_validates_p7_before_connecting() {
+        for (value, expected) in [
+            ("0101", Slot::Outbound),
+            ("0102", Slot::Inbound),
+            ("0103", Slot::Both),
+        ] {
+            let cli = Cli::try_parse_from([
+                "pos",
+                "--amount",
+                "10000",
+                "--stan",
+                "1",
+                "--rotate",
+                "--slot",
+                value,
+                "--p7",
+                "1234567890",
+            ])
+            .unwrap();
+            assert_eq!(cli.slot, expected);
+            assert_eq!(cli.p7.as_deref(), Some("1234567890"));
+        }
+
+        for value in ["123", "123456789G", "12345678901"] {
+            assert!(
+                Cli::try_parse_from(["pos", "--amount", "10000", "--stan", "1", "--p7", value,])
+                    .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["pos", "--amount", "10000", "--stan", "1", "--slot", "0104"])
+                .is_err()
+        );
+    }
 
     #[test]
     fn every_rotation_code_has_its_wire_value() {
