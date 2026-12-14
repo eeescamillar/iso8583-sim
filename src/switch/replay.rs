@@ -46,8 +46,10 @@ pub(crate) const DEFAULT_MAX_TERMINALS: usize = 10_000;
 /// Límites del registro de replay, inyectables por terminal y globales.
 ///
 /// Los límites se aplican después de limpiar las entradas expiradas; nunca se
-/// desaloja una entrada viva. Un límite de `0` en cualquier campo rechaza
-/// cualquier operación nueva (salvo duplicados ya conocidos).
+/// desaloja una entrada viva. Un límite de `0` en cualquier campo quiere decir
+/// **capacidad cero**: no caben operaciones nuevas (salvo duplicados ya
+/// conocidos). [`ServerConfig::validate`](crate::switch::ServerConfig::validate)
+/// permite esos ceros: son una forma explícita de desactivar el registro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayLimits {
     /// Tiempo de vida de una operación desde su primer reclamo.
@@ -58,6 +60,12 @@ pub struct ReplayLimits {
     pub max_entries: usize,
     /// Máximo de terminales con operaciones vivas.
     pub max_terminals: usize,
+}
+
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        Self::default_limits()
+    }
 }
 
 impl ReplayLimits {

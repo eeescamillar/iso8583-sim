@@ -2,13 +2,14 @@
 
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use super::super::administrative::key_management::KeyStore;
 use super::super::authorization::{AuthorizationError, Authorizer};
+#[cfg(test)]
 use super::super::validation::MacKeyManagementPolicy;
 use super::super::{ReplayGuard, persistence, validation};
 use super::config::ServerConfig;
@@ -30,6 +31,19 @@ pub(super) struct SwitchState {
     state_file: Option<PathBuf>,
 }
 
+/// Carga las llaves de `path`; un archivo ausente arranca con un `KeyStore`
+/// vacío. Un archivo inválido falla cerrado.
+fn load_keys(path: &Path) -> io::Result<KeyStore> {
+    match persistence::load(path) {
+        Ok(keys) => Ok(keys),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(KeyStore::new()),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("no se pudo cargar {}: {error}", path.display()),
+        )),
+    }
+}
+
 impl SwitchState {
     /// Crea un estado a partir de la configuración del servidor.
     ///
@@ -37,20 +51,20 @@ impl SwitchState {
     /// ruta; de lo contrario arranca con un [`KeyStore`] vacío. Los límites de
     /// replay se toman de `config.replay`.
     pub(super) fn new(config: &ServerConfig) -> io::Result<Self> {
-        match &config.state_file {
-            Some(path) => {
-                Self::with_state_file_and_policy(path.clone(), config.mac_key_management_policy)
-            }
-            None => Ok(Self::with_policy(config.mac_key_management_policy)),
-        }
-        .map(|mut state| {
-            // Los límites de replay se inyectan tras la construcción.
-            state.replay = ReplayGuard::with_limits(config.replay);
-            state
+        let keys = match &config.state_file {
+            Some(path) => load_keys(path)?,
+            None => KeyStore::new(),
+        };
+
+        Ok(Self {
+            authorizer: Authorizer::with_key_store(keys, config.mac_key_management_policy),
+            replay: ReplayGuard::with_limits(config.replay),
+            state_file: config.state_file.clone(),
         })
     }
 
     /// Crea un estado con la política MAC indicada y sin persistencia.
+    #[cfg(test)]
     pub(super) fn with_policy(policy: MacKeyManagementPolicy) -> Self {
         Self {
             authorizer: Authorizer::new(policy),
@@ -63,23 +77,13 @@ impl SwitchState {
     ///
     /// Un archivo ausente arranca con un [`KeyStore`] vacío; un archivo
     /// presente pero inválido falla cerrado antes de aceptar conexiones.
+    #[cfg(test)]
     pub(super) fn with_state_file_and_policy(
         path: PathBuf,
         policy: MacKeyManagementPolicy,
     ) -> io::Result<Self> {
-        let keys = match persistence::load(&path) {
-            Ok(keys) => keys,
-            Err(error) if error.kind() == ErrorKind::NotFound => KeyStore::new(),
-            Err(error) => {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("no se pudo cargar {}: {error}", path.display()),
-                ));
-            }
-        };
-
         Ok(Self {
-            authorizer: Authorizer::with_key_store(keys, policy),
+            authorizer: Authorizer::with_key_store(load_keys(&path)?, policy),
             replay: ReplayGuard::new(),
             state_file: Some(path),
         })

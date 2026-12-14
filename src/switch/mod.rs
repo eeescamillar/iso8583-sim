@@ -22,7 +22,7 @@ pub use server::{
 };
 #[allow(deprecated)]
 pub use server::{
-    serve_with_config_and_state_file, serve_with_default_config, serve_with_state_file,
-    serve_with_workers,
+    serve_with_config, serve_with_config_and_state_file, serve_with_default_config,
+    serve_with_state_file, serve_with_workers,
 };
 pub use validation::MacKeyManagementPolicy;

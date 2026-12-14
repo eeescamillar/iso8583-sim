@@ -46,8 +46,22 @@ fn wake_addr_for(local: SocketAddr) -> SocketAddr {
 /// Propaga los errores de [`ServerConfig::validate`], de creación o unión de
 /// hilos y de un worker que paniquee.
 pub fn serve(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
+    config.validate()?;
     let state = SwitchState::new(&config)?;
     serve_with_stop(listener, config, Arc::new(AtomicBool::new(false)), state)
+}
+
+/// Atiende conexiones con la configuración indicada (compatibilidad).
+///
+/// Equivale a [`serve`]; se conserva como función libre para no romper el
+/// código que usaba esta entrada de la API antes de la consolidación.
+///
+/// # Errors
+///
+/// Las mismas que [`serve`].
+#[deprecated(note = "usa `serve(listener, config)`")]
+pub fn serve_with_config(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
+    serve(listener, config)
 }
 
 /// Atiende conexiones para siempre con [`DEFAULT_WORKERS`] hilos y la
@@ -272,6 +286,24 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn serve_validates_config_before_loading_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = serve(
+            listener,
+            ServerConfig {
+                workers: 0,
+                state_file: Some(PathBuf::from("/no/debe/leerse/state.json")),
+                ..ServerConfig::default()
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!error.to_string().contains("no debe leerse"));
+    }
 
     #[test]
     fn wildcard_wake_addresses_use_loopback() {
