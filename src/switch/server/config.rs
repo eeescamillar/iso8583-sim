@@ -69,13 +69,13 @@ impl ServerConfig {
     /// Devuelve [`io::ErrorKind::InvalidInput`] si no hay workers, la cola es
     /// cero o algún timeout es cero.
     ///
-    /// Los ceros en `replay` son válidos: significan capacidad cero (el
-    /// registro rechaza operaciones nuevas). Sí se rechazan combinaciones
-    /// incoherentes: el máximo por terminal no puede superar el máximo global,
-    /// ni el máximo global puede superar el espacio que permiten los
-    /// terminales (`max_entries_per_terminal * max_terminals`). Un `ttl` de
-    /// cero expira de inmediato todo lo registrado, lo que equivale a capacidad
-    /// cero; se admite con la misma interpretación.
+    /// Cualquier cero en `replay` desactiva el registro (capacidad cero) y se
+    /// acepta sin más comprobaciones. Sólo cuando todos los límites son
+    /// mayores que cero se rechazan combinaciones incoherentes: el máximo por
+    /// terminal no puede superar el máximo global, ni el máximo global puede
+    /// superar el espacio que permiten los terminales
+    /// (`max_entries_per_terminal * max_terminals`). Un `ttl` de cero expira
+    /// de inmediato todo lo registrado y se trata como capacidad cero.
     pub fn validate(&self) -> io::Result<()> {
         if self.workers == 0 {
             return Err(io::Error::new(
@@ -106,6 +106,11 @@ impl ServerConfig {
 
     fn validate_replay_limits(&self) -> io::Result<()> {
         let limits = self.replay;
+        // Un cero desactiva el registro: no hay relaciones que comprobar, aunque
+        // el resto de límites no sean coherentes entre sí.
+        if limits.is_disabled() {
+            return Ok(());
+        }
         if limits.max_entries_per_terminal > limits.max_entries {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -172,28 +177,77 @@ mod tests {
     }
 
     #[test]
-    fn replay_limits_can_be_zero_and_are_consistent() {
-        let zero = ReplayLimits {
-            ttl: Duration::ZERO,
-            max_entries_per_terminal: 0,
-            max_entries: 0,
-            max_terminals: 0,
-        };
-        ServerConfig {
-            replay: zero,
-            ..ServerConfig::default()
-        }
-        .validate()
-        .unwrap();
+    fn each_replay_limit_can_be_zero_on_its_own() {
+        // Cada cero desactiva el registro aunque los demás límites sigan con
+        // sus valores por defecto: no se comprueban relaciones entre límites.
+        let disabled = [
+            (
+                "ttl",
+                ReplayLimits {
+                    ttl: Duration::ZERO,
+                    ..ReplayLimits::default()
+                },
+            ),
+            (
+                "max_entries_per_terminal",
+                ReplayLimits {
+                    max_entries_per_terminal: 0,
+                    ..ReplayLimits::default()
+                },
+            ),
+            (
+                "max_entries",
+                ReplayLimits {
+                    max_entries: 0,
+                    ..ReplayLimits::default()
+                },
+            ),
+            (
+                "max_terminals",
+                ReplayLimits {
+                    max_terminals: 0,
+                    ..ReplayLimits::default()
+                },
+            ),
+        ];
 
-        let inconsistent = ReplayLimits {
+        for (field, limits) in disabled {
+            assert!(limits.is_disabled(), "{field} debería desactivar replay");
+            ServerConfig {
+                replay: limits,
+                ..ServerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|error| panic!("{field} es un cero válido: {error}"));
+        }
+    }
+
+    #[test]
+    fn inconsistent_replay_limits_are_rejected_when_none_is_zero() {
+        let per_terminal_above_global = ReplayLimits {
             max_entries_per_terminal: 11,
             max_entries: 10,
             ..ReplayLimits::default()
         };
+        assert!(!per_terminal_above_global.is_disabled());
         assert!(
             ServerConfig {
-                replay: inconsistent,
+                replay: per_terminal_above_global,
+                ..ServerConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        let global_above_capacity = ReplayLimits {
+            max_entries_per_terminal: 2,
+            max_entries: 7,
+            max_terminals: 3,
+            ..ReplayLimits::default()
+        };
+        assert!(
+            ServerConfig {
+                replay: global_above_capacity,
                 ..ServerConfig::default()
             }
             .validate()

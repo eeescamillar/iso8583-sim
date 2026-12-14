@@ -46,10 +46,13 @@ pub(crate) const DEFAULT_MAX_TERMINALS: usize = 10_000;
 /// Límites del registro de replay, inyectables por terminal y globales.
 ///
 /// Los límites se aplican después de limpiar las entradas expiradas; nunca se
-/// desaloja una entrada viva. Un límite de `0` en cualquier campo quiere decir
+/// desaloja una entrada viva. Un `0` en cualquier campo quiere decir
 /// **capacidad cero**: no caben operaciones nuevas (salvo duplicados ya
-/// conocidos). [`ServerConfig::validate`](crate::switch::ServerConfig::validate)
-/// permite esos ceros: son una forma explícita de desactivar el registro.
+/// conocidos). Es una forma explícita de desactivar el registro, válida aunque
+/// los demás límites no sean coherentes entre sí; por eso
+/// [`ServerConfig::validate`](crate::switch::ServerConfig::validate) comprueba
+/// primero [`ReplayLimits::is_disabled`] y sólo valida las relaciones entre
+/// límites cuando todos son mayores que cero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayLimits {
     /// Tiempo de vida de una operación desde su primer reclamo.
@@ -69,6 +72,17 @@ impl Default for ReplayLimits {
 }
 
 impl ReplayLimits {
+    /// ¿Quiere decir este conjunto de límites que el registro está desactivado?
+    ///
+    /// Cualquier campo a cero basta: no se puede registrar ninguna operación
+    /// nueva, así que no tiene sentido comprobar la relación entre los límites.
+    pub fn is_disabled(&self) -> bool {
+        self.ttl.is_zero()
+            || self.max_entries_per_terminal == 0
+            || self.max_entries == 0
+            || self.max_terminals == 0
+    }
+
     /// Límites documentados como valores por defecto del switch.
     pub fn default_limits() -> Self {
         Self {
