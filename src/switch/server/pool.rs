@@ -44,12 +44,13 @@ fn worker_loop(
                     break;
                 }
 
-                let peer_addr = stream
-                    .peer_addr()
-                    .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+                let peer_addr = stream.peer_addr().ok();
+                if peer_addr.is_none() {
+                    warn!("conexión sin dirección remota; se atenderá sin contexto de peer");
+                }
                 let worker_config = config.clone();
                 if let Err(error) = handle(stream, peer_addr, &state, worker_config) {
-                    warn!(peer = %peer_addr, "error al atender la conexión: {error}");
+                    warn!(peer = ?peer_addr, "error al atender la conexión: {error}");
                 }
             }
             // El emisor se cerró: no vendrán más conexiones.
