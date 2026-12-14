@@ -2,12 +2,12 @@
 
 use std::error::Error;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Instant;
 
 use crate::Message;
 use crate::framing::{read_frame, write_frame};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use super::super::authorization::AuthorizationError;
 use super::super::error_response;
@@ -61,11 +61,12 @@ fn configure_stream(stream: &TcpStream, config: &ServerConfig) -> io::Result<()>
 
 pub(super) fn handle(
     mut stream: TcpStream,
+    peer_addr: SocketAddr,
     shared: &Shared,
     config: ServerConfig,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     configure_stream(&stream, &config)?;
-    handle_connection(&mut stream, shared)
+    handle_connection(&mut stream, peer_addr, shared)
 }
 
 /// Atiende las tramas de un flujo hasta EOF, timeout o error.
@@ -74,6 +75,7 @@ pub(super) fn handle(
 /// escritura sin depender de un socket real.
 fn handle_connection<S: Read + Write>(
     stream: &mut S,
+    peer_addr: SocketAddr,
     shared: &Shared,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     loop {
@@ -81,16 +83,16 @@ fn handle_connection<S: Read + Write>(
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                warn!("timeout de lectura; cerrando conexión");
+                warn!(peer = %peer_addr, "timeout de lectura; cerrando conexión");
                 break;
             }
             Err(error) => return Err(error.into()),
         };
 
-        debug!(bytes = frame.len(), "trama recibida");
+        debug!(peer = %peer_addr, bytes = frame.len(), "trama recibida");
 
         let msg = Message::decode(&frame)?;
-        info!(message = %msg, "mensaje decodificado");
+        info!(peer = %peer_addr, message = %msg, "mensaje decodificado");
 
         let decision = {
             // Un único bloqueo cubre autenticación, reclamo, decisión, firma y
@@ -104,33 +106,34 @@ fn handle_connection<S: Read + Write>(
         let response = match decision {
             Ok(response) => response,
             Err(error) => {
-                error!("no se pudo construir la respuesta: {error}");
-                match error_response(&msg) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        error!("no se pudo construir la respuesta de error: {error}");
-                        return Err(error.into());
-                    }
-                }
+                // Error recuperable: el cliente recibe un rechazo con código 30.
+                // `worker_loop` no volverá a registrarlo porque `handle` retorna
+                // `Ok(())`; aquí se anota una sola vez.
+                warn!(
+                    peer = %peer_addr,
+                    "no se pudo construir la respuesta: {error}"
+                );
+                error_response(&msg)?
             }
         };
 
         let bytes = response.encode()?;
         if let Err(error) = write_frame(stream, &bytes) {
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-                warn!("timeout de escritura; cerrando conexión");
+                warn!(peer = %peer_addr, "timeout de escritura; cerrando conexión");
                 break;
             }
             return Err(error.into());
         }
         info!(
+            peer = %peer_addr,
             mti = %response.mti(),
             field_39 = ?response.field(39),
             "respuesta enviada"
         );
     }
 
-    info!("conexión cerrada");
+    info!(peer = %peer_addr, "conexión cerrada");
     Ok(())
 }
 
@@ -316,7 +319,8 @@ mod tests {
         let shared = shared_with(SwitchState::with_policy(MacKeyManagementPolicy::Optional));
         let mut probe = ProbeStream::for_request(&request, &shared);
 
-        handle_connection(&mut probe, &shared).unwrap();
+        let peer_addr = "127.0.0.1:12345".parse().unwrap();
+        handle_connection(&mut probe, peer_addr, &shared).unwrap();
 
         assert!(
             !probe.lock_free_on_write.is_empty(),
@@ -337,7 +341,8 @@ mod tests {
         let shared = shared_with(state);
         let mut probe = ProbeStream::for_request(&change_request(), &shared);
 
-        handle_connection(&mut probe, &shared).unwrap();
+        let peer_addr = "127.0.0.1:12345".parse().unwrap();
+        handle_connection(&mut probe, peer_addr, &shared).unwrap();
 
         assert_eq!(
             probe.response().field(39),
