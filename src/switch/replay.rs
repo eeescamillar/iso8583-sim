@@ -211,6 +211,11 @@ impl ReplayGuard {
         }
     }
 
+    /// Límites con los que se creó el registro.
+    pub(crate) fn limits(&self) -> ReplayLimits {
+        self.limits
+    }
+
     #[allow(dead_code)]
     /// Retención de una operación recordada.
     pub(crate) fn ttl(&self) -> Duration {

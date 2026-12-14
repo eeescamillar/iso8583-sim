@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::switch::{Server, ServerConfig};
+use iso8583_sim::switch::{ReplayLimits, Server, ServerConfig};
 use iso8583_sim::{MacField, Message, SimulatedHsm, TestKey, TestKeyStore};
 
 const INBOUND_SLOT: &str = "0102";
@@ -136,6 +136,35 @@ fn duplicate_purchase_returns_the_cached_decision() {
     let original_again = exchange(&mut stream, &request);
     assert_eq!(original_again.field(39), Some("00"));
     assert!(verify_with(TestKey::synthetic(), &original_again));
+
+    drop(stream);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn disabling_replay_over_tcp_reexecutes_conflicting_purchases() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            replay: ReplayLimits {
+                enabled: false,
+                ..ReplayLimits::default()
+            },
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut stream = connect(addr);
+
+    let first = exchange(&mut stream, &purchase("000000010000", "000001"));
+    assert_eq!(first.field(39), Some("00"));
+
+    // Misma identidad y contenido distinto: con replay activo sería `30`.
+    let conflict = exchange(&mut stream, &purchase("000000020000", "000001"));
+    assert_eq!(conflict.field(39), Some("00"));
+    assert!(verify_with(TestKey::synthetic(), &conflict));
 
     drop(stream);
     server.shutdown().unwrap();

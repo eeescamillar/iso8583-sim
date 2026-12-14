@@ -12,9 +12,9 @@ mod validation;
 pub use administrative::key_management::KeyStore;
 pub(crate) use authorization::error_response;
 pub use authorization::{
-    Authorizer, authorize, authorize_with_state, authorize_with_state_and_policy,
+    AuthorizationError, Authorizer, authorize, authorize_with_state,
+    authorize_with_state_and_policy,
 };
-pub(crate) use replay::ReplayGuard;
 pub use replay::ReplayLimits;
 pub use server::{
     DEFAULT_QUEUE_CAPACITY, DEFAULT_READ_TIMEOUT, DEFAULT_WORKERS, DEFAULT_WRITE_TIMEOUT, Server,

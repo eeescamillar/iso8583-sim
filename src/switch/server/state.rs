@@ -11,23 +11,23 @@ use super::super::administrative::key_management::KeyStore;
 use super::super::authorization::{AuthorizationError, Authorizer};
 #[cfg(test)]
 use super::super::validation::MacKeyManagementPolicy;
-use super::super::{ReplayGuard, persistence, validation};
+use super::super::{persistence, validation};
 use super::config::ServerConfig;
 use crate::Message;
 use tracing::error;
 
-/// Estado compartido por todos los workers: llaves administrativas, registro
-/// de operaciones vistas y, si se pidió, el archivo donde persistir las llaves.
+/// Estado compartido por todos los workers: un único [`Authorizer`], que posee
+/// las llaves administrativas y el registro de operaciones vistas, y, si se
+/// pidió, el archivo donde persistir las llaves.
 ///
 /// El flujo administrativo es una secuencia de mensajes y una compra no debe
-/// decidirse dos veces: si cada worker tuviera su propio estado, un `162` podría
-/// no ver el `161` que atendió otro hilo y dos reenvíos concurrentes podrían
-/// ejecutar la compra dos veces. El mutex se sujeta durante autenticación,
-/// reclamo, decisión, firma, persistencia y finalización, pero no mientras se
-/// espera al cliente.
+/// decidirse dos veces: si cada worker tuviera su propio autorizador, un `162`
+/// podría no ver el `161` que atendió otro hilo y dos reenvíos concurrentes
+/// podrían ejecutar la compra dos veces. El mutex se sujeta durante
+/// autenticación, reclamo, decisión, firma, persistencia y finalización, pero
+/// no mientras se espera al cliente.
 pub(super) struct SwitchState {
     authorizer: Authorizer,
-    replay: ReplayGuard,
     state_file: Option<PathBuf>,
 }
 
@@ -57,8 +57,11 @@ impl SwitchState {
         };
 
         Ok(Self {
-            authorizer: Authorizer::with_key_store(keys, config.mac_key_management_policy),
-            replay: ReplayGuard::with_limits(config.replay),
+            authorizer: Authorizer::with_key_store_and_replay(
+                keys,
+                config.mac_key_management_policy,
+                config.replay,
+            ),
             state_file: config.state_file.clone(),
         })
     }
@@ -68,7 +71,6 @@ impl SwitchState {
     pub(super) fn with_policy(policy: MacKeyManagementPolicy) -> Self {
         Self {
             authorizer: Authorizer::new(policy),
-            replay: ReplayGuard::new(),
             state_file: None,
         }
     }
@@ -84,7 +86,6 @@ impl SwitchState {
     ) -> io::Result<Self> {
         Ok(Self {
             authorizer: Authorizer::with_key_store(load_keys(&path)?, policy),
-            replay: ReplayGuard::new(),
             state_file: Some(path),
         })
     }
@@ -106,8 +107,7 @@ impl SwitchState {
         message: &Message,
         now: Instant,
     ) -> Result<Message, AuthorizationError> {
-        self.authorizer
-            .authorize_with_replay(message, &mut self.replay, now)
+        self.authorizer.authorize_at(message, now)
     }
 
     /// Persiste el estado administrativo después de una secuencia `161`–`164`.

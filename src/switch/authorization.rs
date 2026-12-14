@@ -7,16 +7,16 @@ use crate::{Message, MessageError, ResponseCode};
 
 use super::administrative::key_management::KeyStore;
 use super::mac_keys;
-use super::replay::{ReplayDecision, ReplayGuard};
+use super::replay::{ReplayDecision, ReplayGuard, ReplayLimits};
 use super::validation::{self, MacKeyManagementPolicy, Rejection};
 
-/// Error de la ruta que coordina autorización y anti-replay.
+/// Fallo al autorizar con estado compartido.
 ///
-/// Un rechazo de negocio no es un error: vuelve como respuesta con su código
-/// 39. Este tipo sólo cubre fallos al construir o firmar la respuesta, o una
-/// inconsistencia interna del registro.
+/// Un rechazo de negocio o de replay no es un error: vuelve como respuesta con
+/// su código 39. Este tipo sólo cubre fallos al construir o firmar la respuesta,
+/// o una inconsistencia interna del registro anti-replay.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum AuthorizationError {
+pub enum AuthorizationError {
     /// La respuesta no se pudo construir o firmar.
     #[error(transparent)]
     Message(#[from] MessageError),
@@ -26,11 +26,26 @@ pub(crate) enum AuthorizationError {
     ReplayState,
 }
 
-/// Autorizador con estado de llaves y política MAC administrativa propios.
+impl From<AuthorizationError> for MessageError {
+    fn from(error: AuthorizationError) -> Self {
+        match error {
+            AuthorizationError::Message(error) => error,
+            AuthorizationError::ReplayState => Self::ReplayState,
+        }
+    }
+}
+
+/// Autorizador con estado propio: llaves, política MAC y registro anti-replay.
 ///
-/// Conserva las transiciones `161`–`164` entre llamadas. Para el servidor,
-/// también coordina la autorización con el registro anti-replay bajo el mismo
-/// bloqueo compartido.
+/// Conserva las transiciones `161`–`164` entre llamadas y es el único dueño
+/// del registro anti-replay: no hace falta pasarlo a cada autorización. El
+/// registro está **activo por defecto**, así que una compra repetida devuelve
+/// la decisión original en vez de ejecutarse otra vez.
+///
+/// Con `ReplayLimits { enabled: false, .. }` la protección se desactiva
+/// deliberadamente: las compras repetidas se vuelven a ejecutar. Es una opción
+/// visible, no un efecto colateral de poner límites a cero (ésos fallan
+/// cerrado).
 ///
 /// ```
 /// use iso8583_sim::switch::{Authorizer, MacKeyManagementPolicy};
@@ -42,17 +57,44 @@ pub(crate) enum AuthorizationError {
 pub struct Authorizer {
     key_store: KeyStore,
     policy: MacKeyManagementPolicy,
+    replay: ReplayGuard,
 }
 
 impl Authorizer {
     /// Crea un autorizador con un almacén vacío y la política indicada.
+    ///
+    /// El anti-replay queda activo con los límites por defecto.
     pub fn new(policy: MacKeyManagementPolicy) -> Self {
         Self::with_key_store(KeyStore::new(), policy)
     }
 
     /// Crea un autorizador con un almacén de llaves existente.
+    ///
+    /// El anti-replay queda activo con los límites por defecto.
     pub fn with_key_store(key_store: KeyStore, policy: MacKeyManagementPolicy) -> Self {
-        Self { key_store, policy }
+        Self::with_key_store_and_replay(key_store, policy, ReplayLimits::default())
+    }
+
+    /// Crea un autorizador con límites de replay explícitos.
+    ///
+    /// `ReplayLimits { enabled: false, .. }` desactiva la deduplicación: las
+    /// compras repetidas se ejecutan de nuevo. Los ceros de capacidad, en
+    /// cambio, hacen fallar cerrado sin desactivar el registro.
+    pub fn with_replay(policy: MacKeyManagementPolicy, replay: ReplayLimits) -> Self {
+        Self::with_key_store_and_replay(KeyStore::new(), policy, replay)
+    }
+
+    /// Como [`Authorizer::with_replay`], con un almacén de llaves existente.
+    pub fn with_key_store_and_replay(
+        key_store: KeyStore,
+        policy: MacKeyManagementPolicy,
+        replay: ReplayLimits,
+    ) -> Self {
+        Self {
+            key_store,
+            policy,
+            replay: ReplayGuard::with_limits(replay),
+        }
     }
 
     /// Política MAC aplicada a las secuencias administrativas `161`–`164`.
@@ -60,17 +102,44 @@ impl Authorizer {
         self.policy
     }
 
-    /// Autoriza un mensaje y conserva las transiciones de llaves entre llamadas.
+    /// Límites del registro anti-replay que posee este autorizador.
+    pub fn replay_limits(&self) -> ReplayLimits {
+        self.replay.limits()
+    }
+
+    /// Autoriza un mensaje y conserva llaves y decisiones de compra entre
+    /// llamadas.
     ///
-    /// Para deduplicar compras como hace el servidor, el registro anti-replay
-    /// también debe compartirse; esa integración es interna al switch.
+    /// Usa el reloj del sistema. Para fijar el instante, usa
+    /// [`Authorizer::authorize_at`].
     ///
     /// # Errors
     ///
-    /// Devuelve [`MessageError`] si no se puede construir o firmar la respuesta.
-    /// Un rechazo de negocio se devuelve como respuesta con el código 39.
+    /// Devuelve [`MessageError`] si no se puede construir o firmar la respuesta,
+    /// o si el registro anti-replay queda inconsistente. Un rechazo de negocio
+    /// se devuelve como respuesta con el código 39.
     pub fn authorize(&mut self, request: &Message) -> Result<Message, MessageError> {
-        authorize_store_with_policy(request, &mut self.key_store, self.policy)
+        Ok(self.authorize_at(request, Instant::now())?)
+    }
+
+    /// Como [`Authorizer::authorize`], con el instante explícito para el
+    /// vencimiento de las entradas de replay.
+    ///
+    /// # Errors
+    ///
+    /// Las mismas que [`Authorizer::authorize`].
+    pub fn authorize_at(
+        &mut self,
+        request: &Message,
+        now: Instant,
+    ) -> Result<Message, AuthorizationError> {
+        authorize_with_replay_and_policy(
+            request,
+            &mut self.key_store,
+            &mut self.replay,
+            now,
+            self.policy,
+        )
     }
 
     pub(crate) fn key_store(&self) -> &KeyStore {
@@ -81,13 +150,9 @@ impl Authorizer {
         self.key_store = key_store;
     }
 
-    pub(crate) fn authorize_with_replay(
-        &mut self,
-        request: &Message,
-        replay: &mut ReplayGuard,
-        now: Instant,
-    ) -> Result<Message, AuthorizationError> {
-        authorize_with_replay_and_policy(request, &mut self.key_store, replay, now, self.policy)
+    #[cfg(test)]
+    pub(crate) fn recorded_entries(&self) -> usize {
+        self.replay.recorded_entries()
     }
 }
 
@@ -653,6 +718,52 @@ mod tests {
             assert_eq!(response.field(39), Some("00"), "S-70 = {code}");
             assert!(verify_with(TestKey::synthetic(), &response));
         }
+    }
+
+    #[test]
+    fn authorizer_owns_an_active_replay_guard_by_default() {
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        assert!(authorizer.replay_limits().is_enabled());
+
+        let request = signed(purchase("000000010000", "000000"));
+        let first = authorizer.authorize(&request).unwrap();
+        assert_eq!(first.field(39), Some("00"));
+
+        // Misma identidad, contenido distinto: con replay activo se rechaza.
+        let changed = signed(purchase("000000020000", "000000"));
+        let retry = authorizer.authorize(&changed).unwrap();
+        assert_eq!(retry.field(39), Some("30"));
+        assert_eq!(authorizer.recorded_entries(), 1);
+    }
+
+    #[test]
+    fn authorizer_with_replay_disabled_reexecutes_repeated_purchases() {
+        let mut authorizer = Authorizer::with_replay(
+            MacKeyManagementPolicy::Optional,
+            ReplayLimits {
+                enabled: false,
+                ..ReplayLimits::default()
+            },
+        );
+        assert!(authorizer.replay_limits().is_disabled());
+
+        let request = signed(purchase("000000010000", "000000"));
+        assert_eq!(
+            authorizer.authorize(&request).unwrap().field(39),
+            Some("00")
+        );
+        assert_eq!(
+            authorizer.authorize(&request).unwrap().field(39),
+            Some("00")
+        );
+
+        // Tampoco hay conflicto si cambia el contenido de la compra.
+        let changed = signed(purchase("000000020000", "000000"));
+        assert_eq!(
+            authorizer.authorize(&changed).unwrap().field(39),
+            Some("00")
+        );
+        assert_eq!(authorizer.recorded_entries(), 0);
     }
 
     #[test]

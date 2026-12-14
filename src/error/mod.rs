@@ -75,6 +75,10 @@ pub enum MessageError {
 
     #[error("campo de bitmap inválido {0}: se esperaba un campo de datos entre 2 y 128")]
     InvalidBitmapField(u8),
+
+    /// Falló el registro anti-replay del [`Authorizer`](crate::switch::Authorizer).
+    #[error("estado de replay inconsistente")]
+    ReplayState,
 }
 
 /// Errores al decodificar una trama ISO 8583.
