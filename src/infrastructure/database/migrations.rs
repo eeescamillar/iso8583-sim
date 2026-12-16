@@ -43,9 +43,12 @@ const MIGRATIONS: &[Migration] = &[Migration {
 fn has_sql_checksum_column(connection: &mut Connection) -> rusqlite::Result<bool> {
     let mut statement = connection.prepare("PRAGMA table_info(schema_migrations)")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
-    Ok(rows
-        .filter_map(Result::ok)
-        .any(|name| name == "sql_checksum"))
+    for row in rows {
+        if row? == "sql_checksum" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Asegura que la tabla de control exista y tenga la columna `sql_checksum`.
@@ -70,23 +73,36 @@ fn ensure_schema_migrations_table(connection: &mut Connection) -> rusqlite::Resu
 }
 
 /// Completa los checksums nulos o vacíos de las versiones ya registradas.
-fn backfill_sql_checksums(connection: &mut Connection) -> rusqlite::Result<()> {
-    let mut statement = connection.prepare(
-        "SELECT version FROM schema_migrations WHERE sql_checksum IS NULL OR sql_checksum = ''",
-    )?;
-    let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+fn backfill_sql_checksums(connection: &mut Connection) -> Result<(), DatabaseError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT version FROM schema_migrations WHERE sql_checksum IS NULL OR sql_checksum = ''",
+        )
+        .map_err(DatabaseError::from_sqlite)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(DatabaseError::from_sqlite)?;
 
-    let pending: Vec<i64> = rows.filter_map(Result::ok).collect();
+    let mut pending = Vec::new();
+    for row in rows {
+        pending.push(row.map_err(DatabaseError::from_sqlite)?);
+    }
+
     for version in pending {
         let migration = MIGRATIONS
             .iter()
             .find(|m| m.version == version)
-            .expect("la versión debe estar definida en MIGRATIONS");
+            .ok_or_else(|| DatabaseError::MigrationMismatch {
+                version,
+                message: "no se encuentra la definición de la migración".into(),
+            })?;
         let checksum = format!("{:08x}", sql_checksum(migration.sql));
-        connection.execute(
-            "UPDATE schema_migrations SET sql_checksum = ?1 WHERE version = ?2",
-            params![checksum, version],
-        )?;
+        connection
+            .execute(
+                "UPDATE schema_migrations SET sql_checksum = ?1 WHERE version = ?2",
+                params![checksum, version],
+            )
+            .map_err(DatabaseError::from_sqlite)?;
     }
 
     Ok(())
@@ -105,7 +121,7 @@ fn backfill_sql_checksums(connection: &mut Connection) -> rusqlite::Result<()> {
 /// migración o si el checksum de una versión ya aplicada no coincide.
 pub(super) fn apply(connection: &mut Connection) -> Result<(), DatabaseError> {
     ensure_schema_migrations_table(connection).map_err(DatabaseError::from_sqlite)?;
-    backfill_sql_checksums(connection).map_err(DatabaseError::from_sqlite)?;
+    backfill_sql_checksums(connection)?;
 
     let current: i64 = connection
         .query_row(

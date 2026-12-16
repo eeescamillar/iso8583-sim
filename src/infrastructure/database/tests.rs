@@ -736,3 +736,79 @@ fn migration_mismatch_detects_altered_checksum() {
         DatabaseError::MigrationMismatch { version: 1, .. }
     ));
 }
+
+#[test]
+fn legacy_v1_without_checksum_is_backfilled_and_migrations_remain_idempotent() {
+    let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+    // Formato heredado: sin columna sql_checksum.
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );",
+        )
+        .unwrap();
+    // Catálogo v1 ya aplicado por una versión anterior del código.
+    connection
+        .execute_batch(include_str!("migrations/0001_catalog.sql"))
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (1, 'catalogo financiero inicial')",
+            [],
+        )
+        .unwrap();
+
+    super::migrations::apply(&mut connection).unwrap();
+
+    let (version, checksum): (i64, String) = connection
+        .query_row(
+            "SELECT version, sql_checksum FROM schema_migrations WHERE version = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(version, 1);
+    let expected = format!(
+        "{:08x}",
+        super::migrations::sql_checksum(include_str!("migrations/0001_catalog.sql"))
+    );
+    assert_eq!(checksum, expected);
+
+    // Reaplicar no debe fallar ni duplicar filas.
+    super::migrations::apply(&mut connection).unwrap();
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn legacy_unknown_version_without_checksum_returns_migration_mismatch() {
+    let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (999, 'misteriosa')",
+            [],
+        )
+        .unwrap();
+
+    let err = super::migrations::apply(&mut connection).unwrap_err();
+    assert!(matches!(
+        err,
+        DatabaseError::MigrationMismatch { version: 999, .. }
+    ));
+}
