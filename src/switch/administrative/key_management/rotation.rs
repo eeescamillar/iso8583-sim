@@ -715,4 +715,91 @@ mod tests {
         );
         assert!(store.terminals.is_empty());
     }
+
+    #[test]
+    fn an_open_sequence_in_one_terminal_does_not_unblock_another() {
+        let mut store = KeyStore::new();
+        check(
+            KeyCode::ChangeRequest,
+            &mac_slot_message_for("TERM0001", CHANGE_REQUEST, false, true),
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(
+            check(
+                KeyCode::NewKey,
+                &mac_slot_message_for("TERM0002", NEW_KEY, true, true),
+                &mut store
+            ),
+            Err(KeyManagementError::Sequence)
+        );
+        // La fase abierta de la terminal A permanece intacta.
+        for slot in [MAC_OUTBOUND_SLOT, MAC_INBOUND_SLOT] {
+            assert_eq!(
+                store.status(&terminal("TERM0001"), slot),
+                KeyRotationStatus::ChangeRequested
+            );
+            assert_eq!(
+                store.status(&terminal("TERM0002"), slot),
+                KeyRotationStatus::Rejected
+            );
+        }
+    }
+
+    #[test]
+    fn repetition_stays_idempotent_within_its_terminal() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation_for(&mut store, "TERM0001");
+
+        check(
+            KeyCode::KeyRepetition,
+            &mac_slot_message_for("TERM0001", KEY_REPETITION, true, true),
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.mac_generation(&terminal("TERM0001"), MAC_OUTBOUND_SLOT),
+            1
+        );
+        assert_eq!(
+            store.mac_generation(&terminal("TERM0001"), MAC_INBOUND_SLOT),
+            1
+        );
+        // La repetición de A no toca el estado de B.
+        assert_eq!(
+            store.mac_generation(&terminal("TERM0002"), MAC_OUTBOUND_SLOT),
+            0
+        );
+        assert_eq!(
+            store.mac_generation(&terminal("TERM0002"), MAC_INBOUND_SLOT),
+            0
+        );
+        assert_eq!(
+            store.status(&terminal("TERM0002"), MAC_OUTBOUND_SLOT),
+            KeyRotationStatus::Idle
+        );
+        assert_eq!(
+            store.status(&terminal("TERM0002"), MAC_INBOUND_SLOT),
+            KeyRotationStatus::Idle
+        );
+    }
+
+    #[test]
+    fn every_key_code_round_trips_through_its_wire_value() {
+        for &code in KeyCode::ALL {
+            assert_eq!(KeyCode::from_code(code.as_str()), Some(code));
+        }
+        assert_eq!(KeyCode::from_code("001"), None);
+        assert_eq!(KeyCode::from_code("999"), None);
+    }
+
+    #[test]
+    fn key_code_wire_values_match_the_protocol() {
+        assert_eq!(KeyCode::ChangeRequest.as_str(), "161");
+        assert_eq!(KeyCode::NewKey.as_str(), "162");
+        assert_eq!(KeyCode::KeyRepetition.as_str(), "163");
+        assert_eq!(KeyCode::KeyVerification.as_str(), "164");
+    }
 }

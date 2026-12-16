@@ -718,4 +718,112 @@ mod tests {
             KeyRotationStatus::Idle
         );
     }
+
+    #[test]
+    fn generations_do_not_leak_between_terminals() {
+        let mut store = KeyStore::new();
+        complete_mac_rotation_for(&mut store, "TERM0001");
+        complete_mac_rotation_for(&mut store, "TERM0001");
+        complete_mac_rotation_for(&mut store, "TERM0002");
+
+        for slot in [MAC_OUTBOUND_SLOT, MAC_INBOUND_SLOT] {
+            assert_eq!(store.mac_generation(&terminal("TERM0001"), slot), 2);
+            assert_eq!(store.mac_generation(&terminal("TERM0002"), slot), 1);
+        }
+    }
+
+    fn fill_terminals(store: &mut KeyStore, count: usize) {
+        for i in 0..count {
+            let id = format!("TERM{:04}", i);
+            let terminal = TerminalId::new(&id).unwrap();
+            store.terminal_mut(&terminal);
+        }
+    }
+
+    fn change_request_for(terminal_id: &str) -> crate::Message {
+        mac_slot_message_for_slot(terminal_id, MAC_BOTH_SLOT, CHANGE_REQUEST, false, true)
+    }
+
+    #[test]
+    fn store_rejects_new_terminal_beyond_the_limit() {
+        let mut store = KeyStore::new();
+        fill_terminals(&mut store, MAX_TERMINALS);
+        assert_eq!(store.terminals.len(), MAX_TERMINALS);
+
+        // Una partición nueva no cabe.
+        assert_eq!(
+            check(
+                KeyCode::ChangeRequest,
+                &change_request_for("TERM1024"),
+                &mut store,
+            ),
+            Err(super::super::rotation::KeyManagementError::StoreFull)
+        );
+        assert_eq!(store.terminals.len(), MAX_TERMINALS);
+    }
+
+    #[test]
+    fn existing_terminal_keeps_working_when_store_is_full() {
+        let mut store = KeyStore::new();
+        fill_terminals(&mut store, MAX_TERMINALS);
+
+        // La terminal ya creada sigue aceptando la secuencia.
+        assert!(
+            check(
+                KeyCode::ChangeRequest,
+                &change_request_for("TERM0000"),
+                &mut store,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            store.status(&terminal("TERM0000"), MAC_OUTBOUND_SLOT),
+            KeyRotationStatus::ChangeRequested
+        );
+        // Pero ninguna terminal nueva entra.
+        assert_eq!(
+            check(
+                KeyCode::ChangeRequest,
+                &change_request_for("TERM1024"),
+                &mut store,
+            ),
+            Err(super::super::rotation::KeyManagementError::StoreFull)
+        );
+    }
+
+    #[test]
+    fn missing_p53_is_reported_before_store_full() {
+        let mut store = KeyStore::new();
+        fill_terminals(&mut store, MAX_TERMINALS);
+
+        let mut request = crate::Message::new("0800").unwrap();
+        request.set_field(41, "TERM1024").unwrap();
+        request.set_field(70, CHANGE_REQUEST).unwrap();
+        request.set_field(123, "CSM(SIM/OK)").unwrap();
+
+        // La terminal es nueva y el almacén está lleno, pero falta P-53: el
+        // contrato de campos debe fallar primero.
+        assert_eq!(
+            check(KeyCode::ChangeRequest, &request, &mut store),
+            Err(super::super::rotation::KeyManagementError::MissingField(53))
+        );
+        assert_eq!(store.terminals.len(), MAX_TERMINALS);
+    }
+
+    #[test]
+    fn from_snapshots_rejects_over_the_terminal_limit() {
+        let snapshots: Vec<_> = (0..MAX_TERMINALS + 1)
+            .map(|i| {
+                let id = format!("TERM{:04}", i);
+                SlotSnapshot {
+                    terminal: id,
+                    slot: MAC_OUTBOUND_SLOT.into(),
+                    status: KeyRotationStatus::Idle,
+                    mac_generation: 0,
+                }
+            })
+            .collect();
+
+        assert!(KeyStore::from_snapshots(snapshots).is_none());
+    }
 }
