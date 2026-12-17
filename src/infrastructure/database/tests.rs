@@ -5,7 +5,8 @@ use crate::domain::{
     NewAccount, NewBin, NewCard, NewIssuer, NewMerchant, NewTerminal, Pan, TerminalId41,
 };
 use crate::infrastructure::database::{
-    Database, DatabaseError,
+    Database, DatabaseError, DeclineReason, PurchaseOutcome, PurchaseRequest, RESERVATION_TTL_SECS,
+    authorize_purchase,
     repositories::{accounts, bins, cards, issuers, merchants, terminals},
     seed,
 };
@@ -1452,4 +1453,531 @@ fn reservation_constraints_and_composite_fk() {
         [],
     );
     assert!(released_without_resolved.is_err());
+}
+
+// ---- Etapa 3: operación transaccional de compra ----
+
+fn seed_purchase_catalog(db: &Database) {
+    seed::seed_synthetic(db).unwrap();
+}
+
+fn base_purchase_request() -> PurchaseRequest {
+    PurchaseRequest {
+        terminal_id_41: "TERM0001".to_string(),
+        mti: "0200".to_string(),
+        stan: "000001".to_string(),
+        transmission_dt: "0101120000".to_string(),
+        processing_code: "000000".to_string(),
+        amount_cents: 10_000,
+        currency_49: "170".to_string(),
+        merchant_code_42: "MERCHANT0001".to_string(),
+        pan: "0000010000000001".to_string(),
+        content_fingerprint: [7u8; 32],
+        fingerprint_version: 1,
+    }
+}
+
+fn count_rows(db: &Database, table: &str) -> i64 {
+    let conn = db.connection();
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+fn account_available(db: &Database, id: i64) -> i64 {
+    let conn = db.connection();
+    conn.query_row(
+        "SELECT available_cents FROM accounts WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn purchase_approves_and_reserves_atomically() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let req = base_purchase_request();
+
+    let out = authorize_purchase(&db, &req, 1_000).unwrap();
+    match out {
+        PurchaseOutcome::Approved {
+            authorization_id,
+            response_code,
+            idempotent_replay,
+        } => {
+            assert!(authorization_id > 0);
+            assert_eq!(response_code, "00");
+            assert!(!idempotent_replay);
+        }
+        other => panic!("esperaba aprobación, got {other:?}"),
+    }
+
+    assert_eq!(account_available(&db, 1), 990_000); // 1_000_000 - 10_000
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
+    assert_eq!(count_rows(&db, "reservations"), 1);
+
+    let conn = db.connection();
+    let (resp, bal, avail, status, expires_at): (String, i64, i64, String, i64) = conn
+        .query_row(
+            "SELECT a.response_code, ac.balance_cents, ac.available_cents, r.status, r.expires_at
+             FROM purchase_authorizations a
+             JOIN reservations r ON r.authorization_id = a.id
+             JOIN accounts ac ON ac.id = a.account_id
+             WHERE a.id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(resp, "00");
+    assert_eq!(bal, 1_000_000, "balance_cents no debe cambiar");
+    assert_eq!(avail, 990_000);
+    assert_eq!(status, "RESERVED");
+    assert_eq!(expires_at, 1_000 + RESERVATION_TTL_SECS);
+}
+
+#[test]
+fn purchase_declines_insufficient_funds_and_persists_no_reservation() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let mut req = base_purchase_request();
+    req.amount_cents = 2_000_000; // mayor que disponible (1_000_000)
+
+    let out = authorize_purchase(&db, &req, 100).unwrap();
+    match out {
+        PurchaseOutcome::Declined {
+            authorization_id,
+            response_code,
+            reason,
+            idempotent_replay,
+        } => {
+            assert!(authorization_id.is_some());
+            assert_eq!(response_code, "51");
+            assert_eq!(reason, DeclineReason::InsufficientFunds);
+            assert!(!idempotent_replay);
+        }
+        other => panic!("esperaba declinación, got {other:?}"),
+    }
+    assert_eq!(account_available(&db, 1), 1_000_000);
+    assert_eq!(count_rows(&db, "reservations"), 0);
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
+}
+
+#[test]
+fn purchase_declines_when_pan_not_found() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let mut req = base_purchase_request();
+    req.pan = "9999999999999999".to_string();
+
+    let out = authorize_purchase(&db, &req, 100).unwrap();
+    match out {
+        PurchaseOutcome::Declined {
+            response_code,
+            reason,
+            ..
+        } => {
+            assert_eq!(response_code, "14");
+            assert_eq!(reason, DeclineReason::PanNotFound);
+        }
+        other => panic!("esperaba declinación, got {other:?}"),
+    }
+    assert_eq!(count_rows(&db, "reservations"), 0);
+}
+
+#[test]
+fn purchase_declines_terminal_or_merchant_mismatch() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+
+    let mut bad_terminal = base_purchase_request();
+    bad_terminal.terminal_id_41 = "TERM9999".to_string();
+    let out = authorize_purchase(&db, &bad_terminal, 100).unwrap();
+    assert!(
+        matches!(out, PurchaseOutcome::Declined { response_code, reason: DeclineReason::TerminalNotFound, .. } if response_code == "58")
+    );
+
+    let mut bad_merchant = base_purchase_request();
+    bad_merchant.stan = "000002".to_string();
+    bad_merchant.merchant_code_42 = "MERCHANT9999".to_string();
+    let out = authorize_purchase(&db, &bad_merchant, 100).unwrap();
+    assert!(
+        matches!(out, PurchaseOutcome::Declined { response_code, reason: DeclineReason::MerchantMismatch, .. } if response_code == "58")
+    );
+}
+
+#[test]
+fn purchase_declines_account_type_mismatch_and_blocked_account() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+
+    // cuenta 1 es SAVINGS; pedir CHECKING debe fallar con 57.
+    let mut req = base_purchase_request();
+    req.processing_code = "002000".to_string();
+    let out = authorize_purchase(&db, &req, 100).unwrap();
+    assert!(
+        matches!(out, PurchaseOutcome::Declined { response_code, reason: DeclineReason::AccountTypeMismatch, .. } if response_code == "57")
+    );
+    assert_eq!(account_available(&db, 1), 1_000_000);
+
+    // cuenta bloqueada
+    let mut blocked = base_purchase_request();
+    blocked.stan = "000003".to_string();
+    {
+        let conn = db.connection();
+        conn.execute("UPDATE accounts SET status = 'BLOCKED' WHERE id = 1", [])
+            .unwrap();
+    }
+    let out = authorize_purchase(&db, &blocked, 100).unwrap();
+    assert!(
+        matches!(out, PurchaseOutcome::Declined { response_code, reason: DeclineReason::CardOrAccountBlocked, .. } if response_code == "57")
+    );
+}
+
+#[test]
+fn purchase_declines_expired_card() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    {
+        let conn = db.connection();
+        conn.execute(
+            "UPDATE cards SET expiry_year = 2000, expiry_month = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let out = authorize_purchase(&db, &base_purchase_request(), 1_700_000_000).unwrap();
+    assert!(
+        matches!(out, PurchaseOutcome::Declined { response_code, reason: DeclineReason::CardExpired, .. } if response_code == "54")
+    );
+}
+
+#[test]
+fn purchase_declines_card_with_expired_status_as_54() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    {
+        let conn = db.connection();
+        conn.execute("UPDATE cards SET status = 'EXPIRED' WHERE id = 1", [])
+            .unwrap();
+    }
+    let out = authorize_purchase(&db, &base_purchase_request(), 100).unwrap();
+    match out {
+        PurchaseOutcome::Declined {
+            authorization_id,
+            response_code,
+            reason,
+            idempotent_replay,
+        } => {
+            assert!(authorization_id.is_some());
+            assert_eq!(response_code, "54");
+            assert_eq!(reason, DeclineReason::CardExpired);
+            assert!(!idempotent_replay);
+        }
+        other => panic!("esperaba declinación por tarjeta expirada, got {other:?}"),
+    }
+    assert_eq!(count_rows(&db, "reservations"), 0);
+}
+
+#[test]
+fn purchase_declines_malformed_pan_without_durable_row() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let mut req = base_purchase_request();
+    req.pan = "NOT_A_PAN".to_string();
+    let out = authorize_purchase(&db, &req, 100).unwrap();
+    match out {
+        PurchaseOutcome::Declined {
+            authorization_id,
+            response_code,
+            reason,
+            ..
+        } => {
+            assert_eq!(authorization_id, None);
+            assert_eq!(response_code, "30");
+            assert_eq!(reason, DeclineReason::MalformedRequest);
+        }
+        other => panic!("esperaba declinación por PAN mal formado, got {other:?}"),
+    }
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 0);
+    assert_eq!(count_rows(&db, "reservations"), 0);
+}
+
+#[test]
+fn purchase_idempotent_same_identity_same_fingerprint_returns_original() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let req = base_purchase_request();
+
+    let first = authorize_purchase(&db, &req, 100).unwrap();
+    let second = authorize_purchase(&db, &req, 200).unwrap();
+
+    let (id1, id2) = match (first, second) {
+        (
+            PurchaseOutcome::Approved {
+                authorization_id: a,
+                idempotent_replay: r1,
+                ..
+            },
+            PurchaseOutcome::Approved {
+                authorization_id: b,
+                idempotent_replay: r2,
+                ..
+            },
+        ) => {
+            assert!(!r1);
+            assert!(r2);
+            (a, b)
+        }
+        other => panic!("esperaba aprobaciones, got {other:?}"),
+    };
+    assert_eq!(id1, id2);
+    assert_eq!(
+        account_available(&db, 1),
+        990_000,
+        "no debe debitar dos veces"
+    );
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
+    assert_eq!(count_rows(&db, "reservations"), 1);
+}
+
+#[test]
+fn purchase_conflict_same_identity_different_fingerprint() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let req = base_purchase_request();
+    let _ = authorize_purchase(&db, &req, 100).unwrap();
+
+    let mut different = req.clone();
+    different.content_fingerprint = [9u8; 32];
+    let out = authorize_purchase(&db, &different, 100).unwrap();
+    match out {
+        PurchaseOutcome::Conflict {
+            existing_authorization_id,
+        } => {
+            assert_eq!(existing_authorization_id, 1);
+        }
+        other => panic!("esperaba conflicto, got {other:?}"),
+    }
+    assert_eq!(account_available(&db, 1), 990_000);
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
+    assert_eq!(count_rows(&db, "reservations"), 1);
+}
+
+#[test]
+fn purchase_expired_reservation_releases_once_and_retry_returns_original() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let req = base_purchase_request();
+    let first = authorize_purchase(&db, &req, 1_000).unwrap();
+    assert!(matches!(
+        first,
+        PurchaseOutcome::Approved {
+            idempotent_replay: false,
+            ..
+        }
+    ));
+    assert_eq!(account_available(&db, 1), 990_000);
+
+    // Avanza el tiempo más allá de la expiración y hace otra compra distinta (misma cuenta)
+    // para forzar la liberación perezosa.
+    let mut other = base_purchase_request();
+    other.stan = "000002".to_string();
+    other.transmission_dt = "0101120100".to_string();
+    let other_out = authorize_purchase(&db, &other, 1_000 + RESERVATION_TTL_SECS + 1).unwrap();
+    assert!(matches!(other_out, PurchaseOutcome::Approved { .. }));
+
+    // La reserva original expiró y liberó 10_000; la nueva compra descontó 10_000.
+    // Neto: 1_000_000 - 10_000 (1ra) + 10_000 (expira) - 10_000 (2da) = 990_000.
+    assert_eq!(account_available(&db, 1), 990_000);
+
+    // Reintento exacto de la primera identidad: devuelve resultado original, NO renueva reserva.
+    let retry = authorize_purchase(&db, &req, 1_000 + RESERVATION_TTL_SECS + 10).unwrap();
+    match retry {
+        PurchaseOutcome::Approved {
+            authorization_id,
+            response_code,
+            idempotent_replay,
+        } => {
+            assert_eq!(authorization_id, 1);
+            assert_eq!(response_code, "00");
+            assert!(idempotent_replay);
+        }
+        other => panic!("esperaba replay aprobado, got {other:?}"),
+    }
+
+    let (status, resolved_at, reservations_count) = {
+        let conn = db.connection();
+        let (status, resolved_at): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT status, resolved_at FROM reservations WHERE authorization_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let reservations_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reservations WHERE authorization_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (status, resolved_at, reservations_count)
+    };
+    assert_eq!(status, "EXPIRED");
+    assert_eq!(resolved_at, Some(1_000 + RESERVATION_TTL_SECS + 1));
+    assert_eq!(
+        reservations_count, 1,
+        "no debe crear otra reserva para el retry"
+    );
+    assert_eq!(
+        account_available(&db, 1),
+        990_000,
+        "no debe volver a descontar ni renovar"
+    );
+}
+
+#[test]
+fn purchase_rollback_on_sql_error_does_not_debit_or_persist() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    // Forzar fallo SQL dentro de la transacción: trigger que aborta el INSERT de reserva.
+    {
+        let conn = db.connection();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_reservation BEFORE INSERT ON reservations
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+    }
+
+    let req = base_purchase_request();
+    let err = authorize_purchase(&db, &req, 100).unwrap_err();
+    match err {
+        DatabaseError::Sqlite(_) | DatabaseError::Constraint(_) => {}
+        other => panic!("esperaba error SQL, got {other:?}"),
+    }
+
+    // rollback completo: sin débito, sin autorización, sin reserva.
+    assert_eq!(account_available(&db, 1), 1_000_000);
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 0);
+    assert_eq!(count_rows(&db, "reservations"), 0);
+}
+
+#[test]
+fn purchase_non_positive_amount_is_rejected_without_durable_row() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let mut req = base_purchase_request();
+    req.amount_cents = 0;
+    let out = authorize_purchase(&db, &req, 100).unwrap();
+    match out {
+        PurchaseOutcome::Declined {
+            authorization_id,
+            response_code,
+            reason,
+            ..
+        } => {
+            assert_eq!(authorization_id, None);
+            assert_eq!(response_code, "12");
+            assert_eq!(reason, DeclineReason::NonPositiveAmount);
+        }
+        other => panic!("esperaba declinación, got {other:?}"),
+    }
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 0);
+}
+
+#[test]
+fn purchase_concurrency_only_one_approval_when_funds_are_limited() {
+    let path = temp_db_path("concurrency");
+    let db = Database::open(&path).unwrap();
+    seed_purchase_catalog(&db);
+    // dejar saldo justo para una compra
+    {
+        let conn = db.connection();
+        conn.execute(
+            "UPDATE accounts SET balance_cents = 10000, available_cents = 10000 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+
+    let path_a = path.clone();
+    let path_b = path.clone();
+    let h1 = std::thread::spawn(move || {
+        let db = Database::open(&path_a).unwrap();
+        let mut req = base_purchase_request();
+        req.stan = "000010".to_string();
+        req.content_fingerprint = [1u8; 32];
+        authorize_purchase(&db, &req, 100)
+    });
+    let h2 = std::thread::spawn(move || {
+        let db = Database::open(&path_b).unwrap();
+        let mut req = base_purchase_request();
+        req.stan = "000011".to_string();
+        req.transmission_dt = "0101120001".to_string();
+        req.content_fingerprint = [2u8; 32];
+        authorize_purchase(&db, &req, 100)
+    });
+
+    let r1 = h1.join().unwrap().unwrap();
+    let r2 = h2.join().unwrap().unwrap();
+
+    let mut approved = 0;
+    let mut declined = 0;
+    for r in [r1, r2] {
+        match r {
+            PurchaseOutcome::Approved { .. } => approved += 1,
+            PurchaseOutcome::Declined {
+                response_code,
+                reason,
+                ..
+            } => {
+                assert_eq!(response_code, "51");
+                assert_eq!(reason, DeclineReason::InsufficientFunds);
+                declined += 1;
+            }
+            other => panic!("resultado inesperado: {other:?}"),
+        }
+    }
+    assert_eq!(approved, 1);
+    assert_eq!(declined, 1);
+
+    let db = Database::open(&path).unwrap();
+    assert_eq!(account_available(&db, 1), 0);
+    assert_eq!(count_rows(&db, "reservations"), 1);
+    let auths = count_rows(&db, "purchase_authorizations");
+    assert_eq!(auths, 2); // una aprobada y una rechazada durable
+
+    drop(db);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+}
+
+#[test]
+fn purchase_uses_rtrim_identity_and_is_idempotent_for_padded_terminal() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let mut req = base_purchase_request();
+    req.terminal_id_41 = "TERM0001        ".to_string(); // padded as on wire (16 chars)
+    let first = authorize_purchase(&db, &req, 100).unwrap();
+    let second = authorize_purchase(&db, &req, 200).unwrap();
+    assert!(matches!(
+        first,
+        PurchaseOutcome::Approved {
+            idempotent_replay: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        second,
+        PurchaseOutcome::Approved {
+            idempotent_replay: true,
+            ..
+        }
+    ));
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
 }

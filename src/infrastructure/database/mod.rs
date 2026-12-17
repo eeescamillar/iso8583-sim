@@ -5,10 +5,14 @@
 //! contienen SQL directo ni dependen de este módulo.
 pub mod connection;
 pub mod migrations;
+pub mod purchase;
 pub mod repositories;
 pub mod seed;
 
 pub use connection::{Database, DatabaseError};
+pub use purchase::{
+    DeclineReason, PurchaseOutcome, PurchaseRequest, RESERVATION_TTL_SECS, authorize_purchase,
+};
 
 #[cfg(test)]
 mod tests;
