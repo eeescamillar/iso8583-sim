@@ -1080,17 +1080,18 @@ fn insert_v2_prereqs(conn: &rusqlite::Connection) {
     .unwrap();
 }
 
-fn insert_authorization(
-    conn: &rusqlite::Connection,
+struct TestAuthRow<'a> {
     id: i64,
-    stan: &str,
-    response_code: &str,
+    stan: &'a str,
+    response_code: &'a str,
     terminal_id: Option<i64>,
     merchant_id: Option<i64>,
     card_id: Option<i64>,
     account_id: Option<i64>,
     amount_cents: i64,
-) {
+}
+
+fn insert_authorization(conn: &rusqlite::Connection, row: TestAuthRow<'_>) {
     conn.execute(
         "INSERT INTO purchase_authorizations (
             id, terminal_id_41, mti, stan, transmission_dt, processing_code,
@@ -1100,15 +1101,15 @@ fn insert_authorization(
         ) VALUES (?1, 'TERM0001', '0200', ?2, '0101120000', '000000',
             ?3, 'COP', 'MERCHANT0001', ?4, ?5, ?6, ?7, ?8, 1, ?9, 1000)",
         rusqlite::params![
-            id,
-            stan,
-            amount_cents,
-            terminal_id,
-            merchant_id,
-            card_id,
-            account_id,
-            vec![id as u8; 32],
-            response_code
+            row.id,
+            row.stan,
+            row.amount_cents,
+            row.terminal_id,
+            row.merchant_id,
+            row.card_id,
+            row.account_id,
+            vec![row.id as u8; 32],
+            row.response_code
         ],
     )
     .unwrap();
@@ -1183,14 +1184,16 @@ fn purchase_authorization_constraints() {
 
     insert_authorization(
         &conn,
-        1,
-        "000001",
-        "00",
-        Some(1),
-        Some(1),
-        Some(1),
-        Some(1),
-        1000,
+        TestAuthRow {
+            id: 1,
+            stan: "000001",
+            response_code: "00",
+            terminal_id: Some(1),
+            merchant_id: Some(1),
+            card_id: Some(1),
+            account_id: Some(1),
+            amount_cents: 1000,
+        },
     );
 
     // unicidad de identidad durable
@@ -1381,14 +1384,16 @@ fn reservation_constraints_and_composite_fk() {
     insert_v2_prereqs(&conn);
     insert_authorization(
         &conn,
-        1,
-        "000001",
-        "00",
-        Some(1),
-        Some(1),
-        Some(1),
-        Some(1),
-        1000,
+        TestAuthRow {
+            id: 1,
+            stan: "000001",
+            response_code: "00",
+            terminal_id: Some(1),
+            merchant_id: Some(1),
+            card_id: Some(1),
+            account_id: Some(1),
+            amount_cents: 1000,
+        },
     );
     conn.execute(
         "INSERT INTO accounts (id, account_type, currency, status, balance_cents, available_cents, credit_limit_cents)
