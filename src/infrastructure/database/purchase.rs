@@ -254,18 +254,19 @@ fn authorize_purchase_tx(
     // 3) Resolver terminal/comercio.
     let terminal = find_terminal(tx, &terminal_id_41)?;
     let Some(terminal) = terminal else {
-        let id = insert_declined(
+        let params = InsertParams {
             tx,
-            &terminal_id_41,
+            terminal_id_41: &terminal_id_41,
             req,
-            &merchant_code_42,
-            None,
-            None,
-            None,
-            None,
-            "58",
+            merchant_code_42: &merchant_code_42,
+            terminal_id: None,
+            merchant_id: None,
+            card_id: None,
+            account_id: None,
+            response_code: "58",
             now,
-        )?;
+        };
+        let id = insert_authorization_row(params)?;
         return Ok(PurchaseOutcome::Declined {
             authorization_id: Some(id),
             response_code: "58".to_string(),
@@ -280,18 +281,19 @@ fn authorize_purchase_tx(
         .map(|c| c == merchant_code_42)
         .unwrap_or(false);
     if !merchant_ok {
-        let id = insert_declined(
+        let params = InsertParams {
             tx,
-            &terminal_id_41,
+            terminal_id_41: &terminal_id_41,
             req,
-            &merchant_code_42,
-            Some(terminal.terminal_id),
-            Some(terminal.merchant_id),
-            None,
-            None,
-            "58",
+            merchant_code_42: &merchant_code_42,
+            terminal_id: Some(terminal.terminal_id),
+            merchant_id: Some(terminal.merchant_id),
+            card_id: None,
+            account_id: None,
+            response_code: "58",
             now,
-        )?;
+        };
+        let id = insert_authorization_row(params)?;
         return Ok(PurchaseOutcome::Declined {
             authorization_id: Some(id),
             response_code: "58".to_string(),
@@ -312,18 +314,19 @@ fn authorize_purchase_tx(
     };
     let card = find_card_by_pan(tx, pan.as_str())?;
     let Some(card) = card else {
-        let id = insert_declined(
+        let params = InsertParams {
             tx,
-            &terminal_id_41,
+            terminal_id_41: &terminal_id_41,
             req,
-            &merchant_code_42,
-            Some(terminal.terminal_id),
-            Some(terminal.merchant_id),
-            None,
-            None,
-            "14",
+            merchant_code_42: &merchant_code_42,
+            terminal_id: Some(terminal.terminal_id),
+            merchant_id: Some(terminal.merchant_id),
+            card_id: None,
+            account_id: None,
+            response_code: "14",
             now,
-        )?;
+        };
+        let id = insert_authorization_row(params)?;
         return Ok(PurchaseOutcome::Declined {
             authorization_id: Some(id),
             response_code: "14".to_string(),
@@ -344,18 +347,19 @@ fn authorize_purchase_tx(
 
     // 6) Reglas de negocio (persistibles).
     if card.status == "EXPIRED" || is_card_expired(card.expiry_year, card.expiry_month, now) {
-        let id = insert_declined(
+        let params = InsertParams {
             tx,
-            &terminal_id_41,
+            terminal_id_41: &terminal_id_41,
             req,
-            &merchant_code_42,
-            Some(terminal.terminal_id),
-            Some(terminal.merchant_id),
-            Some(card.card_id),
-            Some(card.account_id),
-            "54",
+            merchant_code_42: &merchant_code_42,
+            terminal_id: Some(terminal.terminal_id),
+            merchant_id: Some(terminal.merchant_id),
+            card_id: Some(card.card_id),
+            account_id: Some(card.account_id),
+            response_code: "54",
             now,
-        )?;
+        };
+        let id = insert_authorization_row(params)?;
         return Ok(PurchaseOutcome::Declined {
             authorization_id: Some(id),
             response_code: "54".to_string(),
@@ -365,18 +369,19 @@ fn authorize_purchase_tx(
     }
 
     if card.status != "ACTIVE" || account.status != "ACTIVE" {
-        let id = insert_declined(
+        let params = InsertParams {
             tx,
-            &terminal_id_41,
+            terminal_id_41: &terminal_id_41,
             req,
-            &merchant_code_42,
-            Some(terminal.terminal_id),
-            Some(terminal.merchant_id),
-            Some(card.card_id),
-            Some(card.account_id),
-            "57",
+            merchant_code_42: &merchant_code_42,
+            terminal_id: Some(terminal.terminal_id),
+            merchant_id: Some(terminal.merchant_id),
+            card_id: Some(card.card_id),
+            account_id: Some(card.account_id),
+            response_code: "57",
             now,
-        )?;
+        };
+        let id = insert_authorization_row(params)?;
         return Ok(PurchaseOutcome::Declined {
             authorization_id: Some(id),
             response_code: "57".to_string(),
@@ -399,18 +404,19 @@ fn authorize_purchase_tx(
 
     if let Some(required) = required_account_type(&req.processing_code) {
         if account.account_type != required {
-            let id = insert_declined(
+            let params = InsertParams {
                 tx,
-                &terminal_id_41,
+                terminal_id_41: &terminal_id_41,
                 req,
-                &merchant_code_42,
-                Some(terminal.terminal_id),
-                Some(terminal.merchant_id),
-                Some(card.card_id),
-                Some(card.account_id),
-                "57",
+                merchant_code_42: &merchant_code_42,
+                terminal_id: Some(terminal.terminal_id),
+                merchant_id: Some(terminal.merchant_id),
+                card_id: Some(card.card_id),
+                account_id: Some(card.account_id),
+                response_code: "57",
                 now,
-            )?;
+            };
+            let id = insert_authorization_row(params)?;
             return Ok(PurchaseOutcome::Declined {
                 authorization_id: Some(id),
                 response_code: "57".to_string(),
@@ -445,18 +451,19 @@ fn authorize_purchase_tx(
         } else {
             ("51", DeclineReason::InsufficientFunds)
         };
-        let id = insert_declined(
+        let params = InsertParams {
             tx,
-            &terminal_id_41,
+            terminal_id_41: &terminal_id_41,
             req,
-            &merchant_code_42,
-            Some(terminal.terminal_id),
-            Some(terminal.merchant_id),
-            Some(card.card_id),
-            Some(card.account_id),
-            code,
+            merchant_code_42: &merchant_code_42,
+            terminal_id: Some(terminal.terminal_id),
+            merchant_id: Some(terminal.merchant_id),
+            card_id: Some(card.card_id),
+            account_id: Some(card.account_id),
+            response_code: code,
             now,
-        )?;
+        };
+        let id = insert_authorization_row(params)?;
         return Ok(PurchaseOutcome::Declined {
             authorization_id: Some(id),
             response_code: code.to_string(),
@@ -465,18 +472,19 @@ fn authorize_purchase_tx(
         });
     }
 
-    let auth_id = insert_authorization_row(
+    let params = InsertParams {
         tx,
-        &terminal_id_41,
+        terminal_id_41: &terminal_id_41,
         req,
-        &merchant_code_42,
-        Some(terminal.terminal_id),
-        Some(terminal.merchant_id),
-        Some(card.card_id),
-        Some(card.account_id),
-        "00",
+        merchant_code_42: &merchant_code_42,
+        terminal_id: Some(terminal.terminal_id),
+        merchant_id: Some(terminal.merchant_id),
+        card_id: Some(card.card_id),
+        account_id: Some(card.account_id),
+        response_code: "00",
         now,
-    )?;
+    };
+    let auth_id = insert_authorization_row(params)?;
 
     let expires_at = now
         .checked_add(RESERVATION_TTL_SECS)
@@ -704,70 +712,49 @@ fn expire_reservations(tx: &Connection, account_id: i64, now: i64) -> Result<(),
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_declined(
-    tx: &Connection,
-    terminal_id_41: &str,
-    req: &PurchaseRequest,
-    merchant_code_42: &str,
+/// Parámetros agrupados para inserción de decisiones y autorizaciones.
+/// Evita repetir la misma firma en múltiples puntos del flujo transaccional.
+#[derive(Clone, Debug)]
+struct InsertParams<'a> {
+    tx: &'a Connection,
+    terminal_id_41: &'a str,
+    req: &'a PurchaseRequest,
+    merchant_code_42: &'a str,
     terminal_id: Option<i64>,
     merchant_id: Option<i64>,
     card_id: Option<i64>,
     account_id: Option<i64>,
-    response_code: &str,
+    response_code: &'a str,
     now: i64,
-) -> Result<i64, DatabaseError> {
-    insert_authorization_row(
-        tx,
-        terminal_id_41,
-        req,
-        merchant_code_42,
-        terminal_id,
-        merchant_id,
-        card_id,
-        account_id,
-        response_code,
-        now,
-    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_authorization_row(
-    tx: &Connection,
-    terminal_id_41: &str,
-    req: &PurchaseRequest,
-    merchant_code_42: &str,
-    terminal_id: Option<i64>,
-    merchant_id: Option<i64>,
-    card_id: Option<i64>,
-    account_id: Option<i64>,
-    response_code: &str,
-    now: i64,
-) -> Result<i64, DatabaseError> {
-    tx.execute(
-        "INSERT INTO purchase_authorizations (
+fn insert_authorization_row(params: InsertParams) -> Result<i64, DatabaseError> {
+    params
+        .tx
+        .execute(
+            "INSERT INTO purchase_authorizations (
             terminal_id_41, mti, stan, transmission_dt, processing_code,
             amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
             card_id, account_id, content_fingerprint, fingerprint_version,
             response_code, created_at
         ) VALUES (?1, '0200', ?2, ?3, ?4, ?5, 'COP', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![
-            terminal_id_41,
-            req.stan,
-            req.transmission_dt,
-            req.processing_code,
-            req.amount_cents,
-            merchant_code_42,
-            terminal_id,
-            merchant_id,
-            card_id,
-            account_id,
-            req.content_fingerprint.as_slice(),
-            req.fingerprint_version,
-            response_code,
-            now,
-        ],
-    )
-    .map_err(DatabaseError::from_sqlite)?;
-    Ok(tx.last_insert_rowid())
+            params![
+                params.terminal_id_41,
+                params.req.stan,
+                params.req.transmission_dt,
+                params.req.processing_code,
+                params.req.amount_cents,
+                params.merchant_code_42,
+                params.terminal_id,
+                params.merchant_id,
+                params.card_id,
+                params.account_id,
+                params.req.content_fingerprint.as_slice(),
+                params.req.fingerprint_version,
+                params.response_code,
+                params.now,
+            ],
+        )
+        .map_err(DatabaseError::from_sqlite)?;
+    Ok(params.tx.last_insert_rowid())
 }
