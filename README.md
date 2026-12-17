@@ -163,9 +163,11 @@ account. An exact retry returns the saved decision, including after a switch
 restart. Reusing the same financial identity with different content returns
 `30`. Database errors return `96` and are not stored as business decisions.
 
-The database does not store PAN or Track 2 in columns. It stores a SHA-256
-purchase fingerprint for durable idempotency; that digest is not anonymization
-and should not be treated as a security boundary.
+The synthetic demo catalog stores PANs in `cards.pan` (for lookup). The
+purchase authorization table does not store PAN or Track 2 columns; it stores a
+SHA-256 purchase fingerprint for durable idempotency. That digest is not
+anonymization and should not be treated as a security boundary. Keep all data
+synthetic; do not use real PANs.
 
 ## Architecture
 

@@ -114,8 +114,10 @@ transacción; los rechazos de negocio durables se guardan sin reserva. Una
 repetición con la misma identidad y contenido devuelve la decisión existente;
 la misma identidad con contenido distinto se rechaza con `30`. La reserva tiene
 un TTL de 900 segundos y su vencimiento se procesa perezosamente en una
-autorización posterior para esa cuenta. La base no guarda PAN ni Track 2 en
-columnas.
+autorización posterior para esa cuenta. El catálogo sintético guarda PAN en `cards.pan` (para la búsqueda). La tabla de
+autorizaciones de compra no guarda columnas de PAN ni Track 2; guarda una
+huella SHA-256 para idempotencia durable. Esa huella no es anonimización ni un
+límite de seguridad. Usa solo datos sintéticos; no uses PAN reales.
 
 El pool y los timeouts se ajustan sin recompilar. Ambas unidades de tiempo son
 milisegundos y los valores deben ser mayores que cero:
@@ -511,10 +513,10 @@ autenticación real entre entidades. No uses este material ni este MAC para
 proteger transacciones reales.
 
 El modo SQLite tampoco convierte el simulador en un sistema de pagos seguro:
-la base y el transporte TCP no añaden cifrado TLS ni un HSM real. PAN y Track 2
-no se guardan en columnas, pero la huella SHA-256 de la compra no es un método
-de anonimización ni debe tratarse como una protección criptográfica de esos
-datos.
+la base y el transporte TCP no añaden cifrado TLS ni un HSM real. El catálogo
+sintético guarda PAN en `cards.pan`; la tabla de autorizaciones no guarda columnas
+de PAN ni Track 2, solo una huella SHA-256 para idempotencia durable. Esa huella
+no es anonimización ni una protección criptográfica; usa solo datos sintéticos.
 
 ## Limitaciones conocidas
 
