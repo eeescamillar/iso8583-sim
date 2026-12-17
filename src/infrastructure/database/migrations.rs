@@ -32,11 +32,18 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "catalogo financiero inicial",
-    sql: include_str!("migrations/0001_catalog.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "catalogo financiero inicial",
+        sql: include_str!("migrations/0001_catalog.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "autorizaciones de compra y reservas",
+        sql: include_str!("migrations/0002_authorizations.sql"),
+    },
+];
 
 /// Devuelve `true` si la tabla `schema_migrations` ya tiene la columna
 /// `sql_checksum`.

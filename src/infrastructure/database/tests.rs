@@ -777,14 +777,27 @@ fn legacy_v1_without_checksum_is_backfilled_and_migrations_remain_idempotent() {
     );
     assert_eq!(checksum, expected);
 
-    // Reaplicar no debe fallar ni duplicar filas.
+    // v2 se aplica como migración pendiente y no se duplica al reaplicar.
+    let v2_checksum: String = connection
+        .query_row(
+            "SELECT sql_checksum FROM schema_migrations WHERE version = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected_v2 = format!(
+        "{:08x}",
+        super::migrations::sql_checksum(include_str!("migrations/0002_authorizations.sql"))
+    );
+    assert_eq!(v2_checksum, expected_v2);
+
     super::migrations::apply(&mut connection).unwrap();
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
 }
 
 #[test]
@@ -811,4 +824,627 @@ fn legacy_unknown_version_without_checksum_returns_migration_mismatch() {
         err,
         DatabaseError::MigrationMismatch { version: 999, .. }
     ));
+}
+
+fn raw_conn_with_fk() -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn
+}
+
+fn apply_v1_only(conn: &mut rusqlite::Connection) {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            sql_checksum TEXT NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );",
+    )
+    .unwrap();
+    conn.execute_batch(include_str!("migrations/0001_catalog.sql"))
+        .unwrap();
+    let checksum = format!(
+        "{:08x}",
+        super::migrations::sql_checksum(include_str!("migrations/0001_catalog.sql"))
+    );
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name, sql_checksum) VALUES (1, 'catalogo financiero inicial', ?1)",
+        rusqlite::params![checksum],
+    )
+    .unwrap();
+}
+
+#[test]
+fn new_db_applies_v1_and_v2() {
+    let db = temp_db();
+    let conn = db.connection();
+    let versions: Vec<i64> = {
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(versions, vec![1, 2]);
+
+    let tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('purchase_authorizations','reservations') ORDER BY name")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(tables, vec!["purchase_authorizations", "reservations"]);
+}
+
+#[test]
+fn v1_db_migrates_to_v2_preserving_catalog_data() {
+    let mut conn = raw_conn_with_fk();
+    apply_v1_only(&mut conn);
+    conn.execute(
+        "INSERT INTO merchants (id, name) VALUES (1, 'Café Sintético Central')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO issuers (id, name) VALUES (1, 'Banco Sintético Andino')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO bins (id, prefix, issuer_id) VALUES (1, '000001', 1)",
+        [],
+    )
+    .unwrap();
+
+    super::migrations::apply(&mut conn).unwrap();
+
+    let (id, name, code): (i64, String, Option<String>) = conn
+        .query_row(
+            "SELECT id, name, merchant_code_42 FROM merchants WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(id, 1);
+    assert_eq!(name, "Café Sintético Central");
+    assert_eq!(
+        code, None,
+        "v2 no debe inventar códigos para datos existentes"
+    );
+
+    let issuer_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM issuers", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(issuer_count, 1);
+    let bin_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bins", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(bin_count, 1);
+
+    // Idempotente
+    super::migrations::apply(&mut conn).unwrap();
+    let versions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(versions, 2);
+}
+
+fn temp_db_path(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("iso8583-sim-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    dir.join(format!("{name}-{}-{nanos}.db", std::process::id()))
+}
+
+fn insert_legacy_seed_v1(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "INSERT INTO issuers (id, name) VALUES (1, 'Banco Sintético Andino');
+         INSERT INTO bins (id, prefix, issuer_id) VALUES (1, '000001', 1),(2,'400000',1),(3,'539999',1);
+         INSERT INTO merchants (id, name) VALUES (1, 'Café Sintético Central'), (2, 'Mercado de Pruebas');
+         INSERT INTO terminals (id, terminal_id_41, merchant_id) VALUES (1,'TERM0001',1),(2,'TERM0002',2),(3,'TERM0003',2);
+         INSERT INTO accounts (id, account_type, currency, status, balance_cents, available_cents, credit_limit_cents) VALUES
+            (1,'SAVINGS','COP','ACTIVE',1000000,1000000,NULL),
+            (2,'CHECKING','COP','ACTIVE',250000,250000,NULL),
+            (3,'CREDIT','COP','ACTIVE',0,2000000,2000000);
+         INSERT INTO cards (id, pan, bin_id, account_id, status, expiry_year, expiry_month) VALUES
+            (1,'0000010000000001',1,1,'ACTIVE',2030,12),
+            (2,'4000000000000002',2,2,'ACTIVE',2029,6),
+            (3,'5399990000000003',3,3,'ACTIVE',2031,1);",
+    )
+    .unwrap();
+}
+
+#[test]
+fn seed_backfills_legacy_merchant_codes_and_preserves_custom_values() {
+    let path = temp_db_path("legacy-seed");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sql_checksum TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);",
+        )
+        .unwrap();
+        conn.execute_batch(include_str!("migrations/0001_catalog.sql"))
+            .unwrap();
+        let checksum = format!(
+            "{:08x}",
+            super::migrations::sql_checksum(include_str!("migrations/0001_catalog.sql"))
+        );
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, sql_checksum) VALUES (1, 'catalogo financiero inicial', ?1)",
+            rusqlite::params![checksum],
+        )
+        .unwrap();
+        insert_legacy_seed_v1(&conn);
+    }
+
+    let db = Database::open(&path).unwrap(); // aplica v2
+    seed::seed_synthetic(&db).unwrap();
+    seed::seed_synthetic(&db).unwrap();
+
+    {
+        let conn = db.connection();
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, name, merchant_code_42 FROM merchants ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    1,
+                    "Café Sintético Central".to_string(),
+                    Some("MERCHANT0001".to_string()),
+                ),
+                (
+                    2,
+                    "Mercado de Pruebas".to_string(),
+                    Some("MERCHANT0002".to_string()),
+                ),
+            ]
+        );
+
+        // No sobrescribe un código ya configurado distinto.
+        conn.execute(
+            "UPDATE merchants SET merchant_code_42 = 'CUSTOM0001' WHERE id = 1 AND name = 'Café Sintético Central'",
+            [],
+        )
+        .unwrap();
+    }
+    seed::seed_synthetic(&db).unwrap();
+    let code: String = {
+        let conn = db.connection();
+        conn.query_row(
+            "SELECT merchant_code_42 FROM merchants WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(code, "CUSTOM0001");
+
+    drop(db);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+}
+
+fn insert_v2_prereqs(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO issuers (id, name) VALUES (1, 'Banco Sintético Andino')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO bins (id, prefix, issuer_id) VALUES (1, '000001', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO merchants (id, name, merchant_code_42) VALUES (1, 'Café Sintético Central', 'MERCHANT0001')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO terminals (id, terminal_id_41, merchant_id) VALUES (1, 'TERM0001', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO accounts (id, account_type, currency, status, balance_cents, available_cents, credit_limit_cents)
+         VALUES (1, 'SAVINGS', 'COP', 'ACTIVE', 100000, 100000, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cards (id, pan, bin_id, account_id, status, expiry_year, expiry_month)
+         VALUES (1, '0000010000000001', 1, 1, 'ACTIVE', 2030, 12)",
+        [],
+    )
+    .unwrap();
+}
+
+fn insert_authorization(
+    conn: &rusqlite::Connection,
+    id: i64,
+    stan: &str,
+    response_code: &str,
+    terminal_id: Option<i64>,
+    merchant_id: Option<i64>,
+    card_id: Option<i64>,
+    account_id: Option<i64>,
+    amount_cents: i64,
+) {
+    conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (?1, 'TERM0001', '0200', ?2, '0101120000', '000000',
+            ?3, 'COP', 'MERCHANT0001', ?4, ?5, ?6, ?7, ?8, 1, ?9, 1000)",
+        rusqlite::params![
+            id,
+            stan,
+            amount_cents,
+            terminal_id,
+            merchant_id,
+            card_id,
+            account_id,
+            vec![id as u8; 32],
+            response_code
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn merchant_code_42_constraints() {
+    let db = temp_db();
+    let conn = db.connection();
+    conn.execute(
+        "INSERT INTO merchants (id, name) VALUES (1, 'Comercio A')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO merchants (id, name) VALUES (2, 'Comercio B')",
+        [],
+    )
+    .unwrap();
+
+    conn.execute(
+        "UPDATE merchants SET merchant_code_42 = 'MERC0001' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let dup = conn.execute(
+        "UPDATE merchants SET merchant_code_42 = 'MERC0001' WHERE id = 2",
+        [],
+    );
+    assert!(dup.is_err(), "código duplicado debe fallar");
+
+    conn.execute(
+        "UPDATE merchants SET merchant_code_42 = NULL WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE merchants SET merchant_code_42 = NULL WHERE id = 2",
+        [],
+    )
+    .unwrap();
+
+    let trailing = conn.execute(
+        "UPDATE merchants SET merchant_code_42 = 'MERC0001 ' WHERE id = 1",
+        [],
+    );
+    assert!(trailing.is_err(), "padding final no permitido");
+
+    let non_ascii = conn.execute(
+        "UPDATE merchants SET merchant_code_42 = 'MERC\t001' WHERE id = 1",
+        [],
+    );
+    assert!(non_ascii.is_err(), "control chars no permitidos");
+
+    let empty = conn.execute(
+        "UPDATE merchants SET merchant_code_42 = '' WHERE id = 1",
+        [],
+    );
+    assert!(empty.is_err());
+    let too_long = conn.execute(
+        "UPDATE merchants SET merchant_code_42 = '1234567890123456' WHERE id = 1",
+        [],
+    );
+    assert!(too_long.is_err());
+}
+
+#[test]
+fn purchase_authorization_constraints() {
+    let db = temp_db();
+    let conn = db.connection();
+    insert_v2_prereqs(&conn);
+
+    insert_authorization(
+        &conn,
+        1,
+        "000001",
+        "00",
+        Some(1),
+        Some(1),
+        Some(1),
+        Some(1),
+        1000,
+    );
+
+    // unicidad de identidad durable
+    let dup = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (2, 'TERM0001', '0200', '000001', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001', 1, 1, 1, 1, ?1, 1, '00', 1000)",
+        rusqlite::params![vec![9u8; 32]],
+    );
+    assert!(dup.is_err());
+
+    // MTI solo 0200
+    let bad_mti = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (3, 'TERM0001', '0100', '000002', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![2u8; 32]],
+    );
+    assert!(bad_mti.is_err());
+
+    // monto > 0
+    let zero_amount = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (4, 'TERM0001', '0200', '000003', '0101120000', '000000',
+            0, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![3u8; 32]],
+    );
+    assert!(zero_amount.is_err());
+
+    // moneda COP
+    let bad_currency = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (5, 'TERM0001', '0200', '000004', '0101120000', '000000',
+            1000, 'USD', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![4u8; 32]],
+    );
+    assert!(bad_currency.is_err());
+
+    // 96 no durable
+    let bad_96 = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (6, 'TERM0001', '0200', '000005', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '96', 1000)",
+        rusqlite::params![vec![5u8; 32]],
+    );
+    assert!(bad_96.is_err());
+
+    // P-3 limitado
+    let bad_p3 = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (7, 'TERM0001', '0200', '000006', '0101120000', '999999',
+            1000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![6u8; 32]],
+    );
+    assert!(bad_p3.is_err());
+
+    // P-41 usa rtrim (no trim): el padding final se rechaza...
+    let trailing_p41 = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (8, 'TERM0001 ', '0200', '000007', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![7u8; 32]],
+    );
+    assert!(
+        trailing_p41.is_err(),
+        "padding final en P-41 debe rechazarse"
+    );
+
+    // ...pero un espacio inicial se conserva (rtrim no lo quita).
+    conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (12, ' TERM0001', '0200', '000011', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![12u8; 32]],
+    )
+    .unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT terminal_id_41 FROM purchase_authorizations WHERE id = 12",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, " TERM0001");
+
+    // P-42 debe estar normalizado (sin padding final)
+    let bad_p42 = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (11, 'TERM0001', '0200', '000010', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001 ', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![11u8; 32]],
+    );
+    assert!(bad_p42.is_err());
+
+    // P-42 en autorizaciones también exige ASCII imprimible
+    let bad_p42_ascii = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (13, 'TERM0001', '0200', '000012', '0101120000', '000000',
+            1000, 'COP', 'MERC\t0001', NULL, NULL, NULL, NULL, ?1, 1, '12', 1000)",
+        rusqlite::params![vec![13u8; 32]],
+    );
+    assert!(bad_p42_ascii.is_err(), "P-42 con control char debe fallar");
+
+    // aprobación requiere refs completas
+    let incomplete_approval = conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (9, 'TERM0001', '0200', '000008', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001', 1, 1, NULL, 1, ?1, 1, '00', 1000)",
+        rusqlite::params![vec![8u8; 32]],
+    );
+    assert!(incomplete_approval.is_err());
+
+    // rechazo temprano con refs NULL permitido
+    conn.execute(
+        "INSERT INTO purchase_authorizations (
+            id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+            card_id, account_id, content_fingerprint, fingerprint_version,
+            response_code, created_at
+        ) VALUES (10, 'TERM0001', '0200', '000009', '0101120000', '000000',
+            1000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '14', 1000)",
+        rusqlite::params![vec![10u8; 32]],
+    )
+    .unwrap();
+
+    let cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(purchase_authorizations)")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    assert!(
+        !cols
+            .iter()
+            .any(|c| c.contains("pan") || c.contains("track"))
+    );
+}
+
+#[test]
+fn reservation_constraints_and_composite_fk() {
+    let db = temp_db();
+    let conn = db.connection();
+    insert_v2_prereqs(&conn);
+    insert_authorization(
+        &conn,
+        1,
+        "000001",
+        "00",
+        Some(1),
+        Some(1),
+        Some(1),
+        Some(1),
+        1000,
+    );
+    conn.execute(
+        "INSERT INTO accounts (id, account_type, currency, status, balance_cents, available_cents, credit_limit_cents)
+         VALUES (2, 'SAVINGS', 'COP', 'ACTIVE', 100000, 100000, NULL)",
+        [],
+    )
+    .unwrap();
+
+    conn.execute(
+        "INSERT INTO reservations (id, authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+         VALUES (1, 1, 1, 1000, 'RESERVED', 1000, 1900, NULL)",
+        [],
+    )
+    .unwrap();
+
+    let wrong_account = conn.execute(
+        "INSERT INTO reservations (id, authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+         VALUES (2, 1, 2, 1000, 'RESERVED', 1000, 1900, NULL)",
+        [],
+    );
+    assert!(wrong_account.is_err());
+
+    conn.execute("DELETE FROM reservations WHERE id = 1", [])
+        .unwrap();
+    let wrong_amount = conn.execute(
+        "INSERT INTO reservations (id, authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+         VALUES (3, 1, 1, 999, 'RESERVED', 1000, 1900, NULL)",
+        [],
+    );
+    assert!(wrong_amount.is_err());
+
+    let same_ts = conn.execute(
+        "INSERT INTO reservations (id, authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+         VALUES (4, 1, 1, 1000, 'RESERVED', 1000, 1000, NULL)",
+        [],
+    );
+    assert!(same_ts.is_err());
+
+    let captured = conn.execute(
+        "INSERT INTO reservations (id, authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+         VALUES (5, 1, 1, 1000, 'CAPTURED', 1000, 1900, 1200)",
+        [],
+    );
+    assert!(captured.is_err());
+
+    let reserved_with_resolved = conn.execute(
+        "INSERT INTO reservations (id, authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+         VALUES (6, 1, 1, 1000, 'RESERVED', 1000, 1900, 1200)",
+        [],
+    );
+    assert!(reserved_with_resolved.is_err());
+
+    let released_without_resolved = conn.execute(
+        "INSERT INTO reservations (id, authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+         VALUES (7, 1, 1, 1000, 'RELEASED', 1000, 1900, NULL)",
+        [],
+    );
+    assert!(released_without_resolved.is_err());
 }

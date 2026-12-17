@@ -20,6 +20,12 @@ INSERT OR IGNORE INTO merchants (id, name) VALUES
     (1, 'Café Sintético Central'),
     (2, 'Mercado de Pruebas');
 
+-- Completa P-42 solo para filas sintéticas conocidas que aún no lo tienen.
+UPDATE merchants SET merchant_code_42 = 'MERCHANT0001'
+    WHERE id = 1 AND name = 'Café Sintético Central' AND merchant_code_42 IS NULL;
+UPDATE merchants SET merchant_code_42 = 'MERCHANT0002'
+    WHERE id = 2 AND name = 'Mercado de Pruebas' AND merchant_code_42 IS NULL;
+
 INSERT OR IGNORE INTO terminals (id, terminal_id_41, merchant_id) VALUES
     (1, 'TERM0001', 1),
     (2, 'TERM0002', 2),
