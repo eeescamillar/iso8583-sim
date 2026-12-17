@@ -81,6 +81,10 @@ struct Cli {
     #[arg(long = "admin-mac-policy", value_enum, default_value_t = CliMacPolicy::Optional)]
     admin_mac_policy: CliMacPolicy,
 
+    /// Base SQLite del catálogo financiero. Si se omite, el switch funciona sin DB.
+    #[arg(long = "db", value_name = "RUTA")]
+    db: Option<PathBuf>,
+
     /// Muestra esta ayuda.
     #[arg(short = 'h', long, action = clap::ArgAction::Help)]
     help: Option<bool>,
@@ -134,6 +138,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         read_timeout = ?options.config.read_timeout,
         write_timeout = ?options.config.write_timeout,
         state = ?options.config.state_file,
+        db = ?options.config.db_path,
         "switch escuchando"
     );
     serve(listener, options.config)?;
@@ -155,6 +160,7 @@ fn options_from_cli(cli: Cli) -> io::Result<SwitchOptions> {
         write_timeout: cli.write_timeout.unwrap_or(defaults.write_timeout),
         mac_key_management_policy: cli.admin_mac_policy.into(),
         state_file: cli.state,
+        db_path: cli.db,
         replay: ReplayLimits::default_limits(),
     };
     config.validate()?;
@@ -326,6 +332,7 @@ mod tests {
         for flag in [
             "--addr",
             "--state",
+            "--db",
             "--workers",
             "--queue-capacity",
             "--read-timeout-ms",
@@ -346,6 +353,7 @@ mod tests {
         assert!(help.contains("required"));
         assert!(help.contains("disabled"));
         assert!(help.contains("sólo afecta a 161-164"));
+        assert!(help.contains("--db"));
         assert!(help.contains("0200 siguen exigiendo MAC"));
     }
 

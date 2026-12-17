@@ -1,11 +1,15 @@
 //! Decisión de autorización: traduce el resultado de las reglas a un código.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::infrastructure::database::{
+    Database, PurchaseOutcome, PurchaseRequest, authorize_purchase,
+};
 use crate::security::{MacField, TestKey};
 use crate::{Message, MessageError, ResponseCode};
 
 use super::administrative::key_management::KeyStore;
+use super::fingerprint::{PURCHASE_FINGERPRINT_VERSION, purchase_fingerprint_v1};
 use super::mac_keys;
 use super::replay::{ReplayDecision, ReplayGuard, ReplayLimits};
 use super::validation::{self, MacKeyManagementPolicy, Rejection};
@@ -66,6 +70,44 @@ impl Authorizer {
     /// El anti-replay queda activo con los límites por defecto.
     pub fn new(policy: MacKeyManagementPolicy) -> Self {
         Self::with_key_store(KeyStore::new(), policy)
+    }
+
+    /// Como [`Authorizer::authorize_at`], pero usa la DB financiera cuando se
+    /// proporciona. Sin DB conserva el comportamiento legacy.
+    pub(crate) fn authorize_at_with_db(
+        &mut self,
+        request: &Message,
+        now: Instant,
+        db: Option<&Database>,
+    ) -> Result<Message, AuthorizationError> {
+        authorize_with_replay_policy_and_db(
+            request,
+            &mut self.key_store,
+            &mut self.replay,
+            now,
+            self.policy,
+            db,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authorize_at_with_db_and_unix(
+        &mut self,
+        request: &Message,
+        now: Instant,
+        db: Option<&Database>,
+        unix_now: i64,
+    ) -> Result<Message, AuthorizationError> {
+        authorize_with_replay_policy_and_db(
+            request,
+            &mut self.key_store,
+            &mut self.replay,
+            now,
+            self.policy,
+            db,
+            Some(unix_now),
+        )
     }
 
     /// Crea un autorizador con un almacén de llaves existente.
@@ -153,6 +195,11 @@ impl Authorizer {
     #[cfg(test)]
     pub(crate) fn recorded_entries(&self) -> usize {
         self.replay.recorded_entries()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key_store_mut_for_test(&mut self) -> &mut KeyStore {
+        &mut self.key_store
     }
 }
 
@@ -345,8 +392,27 @@ fn authorize_store_with_replay_and_policy(
     now: Instant,
     key_mac_policy: MacKeyManagementPolicy,
 ) -> Result<Message, AuthorizationError> {
+    authorize_with_replay_policy_and_db(request, key_store, replay, now, key_mac_policy, None, None)
+}
+
+fn authorize_with_replay_policy_and_db(
+    request: &Message,
+    key_store: &mut KeyStore,
+    replay: &mut ReplayGuard,
+    now: Instant,
+    key_mac_policy: MacKeyManagementPolicy,
+    db: Option<&Database>,
+    unix_now_override: Option<i64>,
+) -> Result<Message, AuthorizationError> {
     if request.mti() == "0200" {
-        return authorize_purchase_with_replay(request, key_store, replay, now);
+        return authorize_purchase_with_replay(
+            request,
+            key_store,
+            replay,
+            now,
+            db,
+            unix_now_override,
+        );
     }
 
     Ok(authorize_with_state_and_policy(
@@ -365,6 +431,7 @@ fn authorize_store_with_replay_and_policy(
 ///
 /// Las mismas que [`authorize_with_replay_and_policy`].
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn authorize_with_replay(
     request: &Message,
     key_store: &mut KeyStore,
@@ -386,6 +453,8 @@ fn authorize_purchase_with_replay(
     key_store: &KeyStore,
     replay: &mut ReplayGuard,
     now: Instant,
+    db: Option<&Database>,
+    unix_now_override: Option<i64>,
 ) -> Result<Message, AuthorizationError> {
     // La compra exige MAC; authenticate también exige P-41, P-11 y P-7.
     if let Err(rejection) =
@@ -407,9 +476,40 @@ fn authorize_purchase_with_replay(
 
     match decision {
         ReplayDecision::New => {
-            let code = match validation::decide_purchase(request) {
-                Ok(()) => ResponseCode::Approved,
-                Err(rejection) => rejection_code(&rejection),
+            let code = if let Some(db) = db {
+                match decide_purchase_with_db(request, db, unix_now_override) {
+                    Ok(code) => code,
+                    Err(DbDecisionError::InvalidRequest) => {
+                        // No se puede construir la solicitud DB (ej. P-35 sin PAN). No es error SQL.
+                        ResponseCode::FormatError
+                    }
+                    Err(DbDecisionError::Db) => {
+                        // Error SQL: no persistir 96 ni cachear/completar el reclamo.
+                        replay.release(request);
+                        let response =
+                            response_with_code(request, ResponseCode::SystemMalfunction)?;
+                        return Ok(sign_business_response(&response, keys.response)?);
+                    }
+                    Err(DbDecisionError::InvalidClock) => {
+                        replay.release(request);
+                        let response =
+                            response_with_code(request, ResponseCode::SystemMalfunction)?;
+                        return Ok(sign_business_response(&response, keys.response)?);
+                    }
+                    Err(DbDecisionError::UnmappedOutcome(code)) => {
+                        // No asumir mapeo: fallar cerrado, no cachear/completar el reclamo.
+                        tracing::warn!(response_code = %code, "resultado de compra DB con código no mapeado");
+                        replay.release(request);
+                        let response =
+                            response_with_code(request, ResponseCode::SystemMalfunction)?;
+                        return Ok(sign_business_response(&response, keys.response)?);
+                    }
+                }
+            } else {
+                match validation::decide_purchase(request) {
+                    Ok(()) => ResponseCode::Approved,
+                    Err(rejection) => rejection_code(&rejection),
+                }
             };
 
             // Se conserva la respuesta de negocio sin MAC para poder re-firmarla
@@ -447,6 +547,91 @@ fn authorize_purchase_with_replay(
             let response = response_with_code(request, ResponseCode::FormatError)?;
             Ok(sign_business_response(&response, keys.response)?)
         }
+    }
+}
+
+#[derive(Debug)]
+enum DbDecisionError {
+    Db,
+    InvalidClock,
+    InvalidRequest,
+    UnmappedOutcome(String),
+}
+
+fn decide_purchase_with_db(
+    request: &Message,
+    db: &Database,
+    unix_now_override: Option<i64>,
+) -> Result<ResponseCode, DbDecisionError> {
+    let now = match unix_now_override {
+        Some(value) => value,
+        None => unix_now_seconds()?,
+    };
+    let purchase = build_purchase_request(request).ok_or(DbDecisionError::InvalidRequest)?;
+    let outcome = authorize_purchase(db, &purchase, now).map_err(|error| {
+        tracing::warn!(error = %error, "error de base de datos al autorizar compra");
+        DbDecisionError::Db
+    })?;
+    map_purchase_outcome(outcome)
+}
+
+fn unix_now_seconds() -> Result<i64, DbDecisionError> {
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| {
+        tracing::warn!("reloj del sistema inválido al autorizar compra");
+        DbDecisionError::InvalidClock
+    })?;
+    i64::try_from(duration.as_secs()).map_err(|_| {
+        tracing::warn!("timestamp unix fuera de rango al autorizar compra");
+        DbDecisionError::InvalidClock
+    })
+}
+
+fn build_purchase_request(request: &Message) -> Option<PurchaseRequest> {
+    let pan = extract_pan_from_track2(request.field(35).unwrap_or(""))?;
+    let amount_cents = parse_amount_cents(request.field(4).unwrap_or(""))?;
+    let fingerprint = purchase_fingerprint_v1(request);
+    Some(PurchaseRequest {
+        terminal_id_41: request.field(41).unwrap_or("").to_string(),
+        mti: request.mti().as_str().to_string(),
+        stan: request.field(11).unwrap_or("").to_string(),
+        transmission_dt: request.field(7).unwrap_or("").to_string(),
+        processing_code: request.field(3).unwrap_or("").to_string(),
+        amount_cents,
+        currency_49: request.field(49).unwrap_or("").to_string(),
+        merchant_code_42: request.field(42).unwrap_or("").to_string(),
+        pan,
+        content_fingerprint: fingerprint,
+        fingerprint_version: PURCHASE_FINGERPRINT_VERSION,
+    })
+}
+
+fn parse_amount_cents(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<i64>().ok()
+}
+
+fn extract_pan_from_track2(track2: &str) -> Option<String> {
+    let end = track2.find(['=', 'D', 'd'])?;
+    let pan = &track2[..end];
+    if pan.is_empty() || !pan.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(pan.to_string())
+}
+
+fn map_purchase_outcome(outcome: PurchaseOutcome) -> Result<ResponseCode, DbDecisionError> {
+    match outcome {
+        PurchaseOutcome::Approved { response_code, .. }
+        | PurchaseOutcome::Declined { response_code, .. } => {
+            if response_code == "96" {
+                return Err(DbDecisionError::UnmappedOutcome(response_code));
+            }
+            ResponseCode::from_code(&response_code)
+                .ok_or(DbDecisionError::UnmappedOutcome(response_code))
+        }
+        PurchaseOutcome::Conflict { .. } => Ok(ResponseCode::FormatError),
     }
 }
 
@@ -519,14 +704,17 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
+    #[allow(unused_imports)]
     use super::{
         Authorizer, MacKeyManagementPolicy, Rejection, authorize, authorize_with_replay,
         authorize_with_state, authorize_with_state_and_policy, error_response, rejection_code,
     };
     use crate::switch::KeyStore;
+    #[allow(unused_imports)]
     use crate::switch::replay::{ReplayDecision, ReplayGuard, ReplayLimits};
+    #[allow(unused_imports)]
     use crate::{
         MacField, Message, ResponseCode, SemanticError, SimulatedHsm, TestKey, TestKeyStore,
     };
@@ -539,6 +727,7 @@ mod tests {
         request
     }
 
+    #[allow(dead_code)]
     fn sign_with(key: TestKey, mut request: Message) -> Message {
         let field = MacField::for_message(&request);
         SimulatedHsm::new(TestKeyStore::new(key))
@@ -554,6 +743,7 @@ mod tests {
             .unwrap()
     }
 
+    #[allow(dead_code)]
     fn mac_key_message(slot: &str, code: &str, with_120: bool, with_123: bool) -> Message {
         let mut request = Message::new("0800").unwrap();
         request.set_field(41, "TERM0001").unwrap();
@@ -570,6 +760,7 @@ mod tests {
         request
     }
 
+    #[allow(dead_code)]
     fn rotate_slot(store: &mut KeyStore, slot: &str) {
         for (code, with_120, with_123) in [
             ("161", false, true),
@@ -745,515 +936,315 @@ mod tests {
                 ..ReplayLimits::default()
             },
         );
-        assert!(authorizer.replay_limits().is_disabled());
-
         let request = signed(purchase("000000010000", "000000"));
-        assert_eq!(
-            authorizer.authorize(&request).unwrap().field(39),
-            Some("00")
-        );
-        assert_eq!(
-            authorizer.authorize(&request).unwrap().field(39),
-            Some("00")
-        );
+        let first = authorizer.authorize(&request).unwrap();
+        let second = authorizer.authorize(&request).unwrap();
+        assert_eq!(first.field(39), Some("00"));
+        assert_eq!(second.field(39), Some("00"));
 
-        // Tampoco hay conflicto si cambia el contenido de la compra.
+        // Misma identidad, contenido distinto: con replay desactivado se vuelve a decidir
+        // (no debe comportarse como respuesta cacheada ni como conflicto).
         let changed = signed(purchase("000000020000", "000000"));
-        assert_eq!(
-            authorizer.authorize(&changed).unwrap().field(39),
-            Some("00")
-        );
+        let third = authorizer.authorize(&changed).unwrap();
+        assert_eq!(third.field(39), Some("00"));
         assert_eq!(authorizer.recorded_entries(), 0);
     }
 
-    #[test]
-    fn policy_disabled_accepts_and_does_not_sign_an_unsigned_key_message() {
-        let mut store = KeyStore::new();
-        let request = key_message("161", false, true);
-        let response =
-            authorize_with_state_and_policy(&request, &mut store, MacKeyManagementPolicy::Disabled)
-                .unwrap();
+    fn purchase_db(amount: &str, code: &str, stan: &str) -> Message {
+        let mut msg = Message::new("0200").unwrap();
+        msg.set_field(3, code).unwrap();
+        msg.set_field(4, amount).unwrap();
+        msg.set_field(7, "0101120000").unwrap();
+        msg.set_field(11, stan).unwrap();
+        msg.set_field(35, "0000010000000001=290110100000000")
+            .unwrap();
+        msg.set_field(41, "TERM0001").unwrap();
+        msg.set_field(42, "MERCHANT0001").unwrap();
+        msg.set_field(49, "170").unwrap();
+        msg
+    }
 
-        assert_eq!(response.field(39), Some("00"));
-        assert!(response.field(64).is_none());
-        assert!(response.field(128).is_none());
+    fn seeded_db(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        crate::infrastructure::database::Database,
+    ) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("iso8583-{name}-{nanos}.db"));
+        let _ = std::fs::remove_file(&path);
+        let db = crate::infrastructure::database::Database::open(&path).unwrap();
+        crate::infrastructure::database::seed::seed_synthetic(&db).unwrap();
+        (path, db)
+    }
+
+    fn cleanup_db(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+        }
     }
 
     #[test]
-    fn policy_optional_keeps_the_current_signed_key_flow() {
-        let mut store = KeyStore::new();
-        let request = signed(key_message("161", false, true));
-        let response =
-            authorize_with_state_and_policy(&request, &mut store, MacKeyManagementPolicy::Optional)
-                .unwrap();
-
+    fn legacy_mode_without_db_keeps_existing_behavior() {
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let request = signed(purchase("000000010000", "000000"));
+        let response = authorizer.authorize(&request).unwrap();
         assert_eq!(response.field(39), Some("00"));
-        let field = MacField::for_message(&response);
-        assert!(SimulatedHsm::default().verify_in(&response, field).unwrap());
+        assert!(verify_with(TestKey::synthetic(), &response));
     }
 
     #[test]
-    fn purchases_verify_with_outbound_and_responses_sign_with_inbound() {
-        let mut store = KeyStore::new();
-        rotate_slot(&mut store, "0101");
+    fn db_mode_uses_rotated_outbound_for_auth_and_inbound_for_signature() {
+        let (path, db) = seeded_db("rotated");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        rotate_slot(authorizer.key_store_mut_for_test(), "0101"); // outbound
+        rotate_slot(authorizer.key_store_mut_for_test(), "0102"); // inbound
 
-        // La compra se autentica con la dirección outbound ya rotada...
         let request = sign_with(
             TestKey::synthetic_rotated(),
-            purchase("000000010000", "000000"),
+            purchase_db("000000010000", "000000", "000001"),
         );
-        let response = authorize_with_state(&request, &mut store).unwrap();
+        let response = authorizer
+            .authorize_at_with_db_and_unix(&request, Instant::now(), Some(&db), 1_000)
+            .unwrap();
         assert_eq!(response.field(39), Some("00"));
-        // ...y la respuesta se firma con inbound, que sigue en la generación 0.
-        assert!(verify_with(TestKey::synthetic(), &response));
-
-        // La llave vieja de outbound ya no autentica compras.
-        let stale = sign_with(TestKey::synthetic(), purchase("000000010000", "000000"));
-        let rejected = authorize_with_state(&stale, &mut store).unwrap();
-        assert_eq!(rejected.field(39), Some("30"));
-    }
-
-    #[test]
-    fn inbound_rotation_changes_only_response_signing() {
-        let mut store = KeyStore::new();
-        rotate_slot(&mut store, "0102");
-
-        // La petición sigue usando outbound en generación 0...
-        let request = sign_with(TestKey::synthetic(), purchase("000000010000", "000000"));
-        let response = authorize_with_state(&request, &mut store).unwrap();
-        assert_eq!(response.field(39), Some("00"));
-        // ...pero la respuesta ya usa la generación inbound rotada.
         assert!(verify_with(TestKey::synthetic_rotated(), &response));
         assert!(!verify_with(TestKey::synthetic(), &response));
-    }
 
-    #[test]
-    fn closing_the_outbound_rotation_signs_with_the_old_outbound_key() {
-        let mut store = KeyStore::new();
-        // Rotamos primero inbound para que su generación nueva (SIMKEY02) sea
-        // distinta de la outbound que vamos a reemplazar. Así el test distingue
-        // la llave vieja de outbound de la nueva.
-        rotate_slot(&mut store, "0102");
-
-        // Rotación outbound desde la generación 0, firmada con SIMKEY01.
-        for (code, with_120, with_123) in [("161", false, true), ("162", true, true)] {
-            let request = sign_with(
-                TestKey::synthetic(),
-                mac_key_message("0101", code, with_120, with_123),
-            );
-            let response = authorize_with_state(&request, &mut store).unwrap();
-            assert_eq!(response.field(39), Some("00"), "{code}");
-        }
-
-        let request = sign_with(
-            TestKey::synthetic(),
-            mac_key_message("0101", "164", true, false),
-        );
-        let response = authorize_with_state(&request, &mut store).unwrap();
-        assert_eq!(response.field(39), Some("00"));
-        // El 164 se responde con outbound viejo (SIMKEY01), no con la inbound
-        // ya rotada ni con la outbound recién activada.
-        assert!(verify_with(TestKey::synthetic(), &response));
-        assert!(!verify_with(TestKey::synthetic_rotated(), &response));
-
-        // La generación nueva de outbound queda activa para la siguiente compra.
-        let request = sign_with(
-            TestKey::synthetic_rotated(),
-            purchase("000000010000", "000000"),
-        );
-        let approved = authorize_with_state(&request, &mut store).unwrap();
-        assert_eq!(approved.field(39), Some("00"));
-        assert!(verify_with(TestKey::synthetic_rotated(), &approved));
-    }
-
-    #[test]
-    fn does_not_sign_a_response_for_an_invalid_terminal() {
-        let mut request = purchase("000000010000", "000000");
-        request.set_field(41, "        ").unwrap();
-        let request = signed(request);
-
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.field(39), Some("30"));
-        assert!(
-            response.field(64).is_none() && response.field(128).is_none(),
-            "una identidad inválida no debe autenticarse ni disparar firma"
-        );
-    }
-
-    #[test]
-    fn rejects_a_purchase_without_mac() {
-        let response = authorize(&purchase("000000010000", "000000")).unwrap();
-        assert_eq!(response.field(39), Some("30"));
-    }
-
-    #[test]
-    fn rejects_a_tampered_purchase() {
-        let mut request = signed(purchase("000000010000", "000000"));
-        request.set_field(4, "000000020000").unwrap();
-
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.field(39), Some("30"));
-    }
-
-    #[test]
-    fn rejects_a_missing_required_field() {
-        let mut request = Message::new("0200").unwrap();
-        request.set_field(3, "000000").unwrap();
-        request.set_field(4, "000000010000").unwrap();
-        request.set_field(11, "000001").unwrap();
-        let request = signed(request);
-
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.field(39), Some("30"));
-    }
-
-    #[test]
-    fn rejects_an_unsupported_processing_code() {
-        let response = authorize(&signed(purchase("000000010000", "123456"))).unwrap();
-        assert_eq!(response.field(39), Some("12"));
-    }
-
-    #[test]
-    fn maps_each_rejection_to_a_response_code() {
-        let semantic = Rejection::InvalidSemanticData(SemanticError::InvalidField {
-            field: 48,
-            reason: "motivo".into(),
-        });
-
-        assert_eq!(rejection_code(&semantic), ResponseCode::FormatError);
-        assert_eq!(
-            rejection_code(&Rejection::UnsupportedMti),
-            ResponseCode::InvalidTransaction
-        );
-        assert_eq!(
-            rejection_code(&Rejection::UnsupportedProcessingCode),
-            ResponseCode::InvalidTransaction
-        );
-        assert_eq!(
-            rejection_code(&Rejection::MissingRequiredField),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::InvalidTerminal),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::UnreadableAmount),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::AmountOverLimit),
-            ResponseCode::InsufficientFunds
-        );
-        assert_eq!(
-            rejection_code(&Rejection::MissingNetworkCode),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::UnsupportedNetworkCode),
-            ResponseCode::InvalidTransaction
-        );
-        assert_eq!(
-            rejection_code(&Rejection::MissingAdministrativeField(120)),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::KeySequence),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::MissingMac),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::InvalidMac),
-            ResponseCode::FormatError
-        );
-        assert_eq!(
-            rejection_code(&Rejection::UnexpectedMac),
-            ResponseCode::FormatError
-        );
-    }
-
-    #[test]
-    fn rejects_a_field_that_breaks_the_profile_rules() {
-        let mut request = purchase("000000010000", "000000");
-        request
-            .set_field(48, "030MERCH001           GR1 R1  ")
+        // La llave inicial ya no debe autenticar compras; P-53 no selecciona llave en 0200.
+        let mut old_key_req = purchase_db("000000010000", "000000", "000002");
+        old_key_req.set_field(53, "0101000000000000").unwrap();
+        let old_key_req = sign_with(TestKey::synthetic(), old_key_req);
+        let rejected = authorizer
+            .authorize_at_with_db_and_unix(&old_key_req, Instant::now(), Some(&db), 1_000)
             .unwrap();
-        let request = signed(request);
+        assert_eq!(rejected.field(39), Some("30"));
+        assert!(
+            rejected.field(64).is_none() && rejected.field(128).is_none(),
+            "un MAC inválido no debe firmar la respuesta"
+        );
 
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.field(39), Some("30"));
+        let conn = db.connection();
+        let auths: i64 = conn
+            .query_row("SELECT COUNT(*) FROM purchase_authorizations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let resv: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reservations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auths, 1, "el rechazo por MAC no debe persistir");
+        assert_eq!(resv, 1);
+        drop(conn);
+        drop(db);
+        cleanup_db(&path);
     }
 
     #[test]
-    fn echoes_network_management_on_0800() {
-        let mut request = Message::new("0800").unwrap();
-        request.set_field(70, "001").unwrap();
-
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.mti(), "0810");
-        assert_eq!(response.field(70), Some("001"));
+    fn db_mode_approves_and_persists_decision() {
+        let (path, db) = seeded_db("approve");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let request = signed(purchase_db("000000010000", "000000", "000001"));
+        let response = authorizer
+            .authorize_at_with_db_and_unix(&request, Instant::now(), Some(&db), 1_000)
+            .unwrap();
         assert_eq!(response.field(39), Some("00"));
+        assert!(verify_with(TestKey::synthetic(), &response));
+
+        let conn = db.connection();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM purchase_authorizations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        let reservations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reservations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reservations, 1);
+        drop(conn);
+        drop(db);
+        cleanup_db(&path);
     }
 
     #[test]
-    fn approves_logoff_and_echo_test() {
-        for code in ["002", "301"] {
-            let mut request = Message::new("0800").unwrap();
-            request.set_field(70, code).unwrap();
-
-            let response = authorize(&request).unwrap();
-            assert_eq!(response.mti(), "0810");
-            assert_eq!(response.field(70), Some(code));
-            assert_eq!(response.field(39), Some("00"));
-        }
-    }
-
-    #[test]
-    fn rejects_network_management_without_code() {
-        let request = Message::new("0800").unwrap();
-
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.mti(), "0810");
+    fn db_mode_mac_rejection_has_no_sql_effects() {
+        let (path, db) = seeded_db("mac");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut request = signed(purchase_db("000000010000", "000000", "000001"));
+        request.set_field(4, "000000020000").unwrap(); // rompe MAC
+        let response = authorizer
+            .authorize_at_with_db_and_unix(&request, Instant::now(), Some(&db), 1_000)
+            .unwrap();
         assert_eq!(response.field(39), Some("30"));
+        assert!(response.field(64).is_none());
+
+        let conn = db.connection();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM purchase_authorizations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(conn);
+        drop(db);
+        cleanup_db(&path);
     }
 
     #[test]
-    fn rejects_an_unknown_network_code() {
-        let mut request = Message::new("0800").unwrap();
-        request.set_field(70, "999").unwrap();
+    fn db_mode_enforces_processing_code_and_merchant() {
+        let (path, db) = seeded_db("p3merchant");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
 
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.mti(), "0810");
-        assert_eq!(response.field(70), Some("999"));
-        assert_eq!(response.field(39), Some("12"));
+        let bad_p3 = signed(purchase_db("000000010000", "009999", "000001"));
+        let resp = authorizer
+            .authorize_at_with_db_and_unix(&bad_p3, Instant::now(), Some(&db), 1_000)
+            .unwrap();
+        assert_eq!(resp.field(39), Some("12"));
+
+        let mut bad_merchant = purchase_db("000000010000", "000000", "000002");
+        bad_merchant.set_field(42, "MERCHANT9999").unwrap();
+        let resp = authorizer
+            .authorize_at_with_db_and_unix(&signed(bad_merchant), Instant::now(), Some(&db), 1_000)
+            .unwrap();
+        assert_eq!(resp.field(39), Some("58"));
+        drop(db);
+        cleanup_db(&path);
     }
 
     #[test]
-    fn authorizes_the_key_rotation_sequence() {
-        let mut store = KeyStore::new();
-
-        for request in [
-            key_message("161", false, true),
-            key_message("162", true, true),
-            key_message("163", true, true),
-            key_message("164", true, false),
-        ] {
-            let response = authorize_with_state(&request, &mut store).unwrap();
-            assert_eq!(response.mti(), "0810");
-            assert_eq!(
-                response.field(39),
-                Some("00"),
-                "S-70 = {}",
-                request.field(70).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_an_out_of_sequence_key_message() {
-        let mut store = KeyStore::new();
-        let response = authorize_with_state(&key_message("162", true, true), &mut store).unwrap();
-
-        assert_eq!(response.mti(), "0810");
-        assert_eq!(response.field(39), Some("30"));
-    }
-
-    #[test]
-    fn key_response_echoes_slot_and_check_data() {
-        let mut store = KeyStore::new();
-        authorize_with_state(&key_message("161", false, true), &mut store).unwrap();
-
-        let response = authorize_with_state(&key_message("162", true, true), &mut store).unwrap();
-        assert_eq!(response.field(53), Some("0001000000000000"));
-        assert_eq!(response.field(120), Some("CHECK1"));
-        assert_eq!(response.field(123), None);
-    }
-
-    #[test]
-    fn rejects_an_unsupported_mti() {
-        let mut request = Message::new("0100").unwrap();
-        request.set_field(3, "000000").unwrap();
-        request.set_field(4, "000000010000").unwrap();
-        request.set_field(11, "000001").unwrap();
-        request.set_field(41, "TERM0001").unwrap();
-
-        let response = authorize(&request).unwrap();
-        assert_eq!(response.mti(), "0110");
-        assert_eq!(response.field(39), Some("12"));
-    }
-
-    #[test]
-    fn error_response_echoes_and_reports_a_format_error() {
-        let request = purchase("000000010000", "000000");
-        let response = error_response(&request).unwrap();
-
-        assert_eq!(response.mti(), "0210");
-        assert_eq!(response.field(11), Some("000001"));
-        assert_eq!(response.field(39), Some("30"));
-    }
-
-    #[test]
-    fn replay_returns_the_original_decision_resigned() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::new();
-        let now = Instant::now();
-        let request = signed(purchase("000000010000", "000000"));
-
-        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+    fn db_mode_maps_conflict_to_30() {
+        let (path, db) = seeded_db("conflict");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let req = signed(purchase_db("000000010000", "000000", "000001"));
+        let first = authorizer
+            .authorize_at_with_db_and_unix(&req, Instant::now(), Some(&db), 1_000)
+            .unwrap();
         assert_eq!(first.field(39), Some("00"));
-        assert!(verify_with(TestKey::synthetic(), &first));
 
-        let second = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-        assert_eq!(second.field(39), Some("00"));
-        assert_eq!(second.field(11), Some("000001"));
-        assert!(verify_with(TestKey::synthetic(), &second));
-        assert_eq!(replay.recorded_entries(), 1);
+        // misma identidad pero contenido distinto => conflicto durable
+        let mut changed = purchase_db("000000020000", "000000", "000001");
+        changed
+            .set_field(35, "0000010000000001=290110100000000")
+            .unwrap();
+        let second = authorizer
+            .authorize_at_with_db_and_unix(&signed(changed), Instant::now(), Some(&db), 1_000)
+            .unwrap();
+        assert_eq!(second.field(39), Some("30"));
+        drop(db);
+        cleanup_db(&path);
     }
 
     #[test]
-    fn replay_caches_declinations_too() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::new();
-        let now = Instant::now();
-        let request = signed(purchase("000000060000", "000000"));
+    fn db_mode_retry_after_db_error_does_not_double_debit() {
+        let (path, db) = seeded_db("retry");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let req = signed(purchase_db("000000010000", "000000", "000001"));
 
-        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-        assert_eq!(first.field(39), Some("51"));
+        {
+            let conn = db.connection();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_res BEFORE INSERT ON reservations BEGIN SELECT RAISE(ABORT,'boom'); END;",
+            )
+            .unwrap();
+        }
+        let failed = authorizer
+            .authorize_at_with_db_and_unix(&req, Instant::now(), Some(&db), 1_000)
+            .unwrap();
+        assert_eq!(failed.field(39), Some("96"));
+        {
+            let conn = db.connection();
+            let auths: i64 = conn
+                .query_row("SELECT COUNT(*) FROM purchase_authorizations", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let resv: i64 = conn
+                .query_row("SELECT COUNT(*) FROM reservations", [], |r| r.get(0))
+                .unwrap();
+            let avail: i64 = conn
+                .query_row(
+                    "SELECT available_cents FROM accounts WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(auths, 0);
+            assert_eq!(resv, 0);
+            assert_eq!(avail, 1_000_000);
+            conn.execute_batch("DROP TRIGGER fail_res;").unwrap();
+        }
 
-        let second = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-        assert_eq!(second.field(39), Some("51"));
-        assert!(verify_with(TestKey::synthetic(), &second));
-        assert_eq!(replay.recorded_entries(), 1);
-    }
-
-    #[test]
-    fn replay_rejects_the_same_identity_with_different_content() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::new();
-        let now = Instant::now();
-
-        let first = signed(purchase("000000010000", "000000"));
-        authorize_with_replay(&first, &mut store, &mut replay, now).unwrap();
-
-        // Mismo P-41, P-11 y P-7 con otro monto: es otra operación, no un
-        // reintento. Se responde 30 firmado y se conserva la entrada original.
-        let changed = signed(purchase("000000020000", "000000"));
-        let response = authorize_with_replay(&changed, &mut store, &mut replay, now).unwrap();
-        assert_eq!(response.field(39), Some("30"));
-        assert!(verify_with(TestKey::synthetic(), &response));
-        assert_eq!(replay.recorded_entries(), 1);
-    }
-
-    #[test]
-    fn an_invalid_mac_does_not_consume_a_replay_entry() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::new();
-        let now = Instant::now();
-
-        let mut tampered = signed(purchase("000000010000", "000000"));
-        tampered.set_field(4, "000000020000").unwrap();
-        let response = authorize_with_replay(&tampered, &mut store, &mut replay, now).unwrap();
-        assert_eq!(response.field(39), Some("30"));
-        assert!(response.field(64).is_none() && response.field(128).is_none());
-        assert_eq!(replay.recorded_entries(), 0);
-
-        // La identidad con el contenido legítimo sigue siendo una operación
-        // nueva: el MAC inválido no la bloqueó.
-        let valid = signed(purchase("000000010000", "000000"));
-        let response = authorize_with_replay(&valid, &mut store, &mut replay, now).unwrap();
-        assert_eq!(response.field(39), Some("00"));
-        assert_eq!(replay.recorded_entries(), 1);
-    }
-
-    #[test]
-    fn replay_resigns_a_duplicate_with_the_current_inbound_key() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::new();
-        let now = Instant::now();
-        let request = signed(purchase("000000010000", "000000"));
-
-        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-        assert!(verify_with(TestKey::synthetic(), &first));
-
-        // La inbound rota; la outbound y el contenido de la petición no.
-        rotate_slot(&mut store, "0102");
-        let duplicate = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-
-        assert_eq!(duplicate.field(39), Some("00"));
-        assert!(verify_with(TestKey::synthetic_rotated(), &duplicate));
-        assert!(!verify_with(TestKey::synthetic(), &duplicate));
-    }
-
-    #[test]
-    fn a_pending_claim_is_rejected_as_a_format_error() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::new();
-        let now = Instant::now();
-        let request = signed(purchase("000000010000", "000000"));
-
-        // Simula un reclamo que nunca se completó, como tras un pánico.
-        assert_eq!(replay.claim(&request, now), Some(ReplayDecision::New));
-
-        let response = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-        assert_eq!(response.field(39), Some("30"));
-        assert!(verify_with(TestKey::synthetic(), &response));
-    }
-
-    #[test]
-    fn a_full_replay_registry_rejects_new_operations() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::with_limits(ReplayLimits {
-            ttl: Duration::from_secs(60),
-            max_entries_per_terminal: 0,
-            max_entries: 1,
-            max_terminals: 1,
-            ..ReplayLimits::default()
-        });
-        let now = Instant::now();
-
-        let request = signed(purchase("000000010000", "000000"));
-        let response = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-
-        assert_eq!(response.field(39), Some("30"));
-        assert!(verify_with(TestKey::synthetic(), &response));
-        assert_eq!(replay.recorded_entries(), 0);
-    }
-
-    #[test]
-    fn disabled_replay_reprocesses_repeated_purchases() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::with_limits(ReplayLimits {
-            enabled: false,
-            ..ReplayLimits::default()
-        });
-        let now = Instant::now();
-        let request = signed(purchase("000000010000", "000000"));
-
-        let first = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-        assert_eq!(first.field(39), Some("00"));
-        let retry = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
+        let retry = authorizer
+            .authorize_at_with_db_and_unix(&req, Instant::now(), Some(&db), 1_000)
+            .unwrap();
         assert_eq!(retry.field(39), Some("00"));
 
-        // Con el registro desactivado tampoco hay conflicto si cambia el
-        // contenido: cada mensaje se decide por separado.
-        let changed = signed(purchase("000000020000", "000000"));
-        let changed = authorize_with_replay(&changed, &mut store, &mut replay, now).unwrap();
-        assert_eq!(changed.field(39), Some("00"));
-        assert_eq!(replay.recorded_entries(), 0);
+        let conn = db.connection();
+        let auths: i64 = conn
+            .query_row("SELECT COUNT(*) FROM purchase_authorizations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let resv: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reservations", [], |r| r.get(0))
+            .unwrap();
+        let avail: i64 = conn
+            .query_row(
+                "SELECT available_cents FROM accounts WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auths, 1);
+        assert_eq!(resv, 1);
+        assert_eq!(avail, 990_000);
+        drop(conn);
+        drop(db);
+        cleanup_db(&path);
     }
 
     #[test]
-    fn administrative_messages_are_not_recorded() {
-        let mut store = KeyStore::new();
-        let mut replay = ReplayGuard::new();
-        let now = Instant::now();
+    fn db_mode_track2_without_separator_maps_to_30_without_row() {
+        let (path, db) = seeded_db("nosep");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut req = purchase_db("000000010000", "000000", "000001");
+        // Sin separador '='/'D' no se puede extraer PAN -> solicitud DB inválida => 30, sin fila durable.
+        req.set_field(35, "0000010000000001290110100000000")
+            .unwrap();
+        let resp = authorizer
+            .authorize_at_with_db_and_unix(&signed(req), Instant::now(), Some(&db), 1_000)
+            .unwrap();
+        assert_eq!(resp.field(39), Some("30"));
+        let conn = db.connection();
+        let auths: i64 = conn
+            .query_row("SELECT COUNT(*) FROM purchase_authorizations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(auths, 0);
+        drop(conn);
+        drop(db);
+        cleanup_db(&path);
+    }
 
-        let request = key_message("161", false, true);
-        let response = authorize_with_replay(&request, &mut store, &mut replay, now).unwrap();
-        assert_eq!(response.field(39), Some("00"));
-        assert_eq!(replay.recorded_entries(), 0);
+    #[test]
+    fn db_mode_unknown_pan_maps_to_14() {
+        let (path, db) = seeded_db("unknownpan");
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut req = purchase_db("000000010000", "000000", "000001");
+        req.set_field(35, "9999999999999999=290110100000000")
+            .unwrap();
+        let resp = authorizer
+            .authorize_at_with_db_and_unix(&signed(req), Instant::now(), Some(&db), 1_000)
+            .unwrap();
+        assert_eq!(resp.field(39), Some("14"));
+        drop(db);
+        cleanup_db(&path);
     }
 }

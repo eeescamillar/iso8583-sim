@@ -14,6 +14,7 @@ use super::super::validation::MacKeyManagementPolicy;
 use super::super::{persistence, validation};
 use super::config::ServerConfig;
 use crate::Message;
+use crate::infrastructure::database::Database;
 use tracing::error;
 
 /// Estado compartido por todos los workers: un único [`Authorizer`], que posee
@@ -29,6 +30,7 @@ use tracing::error;
 pub(super) struct SwitchState {
     authorizer: Authorizer,
     state_file: Option<PathBuf>,
+    db: Option<Database>,
 }
 
 /// Carga las llaves de `path`; un archivo ausente arranca con un `KeyStore`
@@ -55,6 +57,15 @@ impl SwitchState {
             Some(path) => load_keys(path)?,
             None => KeyStore::new(),
         };
+        let db = match &config.db_path {
+            Some(path) => Some(Database::open(path).map_err(|error| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("no se pudo abrir la base {}: {error}", path.display()),
+                )
+            })?),
+            None => None,
+        };
 
         Ok(Self {
             authorizer: Authorizer::with_key_store_and_replay(
@@ -63,6 +74,7 @@ impl SwitchState {
                 config.replay,
             ),
             state_file: config.state_file.clone(),
+            db,
         })
     }
 
@@ -72,6 +84,7 @@ impl SwitchState {
         Self {
             authorizer: Authorizer::new(policy),
             state_file: None,
+            db: None,
         }
     }
 
@@ -87,6 +100,7 @@ impl SwitchState {
         Ok(Self {
             authorizer: Authorizer::with_key_store(load_keys(&path)?, policy),
             state_file: Some(path),
+            db: None,
         })
     }
 
@@ -107,6 +121,9 @@ impl SwitchState {
         message: &Message,
         now: Instant,
     ) -> Result<Message, AuthorizationError> {
+        if let Some(db) = &self.db {
+            return self.authorizer.authorize_at_with_db(message, now, Some(db));
+        }
         self.authorizer.authorize_at(message, now)
     }
 
