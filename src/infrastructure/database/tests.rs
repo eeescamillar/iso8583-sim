@@ -2103,7 +2103,36 @@ fn sqlite_purchase_ledger_reports_storage_errors_without_sqlite_types() {
         .unwrap_err();
     assert!(matches!(
         err,
-        LedgerError::Unavailable | LedgerError::Constraint(_)
+        LedgerError::Unavailable { .. } | LedgerError::Constraint(_)
     ));
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 0);
+}
+
+#[test]
+fn sqlite_purchase_ledger_keeps_safe_detail_on_non_constraint_error() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    // Falta de esquema: error SQLite que no es una violación de restricción.
+    {
+        let conn = db.connection();
+        conn.execute_batch("DROP TABLE reservations;").unwrap();
+    }
+
+    let req = base_purchase_request();
+    let err = db.authorize_purchase(&req, UnixSeconds(100)).unwrap_err();
+    match err {
+        LedgerError::Unavailable { detail } => {
+            assert!(detail.contains("reservations"), "detalle: {detail}");
+            assert!(
+                !detail.contains(&req.pan),
+                "el detalle no debe incluir el PAN"
+            );
+            assert!(
+                !detail.contains("0101120000"),
+                "el detalle no debe incluir campos de la solicitud"
+            );
+        }
+        other => panic!("esperaba Unavailable con detalle, got {other:?}"),
+    }
     assert_eq!(count_rows(&db, "purchase_authorizations"), 0);
 }

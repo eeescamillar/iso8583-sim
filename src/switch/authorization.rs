@@ -1,10 +1,10 @@
 //! Decisión de autorización: traduce el resultado de las reglas a un código.
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::infrastructure::database::{
-    Database, PurchaseOutcome, PurchaseRequest, authorize_purchase,
-};
+use crate::domain::{PurchaseLedger, PurchaseOutcome, PurchaseRequest, UnixSeconds};
 use crate::security::{MacField, TestKey};
 use crate::{Message, MessageError, ResponseCode};
 
@@ -57,11 +57,25 @@ impl From<AuthorizationError> for MessageError {
 /// let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Required);
 /// assert_eq!(authorizer.policy(), MacKeyManagementPolicy::Required);
 /// ```
-#[derive(Debug)]
 pub struct Authorizer {
     key_store: KeyStore,
     policy: MacKeyManagementPolicy,
     replay: ReplayGuard,
+    ledger: Option<Arc<dyn PurchaseLedger>>,
+}
+
+impl fmt::Debug for Authorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Authorizer")
+            .field("key_store", &self.key_store)
+            .field("policy", &self.policy)
+            .field("replay", &self.replay)
+            .field(
+                "ledger",
+                &self.ledger.as_ref().map(|_| "dyn PurchaseLedger"),
+            )
+            .finish()
+    }
 }
 
 impl Authorizer {
@@ -72,42 +86,22 @@ impl Authorizer {
         Self::with_key_store(KeyStore::new(), policy)
     }
 
-    /// Como [`Authorizer::authorize_at`], pero usa la DB financiera cuando se
-    /// proporciona. Sin DB conserva el comportamiento legacy.
-    pub(crate) fn authorize_at_with_db(
-        &mut self,
-        request: &Message,
-        now: Instant,
-        db: Option<&Database>,
-    ) -> Result<Message, AuthorizationError> {
-        authorize_with_replay_policy_and_db(
-            request,
-            &mut self.key_store,
-            &mut self.replay,
-            now,
-            self.policy,
-            db,
-            None,
-        )
+    /// Instala el registro de compras inyectado.
+    ///
+    /// Sin ledger el autorizador conserva el comportamiento legacy.
+    pub fn with_ledger(mut self, ledger: Arc<dyn PurchaseLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     #[cfg(test)]
-    pub(crate) fn authorize_at_with_db_and_unix(
+    pub(crate) fn authorize_at_with_unix(
         &mut self,
         request: &Message,
         now: Instant,
-        db: Option<&Database>,
         unix_now: i64,
     ) -> Result<Message, AuthorizationError> {
-        authorize_with_replay_policy_and_db(
-            request,
-            &mut self.key_store,
-            &mut self.replay,
-            now,
-            self.policy,
-            db,
-            Some(unix_now),
-        )
+        self.authorize_at_inner(request, now, Some(unix_now))
     }
 
     /// Crea un autorizador con un almacén de llaves existente.
@@ -136,6 +130,7 @@ impl Authorizer {
             key_store,
             policy,
             replay: ReplayGuard::with_limits(replay),
+            ledger: None,
         }
     }
 
@@ -175,12 +170,24 @@ impl Authorizer {
         request: &Message,
         now: Instant,
     ) -> Result<Message, AuthorizationError> {
+        self.authorize_at_inner(request, now, None)
+    }
+
+    fn authorize_at_inner(
+        &mut self,
+        request: &Message,
+        now: Instant,
+        unix_now_override: Option<i64>,
+    ) -> Result<Message, AuthorizationError> {
+        let ledger = self.ledger.as_deref();
         authorize_with_replay_and_policy(
             request,
             &mut self.key_store,
             &mut self.replay,
             now,
             self.policy,
+            ledger,
+            unix_now_override,
         )
     }
 
@@ -381,8 +388,18 @@ pub(crate) fn authorize_with_replay_and_policy(
     replay: &mut ReplayGuard,
     now: Instant,
     key_mac_policy: MacKeyManagementPolicy,
+    ledger: Option<&dyn PurchaseLedger>,
+    unix_now_override: Option<i64>,
 ) -> Result<Message, AuthorizationError> {
-    authorize_store_with_replay_and_policy(request, key_store, replay, now, key_mac_policy)
+    authorize_store_with_replay_and_policy(
+        request,
+        key_store,
+        replay,
+        now,
+        key_mac_policy,
+        ledger,
+        unix_now_override,
+    )
 }
 
 fn authorize_store_with_replay_and_policy(
@@ -391,17 +408,27 @@ fn authorize_store_with_replay_and_policy(
     replay: &mut ReplayGuard,
     now: Instant,
     key_mac_policy: MacKeyManagementPolicy,
+    ledger: Option<&dyn PurchaseLedger>,
+    unix_now_override: Option<i64>,
 ) -> Result<Message, AuthorizationError> {
-    authorize_with_replay_policy_and_db(request, key_store, replay, now, key_mac_policy, None, None)
+    authorize_with_replay_policy_and_ledger(
+        request,
+        key_store,
+        replay,
+        now,
+        key_mac_policy,
+        ledger,
+        unix_now_override,
+    )
 }
 
-fn authorize_with_replay_policy_and_db(
+fn authorize_with_replay_policy_and_ledger(
     request: &Message,
     key_store: &mut KeyStore,
     replay: &mut ReplayGuard,
     now: Instant,
     key_mac_policy: MacKeyManagementPolicy,
-    db: Option<&Database>,
+    ledger: Option<&dyn PurchaseLedger>,
     unix_now_override: Option<i64>,
 ) -> Result<Message, AuthorizationError> {
     if request.mti() == "0200" {
@@ -410,7 +437,7 @@ fn authorize_with_replay_policy_and_db(
             key_store,
             replay,
             now,
-            db,
+            ledger,
             unix_now_override,
         );
     }
@@ -444,6 +471,8 @@ pub(crate) fn authorize_with_replay(
         replay,
         now,
         MacKeyManagementPolicy::Optional,
+        None,
+        None,
     )
 }
 
@@ -453,7 +482,7 @@ fn authorize_purchase_with_replay(
     key_store: &KeyStore,
     replay: &mut ReplayGuard,
     now: Instant,
-    db: Option<&Database>,
+    ledger: Option<&dyn PurchaseLedger>,
     unix_now_override: Option<i64>,
 ) -> Result<Message, AuthorizationError> {
     // La compra exige MAC; authenticate también exige P-41, P-11 y P-7.
@@ -476,15 +505,15 @@ fn authorize_purchase_with_replay(
 
     match decision {
         ReplayDecision::New => {
-            let code = if let Some(db) = db {
-                match decide_purchase_with_db(request, db, unix_now_override) {
+            let code = if let Some(ledger) = ledger {
+                match decide_purchase_with_ledger(request, ledger, unix_now_override) {
                     Ok(code) => code,
                     Err(DbDecisionError::InvalidRequest) => {
-                        // No se puede construir la solicitud DB (ej. P-35 sin PAN). No es error SQL.
+                        // No se puede construir la solicitud del registro (ej. P-35 sin PAN).
                         ResponseCode::FormatError
                     }
-                    Err(DbDecisionError::Db) => {
-                        // Error SQL: no persistir 96 ni cachear/completar el reclamo.
+                    Err(DbDecisionError::Ledger) => {
+                        // Fallo del registro: no cachear/completar el reclamo.
                         replay.release(request);
                         let response =
                             response_with_code(request, ResponseCode::SystemMalfunction)?;
@@ -552,15 +581,15 @@ fn authorize_purchase_with_replay(
 
 #[derive(Debug)]
 enum DbDecisionError {
-    Db,
+    Ledger,
     InvalidClock,
     InvalidRequest,
     UnmappedOutcome(String),
 }
 
-fn decide_purchase_with_db(
+fn decide_purchase_with_ledger(
     request: &Message,
-    db: &Database,
+    ledger: &dyn PurchaseLedger,
     unix_now_override: Option<i64>,
 ) -> Result<ResponseCode, DbDecisionError> {
     let now = match unix_now_override {
@@ -568,10 +597,12 @@ fn decide_purchase_with_db(
         None => unix_now_seconds()?,
     };
     let purchase = build_purchase_request(request).ok_or(DbDecisionError::InvalidRequest)?;
-    let outcome = authorize_purchase(db, &purchase, now).map_err(|error| {
-        tracing::warn!(error = %error, "error de base de datos al autorizar compra");
-        DbDecisionError::Db
-    })?;
+    let outcome = ledger
+        .authorize_purchase(&purchase, UnixSeconds(now))
+        .map_err(|error| {
+            tracing::warn!(error = %error, "error del registro de compras al autorizar");
+            DbDecisionError::Ledger
+        })?;
     map_purchase_outcome(outcome)
 }
 
@@ -704,6 +735,7 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Instant;
 
     #[allow(unused_imports)]
@@ -711,6 +743,7 @@ mod tests {
         Authorizer, MacKeyManagementPolicy, Rejection, authorize, authorize_with_replay,
         authorize_with_state, authorize_with_state_and_policy, error_response, rejection_code,
     };
+    use crate::domain::PurchaseLedger;
     use crate::switch::KeyStore;
     #[allow(unused_imports)]
     use crate::switch::replay::{ReplayDecision, ReplayGuard, ReplayLimits};
@@ -968,7 +1001,7 @@ mod tests {
         name: &str,
     ) -> (
         std::path::PathBuf,
-        crate::infrastructure::database::Database,
+        Arc<crate::infrastructure::database::Database>,
     ) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -978,7 +1011,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let db = crate::infrastructure::database::Database::open(&path).unwrap();
         crate::infrastructure::database::seed::seed_synthetic(&db).unwrap();
-        (path, db)
+        (path, Arc::new(db))
     }
 
     fn cleanup_db(path: &std::path::Path) {
@@ -1001,7 +1034,8 @@ mod tests {
     #[test]
     fn db_mode_uses_rotated_outbound_for_auth_and_inbound_for_signature() {
         let (path, db) = seeded_db("rotated");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
         rotate_slot(authorizer.key_store_mut_for_test(), "0101"); // outbound
         rotate_slot(authorizer.key_store_mut_for_test(), "0102"); // inbound
 
@@ -1010,7 +1044,7 @@ mod tests {
             purchase_db("000000010000", "000000", "000001"),
         );
         let response = authorizer
-            .authorize_at_with_db_and_unix(&request, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&request, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(response.field(39), Some("00"));
         assert!(verify_with(TestKey::synthetic_rotated(), &response));
@@ -1021,7 +1055,7 @@ mod tests {
         old_key_req.set_field(53, "0101000000000000").unwrap();
         let old_key_req = sign_with(TestKey::synthetic(), old_key_req);
         let rejected = authorizer
-            .authorize_at_with_db_and_unix(&old_key_req, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&old_key_req, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(rejected.field(39), Some("30"));
         assert!(
@@ -1048,10 +1082,11 @@ mod tests {
     #[test]
     fn db_mode_approves_and_persists_decision() {
         let (path, db) = seeded_db("approve");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
         let request = signed(purchase_db("000000010000", "000000", "000001"));
         let response = authorizer
-            .authorize_at_with_db_and_unix(&request, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&request, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(response.field(39), Some("00"));
         assert!(verify_with(TestKey::synthetic(), &response));
@@ -1075,11 +1110,12 @@ mod tests {
     #[test]
     fn db_mode_mac_rejection_has_no_sql_effects() {
         let (path, db) = seeded_db("mac");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
         let mut request = signed(purchase_db("000000010000", "000000", "000001"));
         request.set_field(4, "000000020000").unwrap(); // rompe MAC
         let response = authorizer
-            .authorize_at_with_db_and_unix(&request, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&request, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(response.field(39), Some("30"));
         assert!(response.field(64).is_none());
@@ -1099,18 +1135,19 @@ mod tests {
     #[test]
     fn db_mode_enforces_processing_code_and_merchant() {
         let (path, db) = seeded_db("p3merchant");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
 
         let bad_p3 = signed(purchase_db("000000010000", "009999", "000001"));
         let resp = authorizer
-            .authorize_at_with_db_and_unix(&bad_p3, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&bad_p3, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(resp.field(39), Some("12"));
 
         let mut bad_merchant = purchase_db("000000010000", "000000", "000002");
         bad_merchant.set_field(42, "MERCHANT9999").unwrap();
         let resp = authorizer
-            .authorize_at_with_db_and_unix(&signed(bad_merchant), Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&signed(bad_merchant), Instant::now(), 1_000)
             .unwrap();
         assert_eq!(resp.field(39), Some("58"));
         drop(db);
@@ -1120,10 +1157,11 @@ mod tests {
     #[test]
     fn db_mode_maps_conflict_to_30() {
         let (path, db) = seeded_db("conflict");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
         let req = signed(purchase_db("000000010000", "000000", "000001"));
         let first = authorizer
-            .authorize_at_with_db_and_unix(&req, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&req, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(first.field(39), Some("00"));
 
@@ -1133,7 +1171,7 @@ mod tests {
             .set_field(35, "0000010000000001=290110100000000")
             .unwrap();
         let second = authorizer
-            .authorize_at_with_db_and_unix(&signed(changed), Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&signed(changed), Instant::now(), 1_000)
             .unwrap();
         assert_eq!(second.field(39), Some("30"));
         drop(db);
@@ -1143,7 +1181,8 @@ mod tests {
     #[test]
     fn db_mode_retry_after_db_error_does_not_double_debit() {
         let (path, db) = seeded_db("retry");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
         let req = signed(purchase_db("000000010000", "000000", "000001"));
 
         {
@@ -1154,7 +1193,7 @@ mod tests {
             .unwrap();
         }
         let failed = authorizer
-            .authorize_at_with_db_and_unix(&req, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&req, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(failed.field(39), Some("96"));
         {
@@ -1181,7 +1220,7 @@ mod tests {
         }
 
         let retry = authorizer
-            .authorize_at_with_db_and_unix(&req, Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&req, Instant::now(), 1_000)
             .unwrap();
         assert_eq!(retry.field(39), Some("00"));
 
@@ -1212,13 +1251,14 @@ mod tests {
     #[test]
     fn db_mode_track2_without_separator_maps_to_30_without_row() {
         let (path, db) = seeded_db("nosep");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
         let mut req = purchase_db("000000010000", "000000", "000001");
         // Sin separador '='/'D' no se puede extraer PAN -> solicitud DB inválida => 30, sin fila durable.
         req.set_field(35, "0000010000000001290110100000000")
             .unwrap();
         let resp = authorizer
-            .authorize_at_with_db_and_unix(&signed(req), Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&signed(req), Instant::now(), 1_000)
             .unwrap();
         assert_eq!(resp.field(39), Some("30"));
         let conn = db.connection();
@@ -1236,12 +1276,13 @@ mod tests {
     #[test]
     fn db_mode_unknown_pan_maps_to_14() {
         let (path, db) = seeded_db("unknownpan");
-        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional);
+        let mut authorizer = Authorizer::new(MacKeyManagementPolicy::Optional)
+            .with_ledger(db.clone() as Arc<dyn PurchaseLedger>);
         let mut req = purchase_db("000000010000", "000000", "000001");
         req.set_field(35, "9999999999999999=290110100000000")
             .unwrap();
         let resp = authorizer
-            .authorize_at_with_db_and_unix(&signed(req), Instant::now(), Some(&db), 1_000)
+            .authorize_at_with_unix(&signed(req), Instant::now(), 1_000)
             .unwrap();
         assert_eq!(resp.field(39), Some("14"));
         drop(db);

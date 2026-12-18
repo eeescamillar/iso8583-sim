@@ -25,7 +25,12 @@ impl From<DatabaseError> for LedgerError {
             DatabaseError::Domain(source) => Self::InvalidData(source.to_string()),
             DatabaseError::PanBinMismatch => Self::InvalidData(error.to_string()),
             DatabaseError::NotFound { entity, key } => Self::NotFound { entity, key },
-            DatabaseError::Sqlite(_) | DatabaseError::MigrationMismatch { .. } => Self::Unavailable,
+            DatabaseError::Sqlite(source) => Self::Unavailable {
+                detail: format!("fallo de SQLite: {source}"),
+            },
+            DatabaseError::MigrationMismatch { version, message } => Self::Unavailable {
+                detail: format!("migración {version} alterada: {message}"),
+            },
         }
     }
 }

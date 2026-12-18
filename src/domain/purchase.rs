@@ -153,8 +153,12 @@ impl From<i64> for UnixSeconds {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LedgerError {
     /// El registro no está disponible.
-    #[error("el registro de compras no está disponible")]
-    Unavailable,
+    #[error("el registro de compras no está disponible: {detail}")]
+    Unavailable {
+        /// Detalle seguro del fallo de almacenamiento; nunca datos de la solicitud.
+        /// Solo para registros internos: no debe exponerse en respuestas ISO.
+        detail: String,
+    },
     /// Un dato no cumple las reglas del dominio.
     #[error("dato de dominio inválido: {0}")]
     InvalidData(String),
