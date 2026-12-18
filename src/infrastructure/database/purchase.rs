@@ -217,11 +217,7 @@ fn authorize_purchase_tx(
     }
 
     // 2) Validaciones estructurales (no persistibles si violan esquema).
-    if req.mti != "0200"
-        || !is_digits_len(&req.stan, 6)
-        || !is_digits_len(&req.transmission_dt, 10)
-        || normalized_terminal.is_none()
-        || normalized_merchant.is_none()
+    if req.mti != "0200" || !is_digits_len(&req.stan, 6) || !is_digits_len(&req.transmission_dt, 10)
     {
         return Ok(PurchaseOutcome::Declined {
             authorization_id: None,
@@ -230,8 +226,15 @@ fn authorize_purchase_tx(
             idempotent_replay: false,
         });
     }
-    let terminal_id_41 = normalized_terminal.unwrap();
-    let merchant_code_42 = normalized_merchant.unwrap();
+    let (Some(terminal_id_41), Some(merchant_code_42)) = (normalized_terminal, normalized_merchant)
+    else {
+        return Ok(PurchaseOutcome::Declined {
+            authorization_id: None,
+            response_code: "30".to_string(),
+            reason: DeclineReason::MalformedRequest,
+            idempotent_replay: false,
+        });
+    };
 
     if req.amount_cents <= 0 {
         return Ok(PurchaseOutcome::Declined {
