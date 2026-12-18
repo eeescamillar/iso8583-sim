@@ -83,17 +83,22 @@ pub enum DeclineReason {
 }
 
 impl DeclineReason {
+    /// Mapeo exhaustivo de razones a códigos P-39.
+    fn response_code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedTransaction | Self::NonPositiveAmount => "12",
+            Self::MalformedRequest => "30",
+            Self::TerminalNotFound | Self::MerchantMismatch => "58",
+            Self::PanNotFound => "14",
+            Self::CardExpired => "54",
+            Self::CardOrAccountBlocked | Self::AccountTypeMismatch => "57",
+            Self::InsufficientFunds => "51",
+        }
+    }
+
     /// Código P-39 durable acordado, si existe mapeo fijo.
     pub fn durable_response_code(&self) -> Option<&'static str> {
-        match self {
-            Self::UnsupportedTransaction | Self::NonPositiveAmount => Some("12"),
-            Self::MalformedRequest => Some("30"),
-            Self::TerminalNotFound | Self::MerchantMismatch => Some("58"),
-            Self::PanNotFound => Some("14"),
-            Self::CardExpired => Some("54"),
-            Self::CardOrAccountBlocked | Self::AccountTypeMismatch => Some("57"),
-            Self::InsufficientFunds => Some("51"),
-        }
+        Some(self.response_code())
     }
 
     /// Si la decisión puede persistirse en `purchase_authorizations` con el esquema v2.
@@ -124,6 +129,22 @@ pub enum PurchaseOutcome {
     },
     /// Misma identidad pero huella distinta: conflicto, no se reserva ni se persiste.
     Conflict { existing_authorization_id: i64 },
+}
+
+impl PurchaseOutcome {
+    fn declined(
+        authorization_id: Option<i64>,
+        reason: DeclineReason,
+        idempotent_replay: bool,
+    ) -> Self {
+        let response_code = reason.response_code().to_string();
+        Self::Declined {
+            authorization_id,
+            response_code,
+            reason,
+            idempotent_replay,
+        }
+    }
 }
 
 struct ExistingAuth {
@@ -219,39 +240,35 @@ fn authorize_purchase_tx(
     // 2) Validaciones estructurales (no persistibles si violan esquema).
     if req.mti != "0200" || !is_digits_len(&req.stan, 6) || !is_digits_len(&req.transmission_dt, 10)
     {
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: None,
-            response_code: "30".to_string(),
-            reason: DeclineReason::MalformedRequest,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            None,
+            DeclineReason::MalformedRequest,
+            false,
+        ));
     }
     let (Some(terminal_id_41), Some(merchant_code_42)) = (normalized_terminal, normalized_merchant)
     else {
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: None,
-            response_code: "30".to_string(),
-            reason: DeclineReason::MalformedRequest,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            None,
+            DeclineReason::MalformedRequest,
+            false,
+        ));
     };
 
     if req.amount_cents <= 0 {
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: None,
-            response_code: "12".to_string(),
-            reason: DeclineReason::NonPositiveAmount,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            None,
+            DeclineReason::NonPositiveAmount,
+            false,
+        ));
     }
 
     if !is_supported_processing_code(&req.processing_code) || req.currency_49 != "170" {
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: None,
-            response_code: "12".to_string(),
-            reason: DeclineReason::UnsupportedTransaction,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            None,
+            DeclineReason::UnsupportedTransaction,
+            false,
+        ));
     }
 
     // 3) Resolver terminal/comercio.
@@ -266,16 +283,15 @@ fn authorize_purchase_tx(
             merchant_id: None,
             card_id: None,
             account_id: None,
-            response_code: "58",
+            response_code: DeclineReason::TerminalNotFound.response_code(),
             now,
         };
         let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: Some(id),
-            response_code: "58".to_string(),
-            reason: DeclineReason::TerminalNotFound,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            Some(id),
+            DeclineReason::TerminalNotFound,
+            false,
+        ));
     };
 
     let merchant_ok = terminal
@@ -293,27 +309,25 @@ fn authorize_purchase_tx(
             merchant_id: Some(terminal.merchant_id),
             card_id: None,
             account_id: None,
-            response_code: "58",
+            response_code: DeclineReason::MerchantMismatch.response_code(),
             now,
         };
         let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: Some(id),
-            response_code: "58".to_string(),
-            reason: DeclineReason::MerchantMismatch,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            Some(id),
+            DeclineReason::MerchantMismatch,
+            false,
+        ));
     }
 
     // 4) Resolver tarjeta por PAN.
     let pan = crate::domain::Pan::new(&req.pan).ok();
     let Some(pan) = pan else {
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: None,
-            response_code: "30".to_string(),
-            reason: DeclineReason::MalformedRequest,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            None,
+            DeclineReason::MalformedRequest,
+            false,
+        ));
     };
     let card = find_card_by_pan(tx, pan.as_str())?;
     let Some(card) = card else {
@@ -326,16 +340,15 @@ fn authorize_purchase_tx(
             merchant_id: Some(terminal.merchant_id),
             card_id: None,
             account_id: None,
-            response_code: "14",
+            response_code: DeclineReason::PanNotFound.response_code(),
             now,
         };
         let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: Some(id),
-            response_code: "14".to_string(),
-            reason: DeclineReason::PanNotFound,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            Some(id),
+            DeclineReason::PanNotFound,
+            false,
+        ));
     };
 
     // 5) Resolver cuenta.
@@ -359,16 +372,15 @@ fn authorize_purchase_tx(
             merchant_id: Some(terminal.merchant_id),
             card_id: Some(card.card_id),
             account_id: Some(card.account_id),
-            response_code: "54",
+            response_code: DeclineReason::CardExpired.response_code(),
             now,
         };
         let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: Some(id),
-            response_code: "54".to_string(),
-            reason: DeclineReason::CardExpired,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            Some(id),
+            DeclineReason::CardExpired,
+            false,
+        ));
     }
 
     if card.status != "ACTIVE" || account.status != "ACTIVE" {
@@ -381,28 +393,26 @@ fn authorize_purchase_tx(
             merchant_id: Some(terminal.merchant_id),
             card_id: Some(card.card_id),
             account_id: Some(card.account_id),
-            response_code: "57",
+            response_code: DeclineReason::CardOrAccountBlocked.response_code(),
             now,
         };
         let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: Some(id),
-            response_code: "57".to_string(),
-            reason: DeclineReason::CardOrAccountBlocked,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            Some(id),
+            DeclineReason::CardOrAccountBlocked,
+            false,
+        ));
     }
 
     if account.currency != "COP" {
         // Catálogo solo admite COP. Si aparece otra moneda, se rechaza como no soportado.
         // No se persiste: el caso no debería ocurrir con el catálogo actual y evita
         // asumir un mapeo durable adicional.
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: None,
-            response_code: "12".to_string(),
-            reason: DeclineReason::UnsupportedTransaction,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(
+            None,
+            DeclineReason::UnsupportedTransaction,
+            false,
+        ));
     }
 
     if let Some(required) = required_account_type(&req.processing_code) {
@@ -416,16 +426,15 @@ fn authorize_purchase_tx(
                 merchant_id: Some(terminal.merchant_id),
                 card_id: Some(card.card_id),
                 account_id: Some(card.account_id),
-                response_code: "57",
+                response_code: DeclineReason::AccountTypeMismatch.response_code(),
                 now,
             };
             let id = insert_authorization_row(params)?;
-            return Ok(PurchaseOutcome::Declined {
-                authorization_id: Some(id),
-                response_code: "57".to_string(),
-                reason: DeclineReason::AccountTypeMismatch,
-                idempotent_replay: false,
-            });
+            return Ok(PurchaseOutcome::declined(
+                Some(id),
+                DeclineReason::AccountTypeMismatch,
+                false,
+            ));
         }
     }
 
@@ -449,10 +458,10 @@ fn authorize_purchase_tx(
                 entity: "account",
                 key: card.account_id.to_string(),
             })?;
-        let (code, reason) = if current.status != "ACTIVE" || current.currency != "COP" {
-            ("57", DeclineReason::CardOrAccountBlocked)
+        let reason = if current.status != "ACTIVE" || current.currency != "COP" {
+            DeclineReason::CardOrAccountBlocked
         } else {
-            ("51", DeclineReason::InsufficientFunds)
+            DeclineReason::InsufficientFunds
         };
         let params = InsertParams {
             tx,
@@ -463,16 +472,11 @@ fn authorize_purchase_tx(
             merchant_id: Some(terminal.merchant_id),
             card_id: Some(card.card_id),
             account_id: Some(card.account_id),
-            response_code: code,
+            response_code: reason.response_code(),
             now,
         };
         let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::Declined {
-            authorization_id: Some(id),
-            response_code: code.to_string(),
-            reason,
-            idempotent_replay: false,
-        });
+        return Ok(PurchaseOutcome::declined(Some(id), reason, false));
     }
 
     let params = InsertParams {
