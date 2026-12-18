@@ -202,61 +202,22 @@ fn authorize_purchase_tx(
     };
 
     // 6) Reglas de negocio (persistibles).
-    if card.status == "EXPIRED" || is_card_expired(card.expiry_year, card.expiry_month, now) {
-        let params = InsertParams {
-            tx,
-            terminal_id_41: &terminal_id_41,
-            req,
-            merchant_code_42: &merchant_code_42,
-            terminal_id: Some(terminal.terminal_id),
-            merchant_id: Some(terminal.merchant_id),
-            card_id: Some(card.card_id),
-            account_id: Some(card.account_id),
-            response_code: DeclineReason::CardExpired.response_code(),
-            now,
-        };
-        let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::declined(
-            Some(id),
-            DeclineReason::CardExpired,
-            false,
-        ));
-    }
-
-    if card.status != "ACTIVE" || account.status != "ACTIVE" {
-        let params = InsertParams {
-            tx,
-            terminal_id_41: &terminal_id_41,
-            req,
-            merchant_code_42: &merchant_code_42,
-            terminal_id: Some(terminal.terminal_id),
-            merchant_id: Some(terminal.merchant_id),
-            card_id: Some(card.card_id),
-            account_id: Some(card.account_id),
-            response_code: DeclineReason::CardOrAccountBlocked.response_code(),
-            now,
-        };
-        let id = insert_authorization_row(params)?;
-        return Ok(PurchaseOutcome::declined(
-            Some(id),
-            DeclineReason::CardOrAccountBlocked,
-            false,
-        ));
-    }
-
-    if account.currency != "COP" {
-        // Catálogo solo admite COP. Si aparece otra moneda, se rechaza como no soportado.
-        // No se persiste: el caso no debería ocurrir con el catálogo actual y evita
-        // asumir un mapeo durable adicional.
-        return Ok(PurchaseOutcome::declined(
-            None,
-            DeclineReason::UnsupportedTransaction,
-            false,
-        ));
-    }
-
-    if let Some(required) = required_account_type(&req.processing_code) {
-        if account.account_type != required {
+    let eligibility = crate::domain::purchase::evaluate_card_account_eligibility(
+        &crate::domain::purchase::CardEligibility {
+            status: card.status.clone(),
+            expiry_year: card.expiry_year,
+            expiry_month: card.expiry_month,
+        },
+        &crate::domain::purchase::AccountEligibility {
+            account_type: account.account_type.clone(),
+            currency: account.currency.clone(),
+            status: account.status.clone(),
+        },
+        &req.processing_code,
+        now,
+    );
+    if let Err(reason) = eligibility {
+        let auth_id = if reason.is_durable() {
             let params = InsertParams {
                 tx,
                 terminal_id_41: &terminal_id_41,
@@ -266,16 +227,17 @@ fn authorize_purchase_tx(
                 merchant_id: Some(terminal.merchant_id),
                 card_id: Some(card.card_id),
                 account_id: Some(card.account_id),
-                response_code: DeclineReason::AccountTypeMismatch.response_code(),
+                response_code: reason.response_code(),
                 now,
             };
-            let id = insert_authorization_row(params)?;
-            return Ok(PurchaseOutcome::declined(
-                Some(id),
-                DeclineReason::AccountTypeMismatch,
-                false,
-            ));
-        }
+            Some(insert_authorization_row(params)?)
+        } else {
+            // Catálogo solo admite COP. Si aparece otra moneda, se rechaza como no soportado.
+            // No se persiste: el caso no debería ocurrir con el catálogo actual y evita
+            // asumir un mapeo durable adicional.
+            None
+        };
+        return Ok(PurchaseOutcome::declined(auth_id, reason, false));
     }
 
     // 7) Vencer reservas expiradas de la cuenta (libera disponible una vez).
@@ -350,16 +312,6 @@ fn authorize_purchase_tx(
     })
 }
 
-fn required_account_type(processing_code: &str) -> Option<&'static str> {
-    match processing_code {
-        "001000" => Some("SAVINGS"),
-        "002000" => Some("CHECKING"),
-        "003000" => Some("CREDIT"),
-        "000000" => None,
-        _ => None,
-    }
-}
-
 fn reason_from_response_code(code: &str) -> DeclineReason {
     match code {
         "12" => DeclineReason::UnsupportedTransaction,
@@ -371,34 +323,6 @@ fn reason_from_response_code(code: &str) -> DeclineReason {
         "58" => DeclineReason::MerchantMismatch,
         _ => DeclineReason::UnsupportedTransaction,
     }
-}
-
-fn is_card_expired(expiry_year: i64, expiry_month: i64, now: i64) -> bool {
-    // Política conservadora basada en calendario UTC: expira al inicio del mes siguiente.
-    // (evita dependencia de zona horaria; suficiente para datos sintéticos)
-    let year = expiry_year;
-    let month = expiry_month;
-    if !(2000..=2099).contains(&year) || !(1..=12).contains(&month) {
-        return true;
-    }
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let expiry_boundary = days_from_civil(next_year, next_month, 1) * 86_400;
-    now >= expiry_boundary
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    // algoritmo civil_from_days inverso (Howard Hinnant), dominio público.
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 fn find_existing(

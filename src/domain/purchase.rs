@@ -250,6 +250,89 @@ pub(crate) fn is_supported_processing_code(code: &str) -> bool {
     matches!(code, "000000" | "001000" | "002000" | "003000")
 }
 
+/// Datos de tarjeta ya cargados por infraestructura para evaluar elegibilidad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CardEligibility {
+    pub status: String,
+    pub expiry_year: i64,
+    pub expiry_month: i64,
+}
+
+/// Datos de cuenta ya cargados por infraestructura para evaluar elegibilidad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountEligibility {
+    pub account_type: String,
+    pub currency: String,
+    pub status: String,
+}
+
+/// Evalúa elegibilidad de tarjeta/cuenta con el orden actual del flujo:
+/// expiración/estado de tarjeta, bloqueo de tarjeta/cuenta, moneda COP y tipo de cuenta por P-3.
+pub(crate) fn evaluate_card_account_eligibility(
+    card: &CardEligibility,
+    account: &AccountEligibility,
+    processing_code: &str,
+    now: i64,
+) -> Result<(), DeclineReason> {
+    if card.status == "EXPIRED" || is_card_expired(card.expiry_year, card.expiry_month, now) {
+        return Err(DeclineReason::CardExpired);
+    }
+
+    if card.status != "ACTIVE" || account.status != "ACTIVE" {
+        return Err(DeclineReason::CardOrAccountBlocked);
+    }
+
+    if account.currency != "COP" {
+        return Err(DeclineReason::UnsupportedTransaction);
+    }
+
+    if let Some(required) = required_account_type(processing_code) {
+        if account.account_type != required {
+            return Err(DeclineReason::AccountTypeMismatch);
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn is_card_expired(expiry_year: i64, expiry_month: i64, now: i64) -> bool {
+    // Política conservadora basada en calendario UTC: expira al inicio del mes siguiente.
+    // (evita dependencia de zona horaria; suficiente para datos sintéticos)
+    let year = expiry_year;
+    let month = expiry_month;
+    if !(2000..=2099).contains(&year) || !(1..=12).contains(&month) {
+        return true;
+    }
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let expiry_boundary = days_from_civil(next_year, next_month, 1) * 86_400;
+    now >= expiry_boundary
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // algoritmo civil_from_days inverso (Howard Hinnant), dominio público.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn required_account_type(processing_code: &str) -> Option<&'static str> {
+    match processing_code {
+        "001000" => Some("SAVINGS"),
+        "002000" => Some("CHECKING"),
+        "003000" => Some("CREDIT"),
+        "000000" => None,
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +445,112 @@ mod tests {
         );
         assert_eq!(normalize_merchant_code("MERCHANT0001\0"), None);
         assert_eq!(normalize_merchant_code(""), None);
+    }
+
+    fn active_card() -> CardEligibility {
+        CardEligibility {
+            status: "ACTIVE".to_string(),
+            expiry_year: 2099,
+            expiry_month: 12,
+        }
+    }
+
+    fn active_account() -> AccountEligibility {
+        AccountEligibility {
+            account_type: "SAVINGS".to_string(),
+            currency: "COP".to_string(),
+            status: "ACTIVE".to_string(),
+        }
+    }
+
+    #[test]
+    fn eligibility_accepts_active_card_and_matching_account() {
+        let card = active_card();
+        let account = active_account();
+        assert_eq!(
+            evaluate_card_account_eligibility(&card, &account, "001000", 1_700_000_000),
+            Ok(())
+        );
+        // 000000 no exige tipo de cuenta.
+        let checking = AccountEligibility {
+            account_type: "CHECKING".to_string(),
+            ..active_account()
+        };
+        assert_eq!(
+            evaluate_card_account_eligibility(&card, &checking, "000000", 1_700_000_000),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn eligibility_rejects_expired_card_before_other_rules() {
+        let mut card = active_card();
+        card.status = "EXPIRED".to_string();
+        let mut account = active_account();
+        account.status = "BLOCKED".to_string();
+        assert_eq!(
+            evaluate_card_account_eligibility(&card, &account, "001000", 1_700_000_000),
+            Err(DeclineReason::CardExpired)
+        );
+
+        let calendar_expired = CardEligibility {
+            status: "ACTIVE".to_string(),
+            expiry_year: 2000,
+            expiry_month: 1,
+        };
+        assert_eq!(
+            evaluate_card_account_eligibility(
+                &calendar_expired,
+                &active_account(),
+                "001000",
+                1_700_000_000
+            ),
+            Err(DeclineReason::CardExpired)
+        );
+    }
+
+    #[test]
+    fn eligibility_rejects_blocked_card_or_account_before_currency_and_type() {
+        let mut blocked_card = active_card();
+        blocked_card.status = "BLOCKED".to_string();
+        let mut bad_account = active_account();
+        bad_account.currency = "USD".to_string();
+        bad_account.account_type = "CHECKING".to_string();
+        assert_eq!(
+            evaluate_card_account_eligibility(&blocked_card, &bad_account, "002000", 1_700_000_000),
+            Err(DeclineReason::CardOrAccountBlocked)
+        );
+
+        let mut blocked_account = active_account();
+        blocked_account.status = "BLOCKED".to_string();
+        assert_eq!(
+            evaluate_card_account_eligibility(
+                &active_card(),
+                &blocked_account,
+                "001000",
+                1_700_000_000
+            ),
+            Err(DeclineReason::CardOrAccountBlocked)
+        );
+    }
+
+    #[test]
+    fn eligibility_rejects_currency_before_account_type() {
+        let mut account = active_account();
+        account.currency = "USD".to_string();
+        account.account_type = "CHECKING".to_string();
+        assert_eq!(
+            evaluate_card_account_eligibility(&active_card(), &account, "002000", 1_700_000_000),
+            Err(DeclineReason::UnsupportedTransaction)
+        );
+    }
+
+    #[test]
+    fn eligibility_rejects_account_type_mismatch() {
+        let account = active_account(); // SAVINGS
+        assert_eq!(
+            evaluate_card_account_eligibility(&active_card(), &account, "002000", 1_700_000_000),
+            Err(DeclineReason::AccountTypeMismatch)
+        );
     }
 }
