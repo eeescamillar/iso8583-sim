@@ -6,6 +6,7 @@
 pub mod connection;
 pub mod migrations;
 pub mod purchase;
+pub mod purchase_ledger;
 pub mod repositories;
 pub mod seed;
 

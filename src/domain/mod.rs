@@ -14,6 +14,7 @@ pub mod card;
 pub mod error;
 pub mod issuer;
 pub mod merchant;
+pub mod purchase;
 pub mod terminal;
 pub mod types;
 
@@ -23,6 +24,9 @@ pub use card::{Card, NewCard};
 pub use error::DomainError;
 pub use issuer::{Issuer, NewIssuer};
 pub use merchant::{Merchant, NewMerchant};
+pub use purchase::{
+    DeclineReason, LedgerError, PurchaseLedger, PurchaseOutcome, PurchaseRequest, UnixSeconds,
+};
 pub use terminal::{NewTerminal, Terminal};
 pub use types::{
     AccountStatus, AccountType, BinPrefix, CardExpiry, CardStatus, Currency, Name, Pan,

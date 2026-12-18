@@ -2,7 +2,8 @@
 
 use crate::domain::{
     AccountStatus, AccountType, BinPrefix, CardExpiry, CardStatus, Currency, DomainError,
-    NewAccount, NewBin, NewCard, NewIssuer, NewMerchant, NewTerminal, Pan, TerminalId41,
+    LedgerError, NewAccount, NewBin, NewCard, NewIssuer, NewMerchant, NewTerminal, Pan,
+    PurchaseLedger, TerminalId41, UnixSeconds,
 };
 use crate::infrastructure::database::{
     Database, DatabaseError, DeclineReason, PurchaseOutcome, PurchaseRequest, RESERVATION_TTL_SECS,
@@ -1980,4 +1981,129 @@ fn purchase_uses_rtrim_identity_and_is_idempotent_for_padded_terminal() {
         }
     ));
     assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
+}
+
+// ---- Adaptador `PurchaseLedger` sobre la API transaccional ----
+
+fn seeded_purchase_pair() -> (Database, Database) {
+    let api = temp_db();
+    let ledger = temp_db();
+    seed_purchase_catalog(&api);
+    seed_purchase_catalog(&ledger);
+    (api, ledger)
+}
+
+fn assert_same_purchase_result(
+    api: &Database,
+    ledger: &Database,
+    req: &PurchaseRequest,
+    now: i64,
+) -> PurchaseOutcome {
+    let from_api = authorize_purchase(api, req, now).unwrap();
+    let from_ledger = ledger.authorize_purchase(req, UnixSeconds(now)).unwrap();
+    assert_eq!(from_api, from_ledger);
+    assert_eq!(account_available(api, 1), account_available(ledger, 1));
+    assert_eq!(
+        count_rows(api, "purchase_authorizations"),
+        count_rows(ledger, "purchase_authorizations")
+    );
+    assert_eq!(
+        count_rows(api, "reservations"),
+        count_rows(ledger, "reservations")
+    );
+    from_api
+}
+
+#[test]
+fn sqlite_purchase_ledger_matches_public_api_for_approvals() {
+    let (api, ledger) = seeded_purchase_pair();
+    let req = base_purchase_request();
+
+    let first = assert_same_purchase_result(&api, &ledger, &req, 1_000);
+    assert_eq!(
+        first,
+        PurchaseOutcome::Approved {
+            authorization_id: 1,
+            response_code: "00".to_string(),
+            idempotent_replay: false,
+        }
+    );
+
+    let replay = assert_same_purchase_result(&api, &ledger, &req, 1_100);
+    assert!(
+        matches!(
+            replay,
+            PurchaseOutcome::Approved {
+                idempotent_replay: true,
+                ..
+            }
+        ),
+        "el replay idempotente debe coincidir en ambas APIs"
+    );
+
+    let mut different = req.clone();
+    different.content_fingerprint = [9u8; 32];
+    let conflict = assert_same_purchase_result(&api, &ledger, &different, 1_100);
+    assert_eq!(
+        conflict,
+        PurchaseOutcome::Conflict {
+            existing_authorization_id: 1
+        }
+    );
+}
+
+#[test]
+fn sqlite_purchase_ledger_matches_public_api_for_declines() {
+    let (api, ledger) = seeded_purchase_pair();
+    let mut insufficient = base_purchase_request();
+    insufficient.amount_cents = 2_000_000;
+    let declined = assert_same_purchase_result(&api, &ledger, &insufficient, 100);
+    assert_eq!(
+        declined,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(1),
+            response_code: "51".to_string(),
+            reason: DeclineReason::InsufficientFunds,
+            idempotent_replay: false,
+        }
+    );
+
+    let (api, ledger) = seeded_purchase_pair();
+    let mut malformed = base_purchase_request();
+    malformed.pan = "NOT_A_PAN".to_string();
+    let declined = assert_same_purchase_result(&api, &ledger, &malformed, 100);
+    assert!(
+        matches!(
+            declined,
+            PurchaseOutcome::Declined {
+                authorization_id: None,
+                reason: DeclineReason::MalformedRequest,
+                ..
+            }
+        ),
+        "el rechazo no persistible debe coincidir en ambas APIs"
+    );
+}
+
+#[test]
+fn sqlite_purchase_ledger_reports_storage_errors_without_sqlite_types() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    {
+        let conn = db.connection();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_reservation BEFORE INSERT ON reservations
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+    }
+
+    let err = db
+        .authorize_purchase(&base_purchase_request(), UnixSeconds(100))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LedgerError::Unavailable | LedgerError::Constraint(_)
+    ));
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 0);
 }
