@@ -1959,6 +1959,37 @@ fn purchase_concurrency_only_one_approval_when_funds_are_limited() {
 }
 
 #[test]
+fn purchase_idempotent_replay_preserves_decline_reason_for_code_58() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+    let mut req = base_purchase_request();
+    req.merchant_code_42 = "MERCHANT9999".to_string();
+
+    let first = authorize_purchase(&db, &req, 100).unwrap();
+    let replay = authorize_purchase(&db, &req, 200).unwrap();
+
+    assert!(matches!(
+        first,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(1),
+            ref response_code,
+            reason: DeclineReason::MerchantMismatch,
+            idempotent_replay: false,
+        } if response_code == "58"
+    ));
+    assert!(matches!(
+        replay,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(1),
+            ref response_code,
+            reason: DeclineReason::MerchantMismatch,
+            idempotent_replay: true,
+        } if response_code == "58"
+    ));
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
+}
+
+#[test]
 fn purchase_uses_rtrim_identity_and_is_idempotent_for_padded_terminal() {
     let db = temp_db();
     seed_purchase_catalog(&db);

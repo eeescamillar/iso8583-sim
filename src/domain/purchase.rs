@@ -184,3 +184,183 @@ pub trait PurchaseLedger: Send + Sync {
         now: UnixSeconds,
     ) -> Result<PurchaseOutcome, LedgerError>;
 }
+
+/// Identificadores normalizados de una solicitud estructuralmente válida.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedPurchaseIdentity {
+    pub terminal_id_41: String,
+    pub merchant_code_42: String,
+}
+
+/// Valida la solicitud después de la idempotencia y antes de consultar
+/// terminal/comercio.
+///
+/// Conserva el orden y los rechazos del flujo existente: MTI/STAN/P-7, luego
+/// normalización P-41/P-42, luego monto positivo, luego P-3/moneda.
+pub(crate) fn validate_purchase_request_after_idempotency(
+    req: &PurchaseRequest,
+) -> Result<ValidatedPurchaseIdentity, DeclineReason> {
+    if req.mti != "0200" || !is_digits_len(&req.stan, 6) || !is_digits_len(&req.transmission_dt, 10)
+    {
+        return Err(DeclineReason::MalformedRequest);
+    }
+    let (Some(terminal_id_41), Some(merchant_code_42)) = (
+        normalize_terminal_id(&req.terminal_id_41),
+        normalize_merchant_code(&req.merchant_code_42),
+    ) else {
+        return Err(DeclineReason::MalformedRequest);
+    };
+
+    if req.amount_cents <= 0 {
+        return Err(DeclineReason::NonPositiveAmount);
+    }
+
+    if !is_supported_processing_code(&req.processing_code) || req.currency_49 != "170" {
+        return Err(DeclineReason::UnsupportedTransaction);
+    }
+
+    Ok(ValidatedPurchaseIdentity {
+        terminal_id_41,
+        merchant_code_42,
+    })
+}
+
+pub(crate) fn normalize_terminal_id(value: &str) -> Option<String> {
+    crate::domain::TerminalId41::new(value)
+        .ok()
+        .map(|v| v.as_str().to_string())
+}
+
+pub(crate) fn normalize_merchant_code(value: &str) -> Option<String> {
+    let trimmed = value.trim_end_matches(' ');
+    if trimmed.is_empty() || trimmed.len() > 15 {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn is_digits_len(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_supported_processing_code(code: &str) -> bool {
+    matches!(code, "000000" | "001000" | "002000" | "003000")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_request() -> PurchaseRequest {
+        PurchaseRequest {
+            terminal_id_41: "TERM0001".to_string(),
+            mti: "0200".to_string(),
+            stan: "000001".to_string(),
+            transmission_dt: "0101120000".to_string(),
+            processing_code: "000000".to_string(),
+            amount_cents: 10_000,
+            currency_49: "170".to_string(),
+            merchant_code_42: "MERCHANT0001".to_string(),
+            pan: "0000010000000001".to_string(),
+            content_fingerprint: [7u8; 32],
+            fingerprint_version: 1,
+        }
+    }
+
+    #[test]
+    fn accepts_valid_request_and_normalizes_ids() {
+        let mut req = base_request();
+        req.terminal_id_41 = "TERM0001        ".to_string();
+        req.merchant_code_42 = "MERCHANT0001   ".to_string();
+
+        let validated = validate_purchase_request_after_idempotency(&req).unwrap();
+        assert_eq!(validated.terminal_id_41, "TERM0001");
+        assert_eq!(validated.merchant_code_42, "MERCHANT0001");
+    }
+
+    #[test]
+    fn rejects_malformed_request_in_existing_order() {
+        let mut bad_mti = base_request();
+        bad_mti.mti = "0100".to_string();
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&bad_mti).unwrap_err(),
+            DeclineReason::MalformedRequest
+        );
+
+        let mut bad_stan = base_request();
+        bad_stan.stan = "12A".to_string();
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&bad_stan).unwrap_err(),
+            DeclineReason::MalformedRequest
+        );
+
+        let mut bad_transmission = base_request();
+        bad_transmission.transmission_dt = "0101".to_string();
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&bad_transmission).unwrap_err(),
+            DeclineReason::MalformedRequest
+        );
+
+        let mut bad_terminal = base_request();
+        bad_terminal.terminal_id_41 = "   ".to_string();
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&bad_terminal).unwrap_err(),
+            DeclineReason::MalformedRequest
+        );
+
+        let mut bad_merchant = base_request();
+        bad_merchant.merchant_code_42 = "".to_string();
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&bad_merchant).unwrap_err(),
+            DeclineReason::MalformedRequest
+        );
+    }
+
+    #[test]
+    fn rejects_non_positive_amount_before_transaction_semantics() {
+        let mut req = base_request();
+        req.amount_cents = 0;
+        req.processing_code = "999999".to_string();
+        req.currency_49 = "999".to_string();
+
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&req).unwrap_err(),
+            DeclineReason::NonPositiveAmount
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_processing_or_currency() {
+        let mut bad_processing = base_request();
+        bad_processing.processing_code = "999999".to_string();
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&bad_processing).unwrap_err(),
+            DeclineReason::UnsupportedTransaction
+        );
+
+        let mut bad_currency = base_request();
+        bad_currency.currency_49 = "840".to_string();
+        assert_eq!(
+            validate_purchase_request_after_idempotency(&bad_currency).unwrap_err(),
+            DeclineReason::UnsupportedTransaction
+        );
+    }
+
+    #[test]
+    fn keeps_terminal_and_merchant_normalization_rules() {
+        assert_eq!(
+            normalize_terminal_id("TERM0001        ").as_deref(),
+            Some("TERM0001")
+        );
+        assert_eq!(normalize_terminal_id("   "), None);
+        assert_eq!(
+            normalize_merchant_code("MERCHANT0001   ").as_deref(),
+            Some("MERCHANT0001")
+        );
+        assert_eq!(normalize_merchant_code("MERCHANT0001\0"), None);
+        assert_eq!(normalize_merchant_code(""), None);
+    }
+}

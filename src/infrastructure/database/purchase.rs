@@ -5,8 +5,6 @@
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::domain::TerminalId41;
-
 // El contrato vive en `domain`; se re-exporta para conservar las rutas públicas.
 pub use crate::domain::purchase::{DeclineReason, PurchaseOutcome, PurchaseRequest};
 
@@ -67,14 +65,13 @@ fn authorize_purchase_tx(
     req: &PurchaseRequest,
     now: i64,
 ) -> Result<PurchaseOutcome, DatabaseError> {
-    let normalized_terminal = normalize_terminal_id(&req.terminal_id_41);
-    let normalized_merchant = normalize_merchant_code(&req.merchant_code_42);
+    let normalized_terminal = crate::domain::purchase::normalize_terminal_id(&req.terminal_id_41);
 
     // 1) Idempotencia por identidad durable (solo si la identidad es canónica).
     if let (Some(term), true, true) = (
         normalized_terminal.as_deref(),
-        is_digits_len(&req.stan, 6),
-        is_digits_len(&req.transmission_dt, 10),
+        crate::domain::purchase::is_digits_len(&req.stan, 6),
+        crate::domain::purchase::is_digits_len(&req.transmission_dt, 10),
     ) {
         if req.mti == "0200" {
             if let Some(existing) =
@@ -106,38 +103,13 @@ fn authorize_purchase_tx(
     }
 
     // 2) Validaciones estructurales (no persistibles si violan esquema).
-    if req.mti != "0200" || !is_digits_len(&req.stan, 6) || !is_digits_len(&req.transmission_dt, 10)
+    let validated = match crate::domain::purchase::validate_purchase_request_after_idempotency(req)
     {
-        return Ok(PurchaseOutcome::declined(
-            None,
-            DeclineReason::MalformedRequest,
-            false,
-        ));
-    }
-    let (Some(terminal_id_41), Some(merchant_code_42)) = (normalized_terminal, normalized_merchant)
-    else {
-        return Ok(PurchaseOutcome::declined(
-            None,
-            DeclineReason::MalformedRequest,
-            false,
-        ));
+        Ok(v) => v,
+        Err(reason) => return Ok(PurchaseOutcome::declined(None, reason, false)),
     };
-
-    if req.amount_cents <= 0 {
-        return Ok(PurchaseOutcome::declined(
-            None,
-            DeclineReason::NonPositiveAmount,
-            false,
-        ));
-    }
-
-    if !is_supported_processing_code(&req.processing_code) || req.currency_49 != "170" {
-        return Ok(PurchaseOutcome::declined(
-            None,
-            DeclineReason::UnsupportedTransaction,
-            false,
-        ));
-    }
+    let terminal_id_41 = validated.terminal_id_41;
+    let merchant_code_42 = validated.merchant_code_42;
 
     // 3) Resolver terminal/comercio.
     let terminal = find_terminal(tx, &terminal_id_41)?;
@@ -376,29 +348,6 @@ fn authorize_purchase_tx(
         response_code: "00".to_string(),
         idempotent_replay: false,
     })
-}
-
-fn normalize_terminal_id(raw: &str) -> Option<String> {
-    TerminalId41::new(raw).ok().map(|v| v.as_str().to_string())
-}
-
-fn normalize_merchant_code(raw: &str) -> Option<String> {
-    let trimmed = raw.trim_end_matches(' ');
-    if trimmed.is_empty() || trimmed.len() > 15 {
-        return None;
-    }
-    if !trimmed.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn is_digits_len(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_supported_processing_code(code: &str) -> bool {
-    matches!(code, "000000" | "001000" | "002000" | "003000")
 }
 
 fn required_account_type(processing_code: &str) -> Option<&'static str> {
