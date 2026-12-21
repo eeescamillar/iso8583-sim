@@ -293,15 +293,12 @@ pub fn authorize_with_state_and_policy(
     administrative::authorize_store_with_policy(request, key_store, key_mac_policy)
 }
 
-/// Como [`authorize_with_state`], pero deduplica compras `0200` con un
-/// [`ReplayGuard`].
+/// Autoriza un mensaje con estado compartido, registro anti-replay y política MAC.
 ///
-/// La ruta de compras verifica el MAC, reclama la identidad
-/// `(P-41, MTI, P-11, P-7)` y sólo entonces decide el negocio. Un duplicado
-/// exacto devuelve la decisión original re-firmada con la generación inbound
-/// vigente; un conflicto de contenido, un reclamo pendiente o el límite del
-/// registro responden `39 = 30`. Los mensajes administrativos siguen el camino
-/// de [`authorize_with_state_and_policy`] y no se registran.
+/// Para compras `0200` conserva el flujo MAC → replay → ledger: la verificación
+/// criptográfica y la deduplicación ocurren antes de consultar el ledger. Los
+/// mensajes administrativos no se registran en replay y se delegan a
+/// [`authorize_with_state_and_policy`] con la `key_mac_policy` recibida.
 ///
 /// El llamador debe sujetar la misma exclusión mutua durante reclamo, decisión
 /// y finalización; esta función no toma bloqueos propios.
@@ -309,17 +306,9 @@ pub fn authorize_with_state_and_policy(
 /// # Errors
 ///
 /// Devuelve [`AuthorizationError`] si no se puede construir o firmar la
-/// respuesta, o si el registro queda en un estado inconsistente. Un rechazo de
-/// negocio o de replay no es un error.
-/// Como [`authorize_with_replay`], pero fija la política MAC de `161`–`164`.
-///
-/// Las compras `0200` siguen exigiendo MAC; la política sólo afecta a la
-/// secuencia administrativa, igual que en
-/// [`authorize_with_state_and_policy`].
-///
-/// # Errors
-///
-/// Las mismas que [`authorize_with_replay`].
+/// respuesta, o si el registro anti-replay queda en un estado inconsistente.
+/// Un rechazo de negocio o de replay no es un error: vuelve como respuesta con
+/// su código 39.
 pub(crate) fn authorize_with_replay_and_policy(
     request: &Message,
     key_store: &mut KeyStore,
