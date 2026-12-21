@@ -127,6 +127,11 @@ management implementation.
 
 ## Optional SQLite authorization
 
+This feature is active by default (`database` feature, which enables `rusqlite`).
+Build with `--no-default-features` to compile without SQLite; in that mode
+`switch --db` is not available and the `switch` binary is not built unless you
+also enable `cli` (`cargo build --no-default-features --features cli --bin switch`).
+
 Start the switch with a database path:
 
 ```sh
@@ -241,11 +246,28 @@ in Spanish.
 cargo fmt --check
 cargo test
 cargo test --all-targets --locked
+cargo test --all-targets --locked --no-default-features
 cargo test --doc
 cargo clippy --all-targets -- -D warnings
 cargo build --no-default-features
+cargo build --no-default-features --features database
+cargo build --no-default-features --features cli --bin switch
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
+
+By default the `database` and `cli` features are enabled, so `rusqlite` is part of
+the build and the `switch` binary (which requires `cli`) exposes `--db`. To
+compile without SQLite (library-only, legacy mode):
+
+```sh
+cargo build --no-default-features --locked
+cargo test --all-targets --locked --no-default-features
+```
+
+The `database` feature is intentionally optional: without it, the
+`infrastructure::database` module does not exist, `switch --db` is not
+available, and the switch runs in legacy mode. `sha2` remains a required
+dependency because it is also used by the purchase fingerprint outside SQLite.
 
 ## License
 

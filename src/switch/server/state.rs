@@ -15,6 +15,7 @@ use super::super::{persistence, validation};
 use super::config::ServerConfig;
 use crate::Message;
 use crate::domain::PurchaseLedger;
+#[cfg(feature = "database")]
 use crate::infrastructure::database::Database;
 use tracing::error;
 
@@ -57,17 +58,26 @@ impl SwitchState {
             Some(path) => load_keys(path)?,
             None => KeyStore::new(),
         };
-        let ledger: Option<Arc<dyn PurchaseLedger>> = match &config.db_path {
-            Some(path) => {
-                let db = Database::open(path).map_err(|error| {
-                    io::Error::new(
-                        ErrorKind::InvalidInput,
-                        format!("no se pudo abrir la base {}: {error}", path.display()),
-                    )
-                })?;
-                Some(Arc::new(db))
+        let ledger: Option<Arc<dyn PurchaseLedger>> = {
+            #[cfg(feature = "database")]
+            {
+                match &config.db_path {
+                    Some(path) => {
+                        let db = Database::open(path).map_err(|error| {
+                            io::Error::new(
+                                ErrorKind::InvalidInput,
+                                format!("no se pudo abrir la base {}: {error}", path.display()),
+                            )
+                        })?;
+                        Some(Arc::new(db))
+                    }
+                    None => None,
+                }
             }
-            None => None,
+            #[cfg(not(feature = "database"))]
+            {
+                None
+            }
         };
 
         let mut authorizer = Authorizer::with_key_store_and_replay(

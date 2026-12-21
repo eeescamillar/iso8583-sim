@@ -462,11 +462,22 @@ security  (enmascarado + MAC/HSM; no conoce el switch)
 cargo fmt --check
 cargo test                 # lib + integración + doctests
 cargo test --all-targets   # también compila bins y ejemplos
+cargo test --all-targets --locked --no-default-features
 cargo test --test switch_database
 cargo test --doc
 cargo clippy --all-targets -- -D warnings
+cargo build --no-default-features
+cargo build --no-default-features --features database
+cargo build --no-default-features --features cli --bin switch
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
+
+La feature `database` está activa por defecto (habilita `rusqlite`) y el binario
+`switch` (que requiere `cli`) expone `--db`. Compila con `--no-default-features`
+para construir sin SQLite; en ese modo no existe `infrastructure::database`,
+`--db` no está disponible y el binario `switch` solo se compila si también se
+activa `cli`. `sha2` sigue siendo una dependencia obligatoria porque también lo
+usa la huella de compra del switch fuera de SQLite.
 
 Los vectores criptográficos, su fuente, llaves, IV, relleno y comandos de
 OpenSSL para reproducirlos están en

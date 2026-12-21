@@ -9,11 +9,12 @@ documentation = "https://docs.rs/iso8583-sim"
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["logging", "cli"]
+default = ["logging", "cli", "database"]
 # El suscriptor se configura sólo en el binario `switch`. La biblioteca compila
 # sin él con `--no-default-features`, manteniendo los eventos de `tracing`.
 logging = ["dep:tracing-subscriber"]
 cli = ["dep:clap"]
+database = ["dep:rusqlite"]
 
 [[bin]]
 name = "switch"
@@ -35,11 +36,16 @@ name = "switch_persistence"
 path = "tests/switch_persistence.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "switch_database"
+path = "tests/switch_database.rs"
+required-features = ["database"]
+
 [dependencies]
 thiserror = "2.0.21"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
-rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.37", default-features = false, features = ["bundled"], optional = true }
 clap = { version = "4.5", features = ["derive"], optional = true }
 sha2 = "0.10"
 

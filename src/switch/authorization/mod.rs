@@ -62,7 +62,7 @@ impl Now {
     }
 
     /// Construye `Now` con ambos relojes inyectados (usado en pruebas).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "database"))]
     fn for_test(instant: Instant, unix_seconds: i64) -> Self {
         Self {
             instant,
@@ -204,7 +204,7 @@ impl Authorizer {
         self.authorize_at_inner(request, Now::for_instant(now))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "database"))]
     pub(crate) fn authorize_at_with_unix(
         &mut self,
         request: &Message,
@@ -238,12 +238,12 @@ impl Authorizer {
         self.key_store = key_store;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "database"))]
     pub(crate) fn recorded_entries(&self) -> usize {
         self.replay.recorded_entries()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "database"))]
     pub(crate) fn key_store_mut_for_test(&mut self) -> &mut KeyStore {
         &mut self.key_store
     }
@@ -386,5 +386,5 @@ pub(crate) fn error_response(request: &Message) -> Result<Message, MessageError>
 mod administrative;
 mod purchase;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "database"))]
 mod tests;

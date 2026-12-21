@@ -82,6 +82,7 @@ struct Cli {
     admin_mac_policy: CliMacPolicy,
 
     /// Base SQLite del catálogo financiero. Si se omite, el switch funciona sin DB.
+    #[cfg(feature = "database")]
     #[arg(long = "db", value_name = "RUTA")]
     db: Option<PathBuf>,
 
@@ -131,6 +132,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     init_tracing()?;
 
     let listener = TcpListener::bind(&options.addr)?;
+    #[cfg(feature = "database")]
+    let db_path_for_log = options.config.db_path.as_deref();
+    #[cfg(not(feature = "database"))]
+    let db_path_for_log: Option<&std::path::Path> = None;
     info!(
         addr = %options.addr,
         workers = options.config.workers,
@@ -138,7 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         read_timeout = ?options.config.read_timeout,
         write_timeout = ?options.config.write_timeout,
         state = ?options.config.state_file,
-        db = ?options.config.db_path,
+        db = ?db_path_for_log,
         "switch escuchando"
     );
     serve(listener, options.config)?;
@@ -160,6 +165,7 @@ fn options_from_cli(cli: Cli) -> io::Result<SwitchOptions> {
         write_timeout: cli.write_timeout.unwrap_or(defaults.write_timeout),
         mac_key_management_policy: cli.admin_mac_policy.into(),
         state_file: cli.state,
+        #[cfg(feature = "database")]
         db_path: cli.db,
         replay: ReplayLimits::default_limits(),
     };
@@ -329,10 +335,9 @@ mod tests {
     fn help_documents_flags_and_mac_policy_scope() {
         let help = Cli::command().render_help().to_string();
 
-        for flag in [
+        let mut flags = vec![
             "--addr",
             "--state",
-            "--db",
             "--workers",
             "--queue-capacity",
             "--read-timeout-ms",
@@ -340,7 +345,11 @@ mod tests {
             "--admin-mac-policy",
             "--help",
             "--version",
-        ] {
+        ];
+        #[cfg(feature = "database")]
+        flags.push("--db");
+
+        for flag in flags {
             assert!(help.contains(flag), "falta {flag}");
         }
         assert!(help.contains("Uso:"));
@@ -353,6 +362,7 @@ mod tests {
         assert!(help.contains("required"));
         assert!(help.contains("disabled"));
         assert!(help.contains("sólo afecta a 161-164"));
+        #[cfg(feature = "database")]
         assert!(help.contains("--db"));
         assert!(help.contains("0200 siguen exigiendo MAC"));
     }

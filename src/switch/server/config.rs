@@ -44,7 +44,9 @@ pub struct ServerConfig {
     /// nada en disco.
     pub state_file: Option<PathBuf>,
     /// Ruta de la base SQLite del catálogo financiero. Si es `None`, el switch
-    /// conserva el comportamiento legacy (sin DB).
+    /// conserva el comportamiento legacy (sin DB). Solo existe con la feature
+    /// `database`.
+    #[cfg(feature = "database")]
     pub db_path: Option<PathBuf>,
     /// Límites del registro de replay (anti-reenvío en memoria).
     pub replay: ReplayLimits,
@@ -59,6 +61,7 @@ impl Default for ServerConfig {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             mac_key_management_policy: MacKeyManagementPolicy::Optional,
             state_file: None,
+            #[cfg(feature = "database")]
             db_path: None,
             replay: ReplayLimits::default_limits(),
         }
@@ -324,6 +327,7 @@ mod tests {
             ReplayLimits::default_limits().max_terminals
         );
         assert_eq!(config.state_file, None);
+        #[cfg(feature = "database")]
         assert_eq!(config.db_path, None);
     }
 }

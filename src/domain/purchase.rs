@@ -154,6 +154,7 @@ pub enum PurchaseOutcome {
     Conflict { existing_authorization_id: i64 },
 }
 
+#[cfg(feature = "database")]
 impl PurchaseOutcome {
     pub(crate) fn declined(
         authorization_id: Option<i64>,
@@ -217,6 +218,7 @@ pub trait PurchaseLedger: Send + Sync {
 }
 
 /// Identificadores normalizados de una solicitud estructuralmente válida.
+#[cfg(any(test, feature = "database"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedPurchaseIdentity {
     pub terminal_id_41: String,
@@ -228,6 +230,7 @@ pub(crate) struct ValidatedPurchaseIdentity {
 ///
 /// Conserva el orden y los rechazos del flujo existente: MTI/STAN/P-7, luego
 /// normalización P-41/P-42, luego monto positivo, luego P-3/moneda.
+#[cfg(any(test, feature = "database"))]
 pub(crate) fn validate_purchase_request_after_idempotency(
     req: &PurchaseRequest,
 ) -> Result<ValidatedPurchaseIdentity, DeclineReason> {
@@ -256,12 +259,14 @@ pub(crate) fn validate_purchase_request_after_idempotency(
     })
 }
 
+#[cfg(any(test, feature = "database"))]
 pub(crate) fn normalize_terminal_id(value: &str) -> Option<String> {
     crate::domain::TerminalId41::new(value)
         .ok()
         .map(|v| v.as_str().to_string())
 }
 
+#[cfg(any(test, feature = "database"))]
 pub(crate) fn normalize_merchant_code(value: &str) -> Option<String> {
     let trimmed = value.trim_end_matches(' ');
     if trimmed.is_empty() || trimmed.len() > 15 {
@@ -273,15 +278,18 @@ pub(crate) fn normalize_merchant_code(value: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+#[cfg(any(test, feature = "database"))]
 pub(crate) fn is_digits_len(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[cfg(any(test, feature = "database"))]
 pub(crate) fn is_supported_processing_code(code: &str) -> bool {
     matches!(code, "000000" | "001000" | "002000" | "003000")
 }
 
 /// Datos de tarjeta ya cargados por infraestructura para evaluar elegibilidad.
+#[cfg(any(test, feature = "database"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CardEligibility {
     pub status: String,
@@ -290,6 +298,7 @@ pub(crate) struct CardEligibility {
 }
 
 /// Datos de cuenta ya cargados por infraestructura para evaluar elegibilidad.
+#[cfg(any(test, feature = "database"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AccountEligibility {
     pub account_type: String,
@@ -299,6 +308,7 @@ pub(crate) struct AccountEligibility {
 
 /// Evalúa elegibilidad de tarjeta/cuenta con el orden actual del flujo:
 /// expiración/estado de tarjeta, bloqueo de tarjeta/cuenta, moneda COP y tipo de cuenta por P-3.
+#[cfg(any(test, feature = "database"))]
 pub(crate) fn evaluate_card_account_eligibility(
     card: &CardEligibility,
     account: &AccountEligibility,
@@ -326,6 +336,7 @@ pub(crate) fn evaluate_card_account_eligibility(
     Ok(())
 }
 
+#[cfg(any(test, feature = "database"))]
 pub(crate) fn is_card_expired(expiry_year: i64, expiry_month: i64, now: i64) -> bool {
     // Política conservadora basada en calendario UTC: expira al inicio del mes siguiente.
     // (evita dependencia de zona horaria; suficiente para datos sintéticos)
@@ -343,6 +354,7 @@ pub(crate) fn is_card_expired(expiry_year: i64, expiry_month: i64, now: i64) -> 
     now >= expiry_boundary
 }
 
+#[cfg(any(test, feature = "database"))]
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     // algoritmo civil_from_days inverso (Howard Hinnant), dominio público.
     let y = year - if month <= 2 { 1 } else { 0 };
@@ -354,6 +366,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+#[cfg(any(test, feature = "database"))]
 fn required_account_type(processing_code: &str) -> Option<&'static str> {
     match processing_code {
         "001000" => Some("SAVINGS"),

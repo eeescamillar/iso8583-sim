@@ -24,6 +24,27 @@ jobs:
       - run: cargo build --no-default-features --locked
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
+  test-no-default-features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-targets --locked --no-default-features
+
+  build-no-default-features-with-database:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --no-default-features --features database --locked
+
+  build-switch-cli-without-database:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --no-default-features --features cli --bin switch --locked
+
   msrv:
     runs-on: ubuntu-latest
     steps:
