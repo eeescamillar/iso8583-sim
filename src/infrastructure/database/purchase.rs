@@ -95,7 +95,7 @@ fn authorize_purchase_tx(
                                 "identificador de razón durable desconocido: {id}"
                             ))
                         })?,
-                        None => reason_from_response_code(&existing.response_code),
+                        None => DeclineReason::from_response_code(&existing.response_code),
                     };
                     return Ok(PurchaseOutcome::Declined {
                         authorization_id: Some(existing.id),
@@ -144,11 +144,10 @@ fn authorize_purchase_tx(
         ));
     };
 
-    let merchant_ok = terminal
-        .merchant_code_42
-        .as_deref()
-        .map(|c| c == merchant_code_42)
-        .unwrap_or(false);
+    let merchant_ok = crate::domain::purchase::merchant_code_matches(
+        terminal.merchant_code_42.as_deref(),
+        &merchant_code_42,
+    );
     if !merchant_ok {
         let params = InsertParams {
             tx,
@@ -273,11 +272,8 @@ fn authorize_purchase_tx(
                 entity: "account",
                 key: card.account_id.to_string(),
             })?;
-        let reason = if current.status != "ACTIVE" || current.currency != "COP" {
-            DeclineReason::CardOrAccountBlocked
-        } else {
-            DeclineReason::InsufficientFunds
-        };
+        let reason =
+            crate::domain::purchase::classify_debit_failure(&current.status, &current.currency);
         let params = InsertParams {
             tx,
             terminal_id_41: &terminal_id_41,
@@ -325,19 +321,6 @@ fn authorize_purchase_tx(
         response_code: "00".to_string(),
         idempotent_replay: false,
     })
-}
-
-fn reason_from_response_code(code: &str) -> DeclineReason {
-    match code {
-        "12" => DeclineReason::UnsupportedTransaction,
-        "30" => DeclineReason::MalformedRequest,
-        "14" => DeclineReason::PanNotFound,
-        "51" => DeclineReason::InsufficientFunds,
-        "54" => DeclineReason::CardExpired,
-        "57" => DeclineReason::CardOrAccountBlocked,
-        "58" => DeclineReason::MerchantMismatch,
-        _ => DeclineReason::UnsupportedTransaction,
-    }
 }
 
 fn find_existing(

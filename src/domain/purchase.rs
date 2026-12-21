@@ -132,6 +132,25 @@ impl DeclineReason {
             Self::NonPositiveAmount | Self::MalformedRequest | Self::UnsupportedTransaction
         )
     }
+
+    /// Reconstruye la razón desde su código P-39.
+    ///
+    /// Varios códigos comparten razón (por ejemplo `58` es `TerminalNotFound` o
+    /// `MerchantMismatch`). Para replays duraderos se prefiere
+    /// [`DeclineReason::from_durable_id`], ya que reconstruir la razón desde el
+    /// código ambiguo perdería la distinción original.
+    pub fn from_response_code(code: &str) -> Self {
+        match code {
+            "12" => Self::UnsupportedTransaction,
+            "30" => Self::MalformedRequest,
+            "14" => Self::PanNotFound,
+            "51" => Self::InsufficientFunds,
+            "54" => Self::CardExpired,
+            "57" => Self::CardOrAccountBlocked,
+            "58" => Self::MerchantMismatch,
+            _ => Self::UnsupportedTransaction,
+        }
+    }
 }
 
 /// Resultado de la operación.
@@ -377,6 +396,32 @@ fn required_account_type(processing_code: &str) -> Option<&'static str> {
     }
 }
 
+/// ¿Coincide el código de comercio del terminal con el enviado en P-42?
+///
+/// Devuelve `false` cuando el terminal no tiene código configurado.
+#[cfg(any(test, feature = "database"))]
+pub(crate) fn merchant_code_matches(
+    terminal_merchant_code: Option<&str>,
+    request_merchant_code: &str,
+) -> bool {
+    terminal_merchant_code
+        .map(|c| c == request_merchant_code)
+        .unwrap_or(false)
+}
+
+/// Clasifica el rechazo cuando el débito condicional no se aplicó.
+///
+/// Si la cuenta no está `ACTIVE` o no es `COP`, es `CardOrAccountBlocked`;
+/// en otro caso, `InsufficientFunds`.
+#[cfg(any(test, feature = "database"))]
+pub(crate) fn classify_debit_failure(status: &str, currency: &str) -> DeclineReason {
+    if status != "ACTIVE" || currency != "COP" {
+        DeclineReason::CardOrAccountBlocked
+    } else {
+        DeclineReason::InsufficientFunds
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +640,74 @@ mod tests {
         assert_eq!(
             evaluate_card_account_eligibility(&active_card(), &account, "002000", 1_700_000_000),
             Err(DeclineReason::AccountTypeMismatch)
+        );
+    }
+
+    #[test]
+    fn from_response_code_maps_shared_codes_57_and_58() {
+        assert_eq!(
+            DeclineReason::from_response_code("58"),
+            DeclineReason::MerchantMismatch
+        );
+        assert_eq!(
+            DeclineReason::from_response_code("57"),
+            DeclineReason::CardOrAccountBlocked
+        );
+        assert_eq!(
+            DeclineReason::from_response_code("12"),
+            DeclineReason::UnsupportedTransaction
+        );
+        assert_eq!(
+            DeclineReason::from_response_code("30"),
+            DeclineReason::MalformedRequest
+        );
+        assert_eq!(
+            DeclineReason::from_response_code("14"),
+            DeclineReason::PanNotFound
+        );
+        assert_eq!(
+            DeclineReason::from_response_code("51"),
+            DeclineReason::InsufficientFunds
+        );
+        assert_eq!(
+            DeclineReason::from_response_code("54"),
+            DeclineReason::CardExpired
+        );
+        assert_eq!(
+            DeclineReason::from_response_code("99"),
+            DeclineReason::UnsupportedTransaction
+        );
+    }
+
+    #[test]
+    fn merchant_code_matches_terminal_code_and_none() {
+        assert!(crate::domain::purchase::merchant_code_matches(
+            Some("MERCHANT0001"),
+            "MERCHANT0001"
+        ));
+        assert!(!crate::domain::purchase::merchant_code_matches(
+            Some("MERCHANT0001"),
+            "MERCHANT9999"
+        ));
+        assert!(!crate::domain::purchase::merchant_code_matches(
+            None,
+            "MERCHANT0001"
+        ));
+    }
+
+    #[test]
+    fn classify_debit_failure_distinguishes_blocked_and_insufficient() {
+        assert_eq!(
+            crate::domain::purchase::classify_debit_failure("BLOCKED", "COP"),
+            DeclineReason::CardOrAccountBlocked
+        );
+        assert_eq!(
+            crate::domain::purchase::classify_debit_failure("ACTIVE", "USD"),
+            DeclineReason::CardOrAccountBlocked
+        );
+        assert_eq!(
+            crate::domain::purchase::classify_debit_failure("ACTIVE", "COP"),
+            DeclineReason::InsufficientFunds
         );
     }
 }
