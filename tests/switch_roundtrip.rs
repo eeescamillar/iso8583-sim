@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-
 use std::net::{TcpListener, TcpStream};
 
 use iso8583_sim::framing::{read_frame, write_frame};
@@ -278,7 +276,7 @@ fn out_of_sequence_new_key_is_rejected_over_tcp() {
 fn server_config_applies_the_administrative_mac_policy() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn_with_config(
+    let server = Server::spawn(
         listener,
         ServerConfig {
             workers: 2,

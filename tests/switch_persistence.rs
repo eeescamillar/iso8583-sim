@@ -1,7 +1,5 @@
 //! Persistencia del estado administrativo entre ejecuciones del switch.
 
-#![allow(deprecated)]
-
 use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -9,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::switch::Server;
+use iso8583_sim::switch::{Server, ServerConfig};
 use iso8583_sim::{MacField, Message, SimulatedHsm, TestKey, TestKeyStore};
 
 /// Archivo de estado temporal que se borra al terminar el test.
@@ -44,7 +42,15 @@ impl Drop for TempState {
 fn start(addr_path: &Path, workers: usize) -> (Server, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = Server::spawn_with_state_file(listener, workers, addr_path).unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers,
+            state_file: Some(addr_path.to_path_buf()),
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
     (server, addr)
 }
 
@@ -314,7 +320,14 @@ fn an_invalid_state_file_fails_before_accepting_connections() {
     fs::write(state.path(), "cabecera rota\n").unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let error = match Server::spawn_with_state_file(listener, 2, state.path()) {
+    let error = match Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 2,
+            state_file: Some(state.path().to_path_buf()),
+            ..ServerConfig::default()
+        },
+    ) {
         Ok(_) => panic!("un estado inválido no debe arrancar el servidor"),
         Err(error) => error,
     };

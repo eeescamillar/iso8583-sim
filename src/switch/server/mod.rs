@@ -11,7 +11,6 @@ mod state;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -51,92 +50,6 @@ pub fn serve(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
     serve_with_stop(listener, config, Arc::new(AtomicBool::new(false)), state)
 }
 
-/// Atiende conexiones con la configuración indicada (compatibilidad).
-///
-/// Equivale a [`serve`]; se conserva como función libre para no romper el
-/// código que usaba esta entrada de la API antes de la consolidación.
-///
-/// # Errors
-///
-/// Las mismas que [`serve`].
-#[deprecated(note = "usa `serve(listener, config)`")]
-pub fn serve_with_config(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
-    serve(listener, config)
-}
-
-/// Atiende conexiones para siempre con [`DEFAULT_WORKERS`] hilos y la
-/// configuración por defecto.
-///
-/// # Errors
-///
-/// Devuelve error si no se puede arrancar el pool (por ejemplo, con `0`
-/// workers) o si un worker paniquea.
-#[deprecated(note = "usa `serve(listener, ServerConfig::default())`")]
-pub fn serve_with_default_config(listener: TcpListener) -> io::Result<()> {
-    serve(listener, ServerConfig::default())
-}
-
-/// Atiende conexiones con un pool fijo de `workers` hilos.
-///
-/// Cada conexión completa (varias tramas) la atiende un único worker, así que
-/// el framing sigue siendo persistente. El `accept` lo hace el hilo llamante.
-/// Las conexiones esperan en una cola de [`DEFAULT_QUEUE_CAPACITY`]; si se
-/// llena, el `accept` se bloquea hasta que un worker quede libre.
-///
-/// # Errors
-///
-/// Devuelve [`io::ErrorKind::InvalidInput`] si `workers` es `0`, propaga los
-/// errores al crear o unir los hilos y devuelve un error si algún worker
-/// paniquea.
-#[deprecated(note = "usa `serve(listener, ServerConfig { workers, ..ServerConfig::default() })`")]
-pub fn serve_with_workers(listener: TcpListener, workers: usize) -> io::Result<()> {
-    serve(
-        listener,
-        ServerConfig {
-            workers,
-            ..ServerConfig::default()
-        },
-    )
-}
-
-/// Atiende conexiones persistiendo el estado administrativo en `path`.
-///
-/// El archivo se carga antes de aceptar conexiones: si existe y es inválido, la
-/// función falla y no se atiende a nadie. Si no existe, se arranca con todas las
-/// terminales en la generación inicial.
-///
-/// # Errors
-///
-/// Propaga los errores de lectura/escritura del archivo de estado, además de
-/// los de [`serve`].
-#[deprecated(
-    note = "usa `serve(listener, ServerConfig { state_file: Some(path), ..ServerConfig::default() })`"
-)]
-pub fn serve_with_state_file(listener: TcpListener, path: impl AsRef<Path>) -> io::Result<()> {
-    serve(
-        listener,
-        ServerConfig {
-            state_file: Some(path.as_ref().to_path_buf()),
-            ..ServerConfig::default()
-        },
-    )
-}
-
-/// Como [`serve_with_state_file`], con configuración explícita.
-///
-/// # Errors
-///
-/// Las mismas que [`serve_with_state_file`].
-#[deprecated(note = "usa `serve(listener, config)` donde `config.state_file` apunte a `path`")]
-pub fn serve_with_config_and_state_file(
-    listener: TcpListener,
-    mut config: ServerConfig,
-    path: impl AsRef<Path>,
-) -> io::Result<()> {
-    config.state_file = Some(path.as_ref().to_path_buf());
-    serve(listener, config)
-}
-
 /// Servidor en segundo plano con parada ordenada.
 ///
 /// ```
@@ -164,63 +77,6 @@ impl Server {
         config.validate()?;
         let state = SwitchState::new(&config)?;
         Self::spawn_inner(listener, config, state)
-    }
-
-    /// Como [`Server::spawn`], con configuración explícita.
-    ///
-    /// # Errors
-    ///
-    /// Las mismas que [`Server::spawn`], más las de [`ServerConfig::validate`].
-    #[deprecated(note = "usa `Server::spawn(listener, config)` directamente")]
-    pub fn spawn_with_config(listener: TcpListener, config: ServerConfig) -> io::Result<Self> {
-        Self::spawn(listener, config)
-    }
-
-    /// Como [`Server::spawn`], pero carga el estado administrativo de `path` y
-    /// lo guarda tras cada secuencia `161`–`164`.
-    ///
-    /// La carga ocurre antes de lanzar el hilo: un archivo inválido devuelve
-    /// error sin arrancar el pool. Un archivo ausente arranca con el estado
-    /// inicial.
-    ///
-    /// # Errors
-    ///
-    /// Las mismas que [`Server::spawn`], más los errores al leer el archivo de
-    /// estado.
-    #[deprecated(
-        note = "usa `Server::spawn(listener, ServerConfig { state_file: Some(path), ..ServerConfig::default() })`"
-    )]
-    pub fn spawn_with_state_file(
-        listener: TcpListener,
-        workers: usize,
-        path: impl AsRef<Path>,
-    ) -> io::Result<Self> {
-        Self::spawn(
-            listener,
-            ServerConfig {
-                workers,
-                state_file: Some(path.as_ref().to_path_buf()),
-                ..ServerConfig::default()
-            },
-        )
-    }
-
-    /// Como [`Server::spawn_with_state_file`], con configuración explícita.
-    ///
-    /// # Errors
-    ///
-    /// Las mismas que [`Server::spawn_with_state_file`], más las de
-    /// [`ServerConfig::validate`].
-    #[deprecated(
-        note = "usa `Server::spawn(listener, config)` donde `config.state_file` apunte a `path`"
-    )]
-    pub fn spawn_with_config_and_state_file(
-        listener: TcpListener,
-        mut config: ServerConfig,
-        path: impl AsRef<Path>,
-    ) -> io::Result<Self> {
-        config.state_file = Some(path.as_ref().to_path_buf());
-        Self::spawn(listener, config)
     }
 
     fn spawn_inner(

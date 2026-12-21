@@ -1,13 +1,11 @@
 //! El pool de workers debe atender clientes en paralelo.
 
-#![allow(deprecated)]
-
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use iso8583_sim::framing::{read_frame, write_frame};
-use iso8583_sim::switch::{Server, ServerConfig, serve_with_workers};
+use iso8583_sim::switch::{Server, ServerConfig, serve};
 use iso8583_sim::{MacField, Message, SimulatedHsm};
 
 /// Arranca un switch en segundo plano y devuelve el servidor y su dirección.
@@ -55,7 +53,14 @@ fn send_and_receive(stream: &mut TcpStream, request: &Message) -> Message {
 fn zero_workers_is_rejected() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 
-    let error = serve_with_workers(listener, 0).unwrap_err();
+    let error = serve(
+        listener,
+        ServerConfig {
+            workers: 0,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
