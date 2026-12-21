@@ -43,6 +43,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "autorizaciones de compra y reservas",
         sql: include_str!("migrations/0002_authorizations.sql"),
     },
+    Migration {
+        version: 3,
+        name: "razones tipadas de declinación de compra",
+        sql: include_str!("migrations/0003_purchase_decline_reasons.sql"),
+    },
 ];
 
 /// Devuelve `true` si la tabla `schema_migrations` ya tiene la columna

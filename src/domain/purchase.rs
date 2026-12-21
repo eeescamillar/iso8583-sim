@@ -88,6 +88,37 @@ impl DeclineReason {
         }
     }
 
+    /// Identificador estable y persistible de la razón tipada.
+    ///
+    /// No se deriva del P-39: varias razones comparten código y reconstruir la
+    /// razón desde el código transformaría el replay idempotente.
+    pub fn durable_id(&self) -> Option<&'static str> {
+        match self {
+            Self::TerminalNotFound => Some("terminal_not_found"),
+            Self::MerchantMismatch => Some("merchant_mismatch"),
+            Self::PanNotFound => Some("pan_not_found"),
+            Self::CardExpired => Some("card_expired"),
+            Self::CardOrAccountBlocked => Some("card_or_account_blocked"),
+            Self::AccountTypeMismatch => Some("account_type_mismatch"),
+            Self::InsufficientFunds => Some("insufficient_funds"),
+            Self::UnsupportedTransaction | Self::NonPositiveAmount | Self::MalformedRequest => None,
+        }
+    }
+
+    /// Reconstruye la razón desde su identificador durable.
+    pub fn from_durable_id(id: &str) -> Option<Self> {
+        match id {
+            "terminal_not_found" => Some(Self::TerminalNotFound),
+            "merchant_mismatch" => Some(Self::MerchantMismatch),
+            "pan_not_found" => Some(Self::PanNotFound),
+            "card_expired" => Some(Self::CardExpired),
+            "card_or_account_blocked" => Some(Self::CardOrAccountBlocked),
+            "account_type_mismatch" => Some(Self::AccountTypeMismatch),
+            "insufficient_funds" => Some(Self::InsufficientFunds),
+            _ => None,
+        }
+    }
+
     /// Código P-39 durable acordado, si existe mapeo fijo.
     pub fn durable_response_code(&self) -> Option<&'static str> {
         Some(self.response_code())

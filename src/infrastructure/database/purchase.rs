@@ -18,6 +18,7 @@ struct ExistingAuth {
     fingerprint: Vec<u8>,
     fingerprint_version: i64,
     response_code: String,
+    decline_reason_id: Option<String>,
 }
 
 struct ResolvedTerminal {
@@ -88,10 +89,18 @@ fn authorize_purchase_tx(
                             idempotent_replay,
                         });
                     }
+                    let reason = match existing.decline_reason_id.as_deref() {
+                        Some(id) => DeclineReason::from_durable_id(id).ok_or_else(|| {
+                            DatabaseError::Constraint(format!(
+                                "identificador de razón durable desconocido: {id}"
+                            ))
+                        })?,
+                        None => reason_from_response_code(&existing.response_code),
+                    };
                     return Ok(PurchaseOutcome::Declined {
                         authorization_id: Some(existing.id),
                         response_code: existing.response_code.clone(),
-                        reason: reason_from_response_code(&existing.response_code),
+                        reason,
                         idempotent_replay,
                     });
                 }
@@ -124,6 +133,7 @@ fn authorize_purchase_tx(
             card_id: None,
             account_id: None,
             response_code: DeclineReason::TerminalNotFound.response_code(),
+            decline_reason_id: DeclineReason::TerminalNotFound.durable_id(),
             now,
         };
         let id = insert_authorization_row(params)?;
@@ -150,6 +160,7 @@ fn authorize_purchase_tx(
             card_id: None,
             account_id: None,
             response_code: DeclineReason::MerchantMismatch.response_code(),
+            decline_reason_id: DeclineReason::MerchantMismatch.durable_id(),
             now,
         };
         let id = insert_authorization_row(params)?;
@@ -181,6 +192,7 @@ fn authorize_purchase_tx(
             card_id: None,
             account_id: None,
             response_code: DeclineReason::PanNotFound.response_code(),
+            decline_reason_id: DeclineReason::PanNotFound.durable_id(),
             now,
         };
         let id = insert_authorization_row(params)?;
@@ -228,6 +240,7 @@ fn authorize_purchase_tx(
                 card_id: Some(card.card_id),
                 account_id: Some(card.account_id),
                 response_code: reason.response_code(),
+                decline_reason_id: reason.durable_id(),
                 now,
             };
             Some(insert_authorization_row(params)?)
@@ -275,6 +288,7 @@ fn authorize_purchase_tx(
             card_id: Some(card.card_id),
             account_id: Some(card.account_id),
             response_code: reason.response_code(),
+            decline_reason_id: reason.durable_id(),
             now,
         };
         let id = insert_authorization_row(params)?;
@@ -291,6 +305,7 @@ fn authorize_purchase_tx(
         card_id: Some(card.card_id),
         account_id: Some(card.account_id),
         response_code: "00",
+        decline_reason_id: None,
         now,
     };
     let auth_id = insert_authorization_row(params)?;
@@ -334,7 +349,7 @@ fn find_existing(
 ) -> Result<Option<ExistingAuth>, DatabaseError> {
     let row = tx
         .query_row(
-            "SELECT id, content_fingerprint, fingerprint_version, response_code
+            "SELECT id, content_fingerprint, fingerprint_version, response_code, decline_reason_id
              FROM purchase_authorizations
              WHERE terminal_id_41 = ?1 AND mti = ?2 AND stan = ?3 AND transmission_dt = ?4",
             params![terminal_id_41, mti, stan, transmission_dt],
@@ -344,6 +359,7 @@ fn find_existing(
                     fingerprint: row.get(1)?,
                     fingerprint_version: row.get(2)?,
                     response_code: row.get(3)?,
+                    decline_reason_id: row.get(4)?,
                 })
             },
         )
@@ -473,6 +489,7 @@ struct InsertParams<'a> {
     card_id: Option<i64>,
     account_id: Option<i64>,
     response_code: &'a str,
+    decline_reason_id: Option<&'a str>,
     now: i64,
 }
 
@@ -484,8 +501,8 @@ fn insert_authorization_row(params: InsertParams) -> Result<i64, DatabaseError> 
             terminal_id_41, mti, stan, transmission_dt, processing_code,
             amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
             card_id, account_id, content_fingerprint, fingerprint_version,
-            response_code, created_at
-        ) VALUES (?1, '0200', ?2, ?3, ?4, ?5, 'COP', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            response_code, decline_reason_id, created_at
+        ) VALUES (?1, '0200', ?2, ?3, ?4, ?5, 'COP', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 params.terminal_id_41,
                 params.req.stan,
@@ -500,6 +517,7 @@ fn insert_authorization_row(params: InsertParams) -> Result<i64, DatabaseError> 
                 params.req.content_fingerprint.as_slice(),
                 params.req.fingerprint_version,
                 params.response_code,
+                params.decline_reason_id,
                 params.now,
             ],
         )

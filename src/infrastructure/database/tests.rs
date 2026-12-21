@@ -799,7 +799,7 @@ fn legacy_v1_without_checksum_is_backfilled_and_migrations_remain_idempotent() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
 }
 
 #[test]
@@ -860,7 +860,7 @@ fn apply_v1_only(conn: &mut rusqlite::Connection) {
 }
 
 #[test]
-fn new_db_applies_v1_and_v2() {
+fn new_db_applies_v1_v2_and_v3() {
     let db = temp_db();
     let conn = db.connection();
     let versions: Vec<i64> = {
@@ -870,7 +870,7 @@ fn new_db_applies_v1_and_v2() {
         let rows = stmt.query_map([], |row| row.get(0)).unwrap();
         rows.map(|r| r.unwrap()).collect()
     };
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
 
     let tables: Vec<String> = {
         let mut stmt = conn
@@ -883,7 +883,7 @@ fn new_db_applies_v1_and_v2() {
 }
 
 #[test]
-fn v1_db_migrates_to_v2_preserving_catalog_data() {
+fn v1_db_migrates_to_v3_preserving_catalog_data() {
     let mut conn = raw_conn_with_fk();
     apply_v1_only(&mut conn);
     conn.execute(
@@ -934,7 +934,7 @@ fn v1_db_migrates_to_v2_preserving_catalog_data() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(versions, 2);
+    assert_eq!(versions, 3);
 }
 
 fn temp_db_path(name: &str) -> std::path::PathBuf {
@@ -1959,24 +1959,197 @@ fn purchase_concurrency_only_one_approval_when_funds_are_limited() {
 }
 
 #[test]
-fn purchase_idempotent_replay_preserves_decline_reason_for_code_58() {
+fn replay_preserves_original_reason_for_shared_code_58() {
     let db = temp_db();
     seed_purchase_catalog(&db);
-    let mut req = base_purchase_request();
-    req.merchant_code_42 = "MERCHANT9999".to_string();
 
-    let first = authorize_purchase(&db, &req, 100).unwrap();
-    let replay = authorize_purchase(&db, &req, 200).unwrap();
-
+    let mut bad_terminal = base_purchase_request();
+    bad_terminal.terminal_id_41 = "TERM9999".to_string();
+    let first = authorize_purchase(&db, &bad_terminal, 100).unwrap();
+    let replay = authorize_purchase(&db, &bad_terminal, 200).unwrap();
     assert!(matches!(
         first,
         PurchaseOutcome::Declined {
             authorization_id: Some(1),
             ref response_code,
+            reason: DeclineReason::TerminalNotFound,
+            idempotent_replay: false,
+        } if response_code == "58"
+    ));
+    assert!(matches!(
+        replay,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(1),
+            ref response_code,
+            reason: DeclineReason::TerminalNotFound,
+            idempotent_replay: true,
+        } if response_code == "58"
+    ));
+
+    let mut bad_merchant = base_purchase_request();
+    bad_merchant.stan = "000002".to_string();
+    bad_merchant.merchant_code_42 = "MERCHANT9999".to_string();
+    let first = authorize_purchase(&db, &bad_merchant, 100).unwrap();
+    let replay = authorize_purchase(&db, &bad_merchant, 200).unwrap();
+    assert!(matches!(
+        first,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(2),
+            ref response_code,
             reason: DeclineReason::MerchantMismatch,
             idempotent_replay: false,
         } if response_code == "58"
     ));
+    assert!(matches!(
+        replay,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(2),
+            ref response_code,
+            reason: DeclineReason::MerchantMismatch,
+            idempotent_replay: true,
+        } if response_code == "58"
+    ));
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 2);
+}
+
+#[test]
+fn replay_preserves_original_reason_for_shared_code_57() {
+    let db = temp_db();
+    seed_purchase_catalog(&db);
+
+    let mut mismatch = base_purchase_request();
+    mismatch.processing_code = "002000".to_string();
+    let first = authorize_purchase(&db, &mismatch, 100).unwrap();
+    let replay = authorize_purchase(&db, &mismatch, 200).unwrap();
+    assert!(matches!(
+        first,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(1),
+            ref response_code,
+            reason: DeclineReason::AccountTypeMismatch,
+            idempotent_replay: false,
+        } if response_code == "57"
+    ));
+    assert!(matches!(
+        replay,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(1),
+            ref response_code,
+            reason: DeclineReason::AccountTypeMismatch,
+            idempotent_replay: true,
+        } if response_code == "57"
+    ));
+
+    let mut blocked = base_purchase_request();
+    blocked.stan = "000003".to_string();
+    {
+        let conn = db.connection();
+        conn.execute("UPDATE accounts SET status = 'BLOCKED' WHERE id = 1", [])
+            .unwrap();
+    }
+    let first = authorize_purchase(&db, &blocked, 100).unwrap();
+    let replay = authorize_purchase(&db, &blocked, 200).unwrap();
+    assert!(matches!(
+        first,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(2),
+            ref response_code,
+            reason: DeclineReason::CardOrAccountBlocked,
+            idempotent_replay: false,
+        } if response_code == "57"
+    ));
+    assert!(matches!(
+        replay,
+        PurchaseOutcome::Declined {
+            authorization_id: Some(2),
+            ref response_code,
+            reason: DeclineReason::CardOrAccountBlocked,
+            idempotent_replay: true,
+        } if response_code == "57"
+    ));
+    assert_eq!(count_rows(&db, "purchase_authorizations"), 2);
+}
+
+fn prepare_pre_v3_authorization(path: &std::path::Path, decline_reason_id: Option<&str>) {
+    let mut conn = rusqlite::Connection::open(path).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    apply_v1_only(&mut conn);
+    conn.execute_batch(include_str!("migrations/0002_authorizations.sql"))
+        .unwrap();
+    let v2_checksum = format!(
+        "{:08x}",
+        super::migrations::sql_checksum(include_str!("migrations/0002_authorizations.sql"))
+    );
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name, sql_checksum) VALUES (2, 'autorizaciones de compra y reservas', ?1)",
+        params![v2_checksum],
+    )
+    .unwrap();
+
+    if decline_reason_id.is_some() {
+        // Base marcada como v3 pero con la columna creada sin el CHECK de la
+        // migración real: simula un valor no nulo que `from_durable_id` no conoce.
+        conn.execute_batch(
+            "ALTER TABLE purchase_authorizations ADD COLUMN decline_reason_id TEXT;",
+        )
+        .unwrap();
+        let v3_checksum = format!(
+            "{:08x}",
+            super::migrations::sql_checksum(include_str!(
+                "migrations/0003_purchase_decline_reasons.sql"
+            ))
+        );
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, sql_checksum) VALUES (3, 'razones tipadas de declinación de compra', ?1)",
+            params![v3_checksum],
+        )
+        .unwrap();
+    }
+
+    if let Some(id) = decline_reason_id {
+        conn.execute(
+            "INSERT INTO purchase_authorizations (
+                id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+                amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+                card_id, account_id, content_fingerprint, fingerprint_version,
+                response_code, decline_reason_id, created_at
+            ) VALUES (1, 'TERM0001', '0200', '000001', '0101120000', '000000',
+                10000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '58', ?2, 100)",
+            params![vec![7u8; 32], id],
+        )
+        .unwrap();
+    } else {
+        conn.execute(
+            "INSERT INTO purchase_authorizations (
+                id, terminal_id_41, mti, stan, transmission_dt, processing_code,
+                amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+                card_id, account_id, content_fingerprint, fingerprint_version,
+                response_code, created_at
+            ) VALUES (1, 'TERM0001', '0200', '000001', '0101120000', '000000',
+                10000, 'COP', 'MERCHANT0001', NULL, NULL, NULL, NULL, ?1, 1, '58', 100)",
+            params![vec![7u8; 32]],
+        )
+        .unwrap();
+    }
+}
+
+fn cleanup_temp_db(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(candidate));
+    }
+}
+
+#[test]
+fn replay_uses_legacy_p39_fallback_when_decline_reason_id_is_null() {
+    let path = temp_db_path("legacy-null-reason");
+    prepare_pre_v3_authorization(&path, None);
+
+    let db = Database::open(&path).unwrap(); // aplica v3 sin inventar razón para la fila legacy
+    seed::seed_synthetic(&db).unwrap();
+    let replay = authorize_purchase(&db, &base_purchase_request(), 200).unwrap();
+
     assert!(matches!(
         replay,
         PurchaseOutcome::Declined {
@@ -1986,7 +2159,29 @@ fn purchase_idempotent_replay_preserves_decline_reason_for_code_58() {
             idempotent_replay: true,
         } if response_code == "58"
     ));
-    assert_eq!(count_rows(&db, "purchase_authorizations"), 1);
+
+    drop(db);
+    cleanup_temp_db(&path);
+}
+
+#[test]
+fn replay_rejects_unknown_decline_reason_id_without_p39_fallback() {
+    let path = temp_db_path("unknown-decline-reason");
+    prepare_pre_v3_authorization(&path, Some("razon_desconocida"));
+
+    let db = Database::open(&path).unwrap();
+    seed::seed_synthetic(&db).unwrap();
+    let error = authorize_purchase(&db, &base_purchase_request(), 200).unwrap_err();
+
+    assert!(matches!(
+        error,
+        DatabaseError::Constraint(ref detail)
+            if detail.contains("identificador de razón durable desconocido")
+                && detail.contains("razon_desconocida")
+    ));
+
+    drop(db);
+    cleanup_temp_db(&path);
 }
 
 #[test]
