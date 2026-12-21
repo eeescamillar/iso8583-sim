@@ -211,27 +211,45 @@ fn rejected_authentication_does_not_consume_replay_identities() {
 
 #[test]
 fn full_terminal_replay_partition_rejects_without_evicting_live_entries() {
-    let (server, addr) = start(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(
+        listener,
+        ServerConfig {
+            workers: 1,
+            replay: ReplayLimits {
+                max_entries_per_terminal: 3,
+                max_entries: 6,
+                max_terminals: 2,
+                ..ReplayLimits::default()
+            },
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
     let mut stream = connect(addr);
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
 
-    for stan in 0..10_000 {
-        let request = purchase("000000010000", &format!("{stan:06}"));
-        let response = exchange(&mut stream, &request);
-        assert_eq!(response.field(39), Some("00"), "STAN = {stan:06}");
+    let approved: Vec<_> = ["000001", "000002", "000003"]
+        .iter()
+        .map(|stan| purchase("000000010000", stan))
+        .collect();
+    let mut approvals = Vec::new();
+    for request in &approved {
+        let response = exchange(&mut stream, request);
+        assert_eq!(response.field(39), Some("00"));
+        assert!(verify_with(TestKey::synthetic(), &response));
+        approvals.push(response);
     }
 
-    let full = exchange(&mut stream, &purchase("000000010000", "010000"));
+    let full = exchange(&mut stream, &purchase("000000010000", "000004"));
     assert_eq!(full.field(39), Some("30"));
     assert!(verify_with(TestKey::synthetic(), &full));
 
     // Una entrada viva sigue siendo duplicado incluso después de alcanzar el
     // límite: el registro no desaloja operaciones para admitir la nueva.
-    let first = exchange(&mut stream, &purchase("000000010000", "000000"));
-    assert_eq!(first.field(39), Some("00"));
-    assert!(verify_with(TestKey::synthetic(), &first));
+    let replay = exchange(&mut stream, &approved[0]);
+    assert_eq!(replay, approvals[0]);
+    assert!(verify_with(TestKey::synthetic(), &replay));
 
     drop(stream);
     server.shutdown().unwrap();
