@@ -1,4 +1,5 @@
 //! Flujo de autorización de compras: replay y ledger.
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::AuthorizationError;
@@ -18,8 +19,38 @@ pub(crate) enum DbDecisionError {
     Ledger,
     InvalidClock,
     InvalidRequest,
+    #[expect(dead_code)]
     UnmappedOutcome(String),
 }
+
+pub(crate) enum Step {
+    Done(Message),
+    Wait,
+    NeedsDb(Box<Job>),
+}
+
+pub(crate) struct Job {
+    request: Message,
+    keys: mac_keys::MacKeys,
+    ledger: Arc<dyn PurchaseLedger>,
+    now: Now,
+}
+
+impl Job {
+    /// Se llama SIN el lock del estado.
+    pub(crate) fn run(&self) -> Result<ResponseCode, DbDecisionError> {
+        decide_purchase_with_ledger(&self.request, self.ledger.as_ref(), self.now)
+    }
+
+    pub(super) fn finish(
+        &self,
+        replay: &mut ReplayGuard,
+        decision: Result<ResponseCode, DbDecisionError>,
+    ) -> Result<Message, AuthorizationError> {
+        finish(&self.request, self.keys, replay, decision)
+    }
+}
+
 pub(crate) fn unix_now_seconds() -> Result<i64, DbDecisionError> {
     let duration = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| {
         tracing::warn!("reloj del sistema inválido al autorizar compra");
@@ -92,103 +123,114 @@ fn map_purchase_outcome(outcome: PurchaseOutcome) -> Result<ResponseCode, DbDeci
         PurchaseOutcome::Conflict { .. } => Ok(ResponseCode::FormatError),
     }
 }
+pub(super) fn reject_unauthenticated(
+    request: &Message,
+    key_store: &KeyStore,
+) -> Result<Option<Message>, AuthorizationError> {
+    match validation::authenticate(request, key_store, MacKeyManagementPolicy::Optional) {
+        Ok(_) => Ok(None),
+        Err(r) => Ok(Some(response_with_code(request, rejection_code(&r))?)),
+    }
+}
+
+pub(super) fn claim_step(
+    request: &Message,
+    key_store: &KeyStore,
+    replay: &mut ReplayGuard,
+    now: Now,
+    ledger: Option<&Arc<dyn PurchaseLedger>>,
+) -> Result<Step, AuthorizationError> {
+    let keys = mac_keys::keys_for_request(key_store, request);
+    let Some(decision) = replay.claim(request, now.instant) else {
+        return Err(AuthorizationError::ReplayState);
+    };
+    match decision {
+        ReplayDecision::New => match ledger {
+            Some(ledger) => Ok(Step::NeedsDb(Box::new(Job {
+                request: request.clone(),
+                keys,
+                ledger: Arc::clone(ledger),
+                now,
+            }))),
+            None => {
+                let code = match validation::decide_purchase(request) {
+                    Ok(()) => ResponseCode::Approved,
+                    Err(r) => rejection_code(&r),
+                };
+                finish(request, keys, replay, Ok(code)).map(Step::Done)
+            }
+        },
+        ReplayDecision::Duplicate(cached) => {
+            Ok(Step::Done(sign_business_response(&cached, keys.response)?))
+        }
+        ReplayDecision::Pending => Ok(Step::Wait),
+        ReplayDecision::Conflict | ReplayDecision::Full => {
+            let response = response_with_code(request, ResponseCode::FormatError)?;
+            Ok(Step::Done(sign_business_response(
+                &response,
+                keys.response,
+            )?))
+        }
+    }
+}
+
+fn finish(
+    request: &Message,
+    keys: mac_keys::MacKeys,
+    replay: &mut ReplayGuard,
+    decision: Result<ResponseCode, DbDecisionError>,
+) -> Result<Message, AuthorizationError> {
+    let code = match decision {
+        Ok(code) => code,
+        Err(DbDecisionError::InvalidRequest) => ResponseCode::FormatError,
+        Err(error) => {
+            tracing::warn!(?error, "compra DB sin decisión");
+            replay.release(request);
+            let response = response_with_code(request, ResponseCode::SystemMalfunction)?;
+            return Ok(sign_business_response(&response, keys.response)?);
+        }
+    };
+    let response = match response_with_code(request, code) {
+        Ok(response) => response,
+        Err(error) => {
+            replay.release(request);
+            return Err(error.into());
+        }
+    };
+    let signed = match sign_business_response(&response, keys.response) {
+        Ok(signed) => signed,
+        Err(error) => {
+            replay.release(request);
+            return Err(error.into());
+        }
+    };
+    if !replay.complete(request, response) {
+        replay.release(request);
+        return Err(AuthorizationError::ReplayState);
+    }
+    Ok(signed)
+}
+
 pub(crate) fn authorize_purchase_with_replay(
     request: &Message,
     key_store: &KeyStore,
     replay: &mut ReplayGuard,
     now: Now,
-    ledger: Option<&dyn PurchaseLedger>,
+    ledger: Option<&Arc<dyn PurchaseLedger>>,
 ) -> Result<Message, AuthorizationError> {
-    // La compra exige MAC; authenticate también exige P-41, P-11 y P-7.
-    if let Err(rejection) =
-        validation::authenticate(request, key_store, MacKeyManagementPolicy::Optional)
-    {
-        // Un fallo de autenticación no reclama ni registra nada, y su respuesta
-        // sale sin MAC.
-        return Ok(response_with_code(request, rejection_code(&rejection))?);
+    if let Some(rejection) = reject_unauthenticated(request, key_store)? {
+        return Ok(rejection);
     }
-
-    let keys = mac_keys::keys_for_request(key_store, request);
-
-    // El reclamo ocurre después de verificar el MAC y antes de la decisión de
-    // negocio. Si falta la identidad, authenticate ya lo habría rechazado: sin
-    // clave no se puede deduplicar ni continuar, así que se falla cerrado.
-    let Some(decision) = replay.claim(request, now.instant) else {
-        return Err(AuthorizationError::ReplayState);
-    };
-
-    match decision {
-        ReplayDecision::New => {
-            let code = if let Some(ledger) = ledger {
-                match decide_purchase_with_ledger(request, ledger, now) {
-                    Ok(code) => code,
-                    Err(DbDecisionError::InvalidRequest) => {
-                        // No se puede construir la solicitud del registro (ej. P-35 sin PAN).
-                        ResponseCode::FormatError
-                    }
-                    Err(DbDecisionError::Ledger) => {
-                        // Fallo del registro: no cachear/completar el reclamo.
-                        replay.release(request);
-                        let response =
-                            response_with_code(request, ResponseCode::SystemMalfunction)?;
-                        return Ok(sign_business_response(&response, keys.response)?);
-                    }
-                    Err(DbDecisionError::InvalidClock) => {
-                        replay.release(request);
-                        let response =
-                            response_with_code(request, ResponseCode::SystemMalfunction)?;
-                        return Ok(sign_business_response(&response, keys.response)?);
-                    }
-                    Err(DbDecisionError::UnmappedOutcome(code)) => {
-                        // No asumir mapeo: fallar cerrado, no cachear/completar el reclamo.
-                        tracing::warn!(response_code = %code, "resultado de compra DB con código no mapeado");
-                        replay.release(request);
-                        let response =
-                            response_with_code(request, ResponseCode::SystemMalfunction)?;
-                        return Ok(sign_business_response(&response, keys.response)?);
-                    }
-                }
-            } else {
-                match validation::decide_purchase(request) {
-                    Ok(()) => ResponseCode::Approved,
-                    Err(rejection) => rejection_code(&rejection),
-                }
-            };
-
-            // Se conserva la respuesta de negocio sin MAC para poder re-firmarla
-            // si la generación inbound rota más adelante.
-            let response = match response_with_code(request, code) {
-                Ok(response) => response,
-                Err(error) => {
-                    replay.release(request);
-                    return Err(error.into());
-                }
-            };
-            let signed = match sign_business_response(&response, keys.response) {
-                Ok(signed) => signed,
-                Err(error) => {
-                    // La firma falla antes de completar: se libera el reclamo.
-                    replay.release(request);
-                    return Err(error.into());
-                }
-            };
-
-            if !replay.complete(request, response) {
-                replay.release(request);
-                return Err(AuthorizationError::ReplayState);
-            }
-            Ok(signed)
-        }
-        ReplayDecision::Duplicate(cached) => {
-            // La respuesta cacheada no lleva MAC: se firma con la inbound
-            // vigente, no con la del momento original.
-            Ok(sign_business_response(&cached, keys.response)?)
-        }
-        ReplayDecision::Conflict | ReplayDecision::Pending | ReplayDecision::Full => {
-            // La petición sí autenticó; el rechazo se firma con la inbound
-            // vigente.
+    match claim_step(request, key_store, replay, now, ledger)? {
+        Step::Done(response) => Ok(response),
+        Step::Wait => {
+            let keys = mac_keys::keys_for_request(key_store, request);
             let response = response_with_code(request, ResponseCode::FormatError)?;
             Ok(sign_business_response(&response, keys.response)?)
+        }
+        Step::NeedsDb(job) => {
+            let decision = job.run();
+            job.finish(replay, decision)
         }
     }
 }

@@ -11,7 +11,9 @@ use super::replay::{ReplayGuard, ReplayLimits};
 use crate::switch::administrative::key_management::KeyStore;
 use crate::switch::validation::MacKeyManagementPolicy;
 
-use purchase::{DbDecisionError, unix_now_seconds};
+use purchase::unix_now_seconds;
+
+pub(crate) use purchase::{DbDecisionError, Job, Step};
 
 /// Fallo al autorizar con estado compartido.
 ///
@@ -219,7 +221,7 @@ impl Authorizer {
         request: &Message,
         now: Now,
     ) -> Result<Message, AuthorizationError> {
-        let ledger = self.ledger.as_deref();
+        let ledger = self.ledger.as_ref();
         authorize_with_replay_and_policy(
             request,
             &mut self.key_store,
@@ -246,6 +248,53 @@ impl Authorizer {
     #[cfg(all(test, feature = "database"))]
     pub(crate) fn key_store_mut_for_test(&mut self) -> &mut KeyStore {
         &mut self.key_store
+    }
+
+    /// Fase 1 bajo lock: verifica MAC una vez y reclama en replay.
+    ///
+    /// Devuelve `Step::Done` cuando la respuesta ya está lista (duplicado,
+    /// conflicto, lleno o legacy sin ledger), `Step::Wait` cuando la compra
+    /// está en vuelo (duplicado en vuelo: el servidor espera con Condvar), o
+    /// `Step::NeedsDb` cuando hay que ejecutar la transacción SQLite fuera del
+    /// lock.
+    #[expect(dead_code)]
+    pub(crate) fn begin(
+        &mut self,
+        request: &Message,
+        now: Instant,
+    ) -> Result<Step, AuthorizationError> {
+        if let Some(rejection) = purchase::reject_unauthenticated(request, &self.key_store)? {
+            return Ok(Step::Done(rejection));
+        }
+        self.claim_step(request, now)
+    }
+
+    /// Fase 1 bajo lock (sin re-verificar MAC): re-ejecuta el reclamo para
+    /// un duplicado que despertó tras `complete`/`release`.
+    #[expect(dead_code)]
+    pub(crate) fn claim_step(
+        &mut self,
+        request: &Message,
+        now: Instant,
+    ) -> Result<Step, AuthorizationError> {
+        purchase::claim_step(
+            request,
+            &self.key_store,
+            &mut self.replay,
+            Now::for_instant(now),
+            self.ledger.as_ref(),
+        )
+    }
+
+    /// Fase 2 bajo lock: aplica la decisión de la DB, firma y completa o
+    /// libera el claim.
+    #[expect(dead_code)]
+    pub(crate) fn finish(
+        &mut self,
+        job: &Job,
+        decision: Result<ResponseCode, DbDecisionError>,
+    ) -> Result<Message, AuthorizationError> {
+        job.finish(&mut self.replay, decision)
     }
 }
 
@@ -315,7 +364,7 @@ pub(crate) fn authorize_with_replay_and_policy(
     replay: &mut ReplayGuard,
     now: Now,
     key_mac_policy: MacKeyManagementPolicy,
-    ledger: Option<&dyn PurchaseLedger>,
+    ledger: Option<&Arc<dyn PurchaseLedger>>,
 ) -> Result<Message, AuthorizationError> {
     authorize_store_with_replay_and_policy(request, key_store, replay, now, key_mac_policy, ledger)
 }
@@ -326,7 +375,7 @@ fn authorize_store_with_replay_and_policy(
     replay: &mut ReplayGuard,
     now: Now,
     key_mac_policy: MacKeyManagementPolicy,
-    ledger: Option<&dyn PurchaseLedger>,
+    ledger: Option<&Arc<dyn PurchaseLedger>>,
 ) -> Result<Message, AuthorizationError> {
     authorize_with_replay_policy_and_ledger(request, key_store, replay, now, key_mac_policy, ledger)
 }
@@ -337,7 +386,7 @@ fn authorize_with_replay_policy_and_ledger(
     replay: &mut ReplayGuard,
     now: Now,
     key_mac_policy: MacKeyManagementPolicy,
-    ledger: Option<&dyn PurchaseLedger>,
+    ledger: Option<&Arc<dyn PurchaseLedger>>,
 ) -> Result<Message, AuthorizationError> {
     if request.mti() == "0200" {
         return purchase::authorize_purchase_with_replay(request, key_store, replay, now, ledger);
