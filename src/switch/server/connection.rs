@@ -10,9 +10,10 @@ use crate::framing::{read_frame, write_frame};
 use tracing::{debug, info, warn};
 
 use super::super::authorization::AuthorizationError;
+use super::super::authorization::Step;
 use super::super::error_response;
 use super::config::ServerConfig;
-use super::state::{Shared, SwitchState};
+use super::state::{PanicGuard, Shared, SharedState, SwitchState};
 
 /// Fallo al procesar un mensaje ya decodificado.
 ///
@@ -50,6 +51,46 @@ pub(super) fn process(
     }
 
     Ok(response)
+}
+
+/// Decide la respuesta de un mensaje en dos fases.
+///
+/// Fase 1 bajo lock: verificar MAC una vez y reclamar en replay. Si el
+/// resultado es `NeedsDb`, se suelta el lock y se ejecuta la transacción
+/// SQLite fuera del mutex global. Fase 2 bajo lock: aplicar la decisión,
+/// firmar, completar o liberar el claim. Un duplicado en vuelo espera en
+/// `Condvar` hasta que la primera compra complete o libere.
+fn decide(
+    msg: &Message,
+    shared: &SharedState,
+    now: Instant,
+) -> io::Result<Result<Message, ProcessError>> {
+    let mut guard = shared.lock()?;
+    if msg.mti() != "0200" {
+        return Ok(process(msg, &mut guard, now));
+    }
+
+    let mut step = guard.begin(msg, now);
+    let job = loop {
+        match step {
+            Err(error) => return Ok(Err(error.into())),
+            Ok(Step::Done(response)) => return Ok(Ok(response)),
+            Ok(Step::NeedsDb(job)) => break job,
+            Ok(Step::Wait) => {
+                guard = shared.wait(guard)?;
+                step = guard.claim_step(msg, Instant::now());
+            }
+        }
+    };
+    drop(guard);
+
+    // Si el hilo paniquea mientras la DB está fuera del lock, activar
+    // fail_closed y despertar a quien esperaba.
+    let _panic_guard = PanicGuard::new(shared);
+    let decision = job.run();
+    let response = shared.lock()?.finish(&job, decision);
+    shared.changed.notify_all();
+    Ok(response.map_err(ProcessError::from))
 }
 
 /// Aplica los timeouts de la configuración a una conexión aceptada.
@@ -94,15 +135,7 @@ fn handle_connection<S: Read + Write>(
         let msg = Message::decode(&frame)?;
         info!(peer = ?peer_addr, message = %msg, "mensaje decodificado");
 
-        let decision = {
-            // Un único bloqueo cubre autenticación, reclamo, decisión, firma y
-            // persistencia. Así un duplicado concurrente no puede colarse entre
-            // la comprobación y el registro. Si el mutex se envenenó, `lock`
-            // falla cerrado y detiene el servidor en vez de continuar. El guard
-            // se suelta al terminar este bloque, antes de escribir al socket.
-            let mut guard = shared.lock()?;
-            process(&msg, &mut guard, Instant::now())
-        };
+        let decision = decide(&msg, shared, Instant::now())?;
         let response = match decision {
             Ok(response) => response,
             Err(error) => {
@@ -147,8 +180,8 @@ mod tests {
     use std::io::Cursor;
     use std::net::{SocketAddr, TcpListener};
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     fn signed_purchase() -> Message {

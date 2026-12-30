@@ -8,15 +8,15 @@ use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
 use std::time::Instant;
 
 use super::super::administrative::key_management::KeyStore;
-use super::super::authorization::{AuthorizationError, Authorizer};
+use super::super::authorization::{AuthorizationError, Authorizer, DbDecisionError, Job, Step};
 #[cfg(test)]
 use super::super::validation::MacKeyManagementPolicy;
 use super::super::{persistence, validation};
 use super::config::ServerConfig;
-use crate::Message;
 use crate::domain::PurchaseLedger;
 #[cfg(feature = "database")]
 use crate::infrastructure::database::Database;
+use crate::{Message, ResponseCode};
 use tracing::error;
 
 /// Estado compartido por todos los workers: un único [`Authorizer`], que posee
@@ -160,6 +160,33 @@ impl SwitchState {
         }
         Ok(())
     }
+
+    /// Fase 1 bajo lock: verifica MAC una vez y reclama en replay.
+    pub(super) fn begin(
+        &mut self,
+        request: &Message,
+        now: Instant,
+    ) -> Result<Step, AuthorizationError> {
+        self.authorizer.begin(request, now)
+    }
+
+    /// Fase 1 bajo lock (sin re-verificar MAC): re-ejecuta el reclamo.
+    pub(super) fn claim_step(
+        &mut self,
+        request: &Message,
+        now: Instant,
+    ) -> Result<Step, AuthorizationError> {
+        self.authorizer.claim_step(request, now)
+    }
+
+    /// Fase 2 bajo lock: aplica la decisión de la DB, firma y completa o libera.
+    pub(super) fn finish(
+        &mut self,
+        job: &Job,
+        decision: Result<ResponseCode, DbDecisionError>,
+    ) -> Result<Message, AuthorizationError> {
+        self.authorizer.finish(job, decision)
+    }
 }
 
 /// Estado compartido y mecanismo de parada de emergencia.
@@ -170,7 +197,6 @@ impl SwitchState {
 /// continuaría operando sobre una transición que pudo quedar a medias.
 pub(super) struct SharedState {
     pub(super) state: Mutex<SwitchState>,
-    #[expect(dead_code)]
     pub(super) changed: Condvar,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) wake_addr: SocketAddr,
@@ -209,7 +235,6 @@ impl SharedState {
 
     /// Espera a que se notifique un cambio y vuelve a tomar el lock, revisando
     /// que el switch no esté en `fail-closed` al despertar.
-    #[expect(dead_code)]
     pub(super) fn wait<'a>(
         &self,
         guard: MutexGuard<'a, SwitchState>,
@@ -225,6 +250,28 @@ impl SharedState {
         // El `accept` está bloqueado: una conexión local lo despierta. El bucle
         // ve la bandera y sale antes de enviarla a ningún worker.
         let _ = TcpStream::connect(self.wake_addr);
+    }
+}
+
+/// Armado mientras hay una compra fuera del lock. Si el hilo paniquea,
+/// activa `fail_closed` y despierta a quien esperaba.
+pub(super) struct PanicGuard<'a> {
+    shared: &'a SharedState,
+}
+
+impl<'a> PanicGuard<'a> {
+    pub(super) fn new(shared: &'a SharedState) -> Self {
+        Self { shared }
+    }
+}
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.shared.fail_closed("pánico durante una compra");
+            drop(self.shared.state.lock());
+            self.shared.changed.notify_all();
+        }
     }
 }
 
