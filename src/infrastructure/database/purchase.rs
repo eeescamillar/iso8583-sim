@@ -256,13 +256,15 @@ fn authorize_purchase_tx(
     expire_reservations(tx, card.account_id, now)?;
 
     // 8) Debitar disponible de forma condicional y registrar aprobación + reserva.
-    let updated = tx
-        .execute(
+    let mut debit_stmt = tx
+        .prepare_cached(
             "UPDATE accounts
              SET available_cents = available_cents - ?1
              WHERE id = ?2 AND status = 'ACTIVE' AND currency = 'COP' AND available_cents >= ?1",
-            params![req.amount_cents, card.account_id],
         )
+        .map_err(DatabaseError::from_sqlite)?;
+    let updated = debit_stmt
+        .execute(params![req.amount_cents, card.account_id])
         .map_err(DatabaseError::from_sqlite)?;
 
     if updated == 0 {
@@ -309,12 +311,21 @@ fn authorize_purchase_tx(
     let expires_at = now
         .checked_add(RESERVATION_TTL_SECS)
         .ok_or_else(|| DatabaseError::Constraint("reservation expires_at overflow".to_string()))?;
-    tx.execute(
-        "INSERT INTO reservations (authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
-         VALUES (?1, ?2, ?3, 'RESERVED', ?4, ?5, NULL)",
-        params![auth_id, card.account_id, req.amount_cents, now, expires_at],
-    )
-    .map_err(DatabaseError::from_sqlite)?;
+    let mut reserve_stmt = tx
+        .prepare_cached(
+            "INSERT INTO reservations (authorization_id, account_id, amount_cents, status, created_at, expires_at, resolved_at)
+             VALUES (?1, ?2, ?3, 'RESERVED', ?4, ?5, NULL)",
+        )
+        .map_err(DatabaseError::from_sqlite)?;
+    reserve_stmt
+        .execute(params![
+            auth_id,
+            card.account_id,
+            req.amount_cents,
+            now,
+            expires_at
+        ])
+        .map_err(DatabaseError::from_sqlite)?;
 
     Ok(PurchaseOutcome::Approved {
         authorization_id: auth_id,
@@ -330,22 +341,23 @@ fn find_existing(
     stan: &str,
     transmission_dt: &str,
 ) -> Result<Option<ExistingAuth>, DatabaseError> {
-    let row = tx
-        .query_row(
+    let mut stmt = tx
+        .prepare_cached(
             "SELECT id, content_fingerprint, fingerprint_version, response_code, decline_reason_id
              FROM purchase_authorizations
              WHERE terminal_id_41 = ?1 AND mti = ?2 AND stan = ?3 AND transmission_dt = ?4",
-            params![terminal_id_41, mti, stan, transmission_dt],
-            |row| {
-                Ok(ExistingAuth {
-                    id: row.get(0)?,
-                    fingerprint: row.get(1)?,
-                    fingerprint_version: row.get(2)?,
-                    response_code: row.get(3)?,
-                    decline_reason_id: row.get(4)?,
-                })
-            },
         )
+        .map_err(DatabaseError::from_sqlite)?;
+    let row = stmt
+        .query_row(params![terminal_id_41, mti, stan, transmission_dt], |row| {
+            Ok(ExistingAuth {
+                id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                fingerprint_version: row.get(2)?,
+                response_code: row.get(3)?,
+                decline_reason_id: row.get(4)?,
+            })
+        })
         .optional()
         .map_err(DatabaseError::from_sqlite)?;
     Ok(row)
@@ -355,42 +367,44 @@ fn find_terminal(
     tx: &Connection,
     terminal_id_41: &str,
 ) -> Result<Option<ResolvedTerminal>, DatabaseError> {
-    let row = tx
-        .query_row(
+    let mut stmt = tx
+        .prepare_cached(
             "SELECT t.id, t.merchant_id, m.merchant_code_42
              FROM terminals t
              JOIN merchants m ON m.id = t.merchant_id
              WHERE t.terminal_id_41 = ?1",
-            params![terminal_id_41],
-            |row| {
-                Ok(ResolvedTerminal {
-                    terminal_id: row.get(0)?,
-                    merchant_id: row.get(1)?,
-                    merchant_code_42: row.get(2)?,
-                })
-            },
         )
+        .map_err(DatabaseError::from_sqlite)?;
+    let row = stmt
+        .query_row(params![terminal_id_41], |row| {
+            Ok(ResolvedTerminal {
+                terminal_id: row.get(0)?,
+                merchant_id: row.get(1)?,
+                merchant_code_42: row.get(2)?,
+            })
+        })
         .optional()
         .map_err(DatabaseError::from_sqlite)?;
     Ok(row)
 }
 
 fn find_card_by_pan(tx: &Connection, pan: &str) -> Result<Option<ResolvedCard>, DatabaseError> {
-    let row = tx
-        .query_row(
+    let mut stmt = tx
+        .prepare_cached(
             "SELECT id, account_id, status, expiry_year, expiry_month
              FROM cards WHERE pan = ?1",
-            params![pan],
-            |row| {
-                Ok(ResolvedCard {
-                    card_id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    status: row.get(2)?,
-                    expiry_year: row.get(3)?,
-                    expiry_month: row.get(4)?,
-                })
-            },
         )
+        .map_err(DatabaseError::from_sqlite)?;
+    let row = stmt
+        .query_row(params![pan], |row| {
+            Ok(ResolvedCard {
+                card_id: row.get(0)?,
+                account_id: row.get(1)?,
+                status: row.get(2)?,
+                expiry_year: row.get(3)?,
+                expiry_month: row.get(4)?,
+            })
+        })
         .optional()
         .map_err(DatabaseError::from_sqlite)?;
     Ok(row)
@@ -400,19 +414,20 @@ fn find_account(
     tx: &Connection,
     account_id: i64,
 ) -> Result<Option<ResolvedAccount>, DatabaseError> {
-    let row = tx
-        .query_row(
+    let mut stmt = tx
+        .prepare_cached(
             "SELECT account_type, currency, status
              FROM accounts WHERE id = ?1",
-            params![account_id],
-            |row| {
-                Ok(ResolvedAccount {
-                    account_type: row.get(0)?,
-                    currency: row.get(1)?,
-                    status: row.get(2)?,
-                })
-            },
         )
+        .map_err(DatabaseError::from_sqlite)?;
+    let row = stmt
+        .query_row(params![account_id], |row| {
+            Ok(ResolvedAccount {
+                account_type: row.get(0)?,
+                currency: row.get(1)?,
+                status: row.get(2)?,
+            })
+        })
         .optional()
         .map_err(DatabaseError::from_sqlite)?;
     Ok(row)
@@ -421,13 +436,13 @@ fn find_account(
 fn expire_reservations(tx: &Connection, account_id: i64, now: i64) -> Result<(), DatabaseError> {
     // Seleccionar reservas vencidas RESERVADAS para esta cuenta y liberarlas.
     // Hacemos en dos pasos dentro de la misma tx IMMEDIATE.
-    let mut stmt = tx
-        .prepare(
+    let mut select_stmt = tx
+        .prepare_cached(
             "SELECT id, amount_cents FROM reservations
              WHERE account_id = ?1 AND status = 'RESERVED' AND expires_at <= ?2",
         )
         .map_err(DatabaseError::from_sqlite)?;
-    let rows = stmt
+    let rows = select_stmt
         .query_map(params![account_id, now], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })
@@ -436,24 +451,28 @@ fn expire_reservations(tx: &Connection, account_id: i64, now: i64) -> Result<(),
     for row in rows {
         to_expire.push(row.map_err(DatabaseError::from_sqlite)?);
     }
-    drop(stmt);
+    drop(select_stmt);
+
+    let mut update_stmt = tx
+        .prepare_cached(
+            "UPDATE reservations
+             SET status = 'EXPIRED', resolved_at = ?1
+             WHERE id = ?2 AND status = 'RESERVED'",
+        )
+        .map_err(DatabaseError::from_sqlite)?;
+    let mut release_stmt = tx
+        .prepare_cached("UPDATE accounts SET available_cents = available_cents + ?1 WHERE id = ?2")
+        .map_err(DatabaseError::from_sqlite)?;
 
     for (reservation_id, amount_cents) in to_expire {
-        let changed = tx
-            .execute(
-                "UPDATE reservations
-                 SET status = 'EXPIRED', resolved_at = ?1
-                 WHERE id = ?2 AND status = 'RESERVED'",
-                params![now, reservation_id],
-            )
+        let changed = update_stmt
+            .execute(params![now, reservation_id])
             .map_err(DatabaseError::from_sqlite)?;
         if changed == 1 {
             // devolver disponible exactamente una vez (solo si realmente pasó a EXPIRED)
-            tx.execute(
-                "UPDATE accounts SET available_cents = available_cents + ?1 WHERE id = ?2",
-                params![amount_cents, account_id],
-            )
-            .map_err(DatabaseError::from_sqlite)?;
+            release_stmt
+                .execute(params![amount_cents, account_id])
+                .map_err(DatabaseError::from_sqlite)?;
         }
     }
     Ok(())
@@ -477,33 +496,34 @@ struct InsertParams<'a> {
 }
 
 fn insert_authorization_row(params: InsertParams) -> Result<i64, DatabaseError> {
-    params
+    let mut stmt = params
         .tx
-        .execute(
+        .prepare_cached(
             "INSERT INTO purchase_authorizations (
-            terminal_id_41, mti, stan, transmission_dt, processing_code,
-            amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
-            card_id, account_id, content_fingerprint, fingerprint_version,
-            response_code, decline_reason_id, created_at
-        ) VALUES (?1, '0200', ?2, ?3, ?4, ?5, 'COP', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                params.terminal_id_41,
-                params.req.stan,
-                params.req.transmission_dt,
-                params.req.processing_code,
-                params.req.amount_cents,
-                params.merchant_code_42,
-                params.terminal_id,
-                params.merchant_id,
-                params.card_id,
-                params.account_id,
-                params.req.content_fingerprint.as_slice(),
-                params.req.fingerprint_version,
-                params.response_code,
-                params.decline_reason_id,
-                params.now,
-            ],
+        terminal_id_41, mti, stan, transmission_dt, processing_code,
+        amount_cents, currency, merchant_code_42, terminal_id, merchant_id,
+        card_id, account_id, content_fingerprint, fingerprint_version,
+        response_code, decline_reason_id, created_at
+    ) VALUES (?1, '0200', ?2, ?3, ?4, ?5, 'COP', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )
         .map_err(DatabaseError::from_sqlite)?;
+    stmt.execute(params![
+        params.terminal_id_41,
+        params.req.stan,
+        params.req.transmission_dt,
+        params.req.processing_code,
+        params.req.amount_cents,
+        params.merchant_code_42,
+        params.terminal_id,
+        params.merchant_id,
+        params.card_id,
+        params.account_id,
+        params.req.content_fingerprint.as_slice(),
+        params.req.fingerprint_version,
+        params.response_code,
+        params.decline_reason_id,
+        params.now,
+    ])
+    .map_err(DatabaseError::from_sqlite)?;
     Ok(params.tx.last_insert_rowid())
 }

@@ -122,7 +122,7 @@ fn legacy_v1_without_checksum_is_backfilled_and_migrations_remain_idempotent() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 4);
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn new_db_applies_v1_v2_and_v3() {
         let rows = stmt.query_map([], |row| row.get(0)).unwrap();
         rows.map(|r| r.unwrap()).collect()
     };
-    assert_eq!(versions, vec![1, 2, 3]);
+    assert_eq!(versions, vec![1, 2, 3, 4]);
 
     let tables: Vec<String> = {
         let mut stmt = conn
@@ -226,7 +226,7 @@ fn v1_db_migrates_to_v3_preserving_catalog_data() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(versions, 3);
+    assert_eq!(versions, 4);
 }
 
 #[test]
