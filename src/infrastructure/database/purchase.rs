@@ -61,8 +61,41 @@ pub fn authorize_purchase(
     Ok(outcome)
 }
 
+/// Autoriza un lote de compras en una única transacción con un `COMMIT` final.
+///
+/// Cada compra se ejecuta bajo un `SAVEPOINT`: si una falla, se revierte solo
+/// ella y las demás siguen. Si SQLite aborta toda la transacción
+/// (`is_autocommit()`), el lote completo falla.
+#[expect(dead_code)]
+pub(crate) fn authorize_purchase_batch(
+    db: &Database,
+    batch: &[(PurchaseRequest, i64)],
+) -> Result<Vec<Result<PurchaseOutcome, DatabaseError>>, DatabaseError> {
+    let mut conn = db.connection();
+    let mut tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(DatabaseError::from_sqlite)?;
+    let mut results = Vec::with_capacity(batch.len());
+
+    for (request, now) in batch {
+        let savepoint = tx.savepoint().map_err(DatabaseError::from_sqlite)?;
+        let result = authorize_purchase_tx(&savepoint, request, *now);
+        match &result {
+            Ok(_) => savepoint.commit().map_err(DatabaseError::from_sqlite)?,
+            Err(_) => savepoint.finish().map_err(DatabaseError::from_sqlite)?,
+        }
+        if tx.is_autocommit() {
+            return Err(DatabaseError::Constraint("SQLite abortó el lote".into()));
+        }
+        results.push(result);
+    }
+
+    tx.commit().map_err(DatabaseError::from_sqlite)?;
+    Ok(results)
+}
+
 fn authorize_purchase_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     req: &PurchaseRequest,
     now: i64,
 ) -> Result<PurchaseOutcome, DatabaseError> {
