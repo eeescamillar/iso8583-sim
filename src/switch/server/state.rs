@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
 use std::time::Instant;
 
 use super::super::administrative::key_management::KeyStore;
@@ -170,20 +170,51 @@ impl SwitchState {
 /// continuaría operando sobre una transición que pudo quedar a medias.
 pub(super) struct SharedState {
     pub(super) state: Mutex<SwitchState>,
+    #[expect(dead_code)]
+    pub(super) changed: Condvar,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) wake_addr: SocketAddr,
     pub(super) fatal: AtomicBool,
 }
 
 impl SharedState {
-    pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, SwitchState>> {
-        match self.state.lock() {
-            Ok(guard) => Ok(guard),
+    /// Crea un estado compartido listo para ser usado por varios workers.
+    pub(super) fn new(state: SwitchState, stop: Arc<AtomicBool>, wake_addr: SocketAddr) -> Self {
+        Self {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            stop,
+            wake_addr,
+            fatal: AtomicBool::new(false),
+        }
+    }
+
+    fn check<'a>(
+        &self,
+        result: LockResult<MutexGuard<'a, SwitchState>>,
+    ) -> io::Result<MutexGuard<'a, SwitchState>> {
+        match result {
+            Ok(guard) if !self.fatal.load(Ordering::SeqCst) => Ok(guard),
+            Ok(_) => Err(io::Error::other("el switch está en fail-closed")),
             Err(_) => {
                 self.fail_closed("el mutex del estado quedó envenenado");
                 Err(io::Error::other("el estado del switch quedó envenenado"))
             }
         }
+    }
+
+    pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, SwitchState>> {
+        self.check(self.state.lock())
+    }
+
+    /// Espera a que se notifique un cambio y vuelve a tomar el lock, revisando
+    /// que el switch no esté en `fail-closed` al despertar.
+    #[expect(dead_code)]
+    pub(super) fn wait<'a>(
+        &self,
+        guard: MutexGuard<'a, SwitchState>,
+    ) -> io::Result<MutexGuard<'a, SwitchState>> {
+        self.check(self.changed.wait(guard))
     }
 
     /// Detiene el servidor y despierta al `accept` bloqueado.
@@ -209,14 +240,11 @@ mod tests {
     #[test]
     fn poisoned_state_fails_closed_and_sets_stop() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let state: Shared = Arc::new(SharedState {
-            state: Mutex::new(SwitchState::with_policy(
-                crate::switch::MacKeyManagementPolicy::Optional,
-            )),
-            stop: Arc::new(AtomicBool::new(false)),
-            wake_addr: wake_addr_for(listener.local_addr().unwrap()),
-            fatal: AtomicBool::new(false),
-        });
+        let state: Shared = Arc::new(SharedState::new(
+            SwitchState::with_policy(crate::switch::MacKeyManagementPolicy::Optional),
+            Arc::new(AtomicBool::new(false)),
+            wake_addr_for(listener.local_addr().unwrap()),
+        ));
 
         let poisoned = Arc::clone(&state);
         let result = thread::spawn(move || {

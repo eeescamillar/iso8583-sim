@@ -148,7 +148,7 @@ mod tests {
     use std::net::{SocketAddr, TcpListener};
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn signed_purchase() -> Message {
@@ -187,12 +187,11 @@ mod tests {
 
     fn shared_with(state: SwitchState) -> Shared {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        Arc::new(SharedState {
-            state: Mutex::new(state),
-            stop: Arc::new(AtomicBool::new(false)),
-            wake_addr: wake_addr_for(listener.local_addr().unwrap()),
-            fatal: AtomicBool::new(false),
-        })
+        Arc::new(SharedState::new(
+            state,
+            Arc::new(AtomicBool::new(false)),
+            wake_addr_for(listener.local_addr().unwrap()),
+        ))
     }
 
     struct ProbeStream {

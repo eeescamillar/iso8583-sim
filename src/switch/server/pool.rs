@@ -89,12 +89,11 @@ pub(super) fn serve_with_stop(
 
     let (sender, receiver) = mpsc::sync_channel::<TcpStream>(config.queue_capacity);
     let receiver = Arc::new(Mutex::new(receiver));
-    let state: Shared = Arc::new(SharedState {
-        state: Mutex::new(initial_state),
-        stop: Arc::clone(&stop),
-        wake_addr: wake_addr_for(listener.local_addr()?),
-        fatal: AtomicBool::new(false),
-    });
+    let state: Shared = Arc::new(SharedState::new(
+        initial_state,
+        Arc::clone(&stop),
+        wake_addr_for(listener.local_addr()?),
+    ));
 
     let mut handles = Vec::with_capacity(config.workers);
     for index in 0..config.workers {
@@ -204,14 +203,11 @@ mod tests {
         drop(sender);
 
         let receiver = Arc::new(Mutex::new(receiver));
-        let state: Shared = Arc::new(SharedState {
-            state: Mutex::new(SwitchState::with_policy(
-                crate::switch::MacKeyManagementPolicy::Optional,
-            )),
-            stop: Arc::new(AtomicBool::new(true)),
-            wake_addr: wake_addr_for(listener.local_addr().unwrap()),
-            fatal: AtomicBool::new(false),
-        });
+        let state: Shared = Arc::new(SharedState::new(
+            SwitchState::with_policy(crate::switch::MacKeyManagementPolicy::Optional),
+            Arc::new(AtomicBool::new(true)),
+            wake_addr_for(listener.local_addr().unwrap()),
+        ));
         let (done_sender, done_receiver) = mpsc::channel();
 
         let worker = thread::spawn(move || {
