@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::super::administrative::key_management::KeyStore;
 use super::super::authorization::{AuthorizationError, Authorizer, DbDecisionError, Job, Step};
@@ -15,7 +15,7 @@ use super::super::{persistence, validation};
 use super::config::ServerConfig;
 use crate::domain::PurchaseLedger;
 #[cfg(feature = "database")]
-use crate::infrastructure::database::Database;
+use crate::infrastructure::database::{Database, GroupCommitLedger};
 use crate::{Message, ResponseCode};
 use tracing::error;
 
@@ -69,7 +69,14 @@ impl SwitchState {
                                 format!("no se pudo abrir la base {}: {error}", path.display()),
                             )
                         })?;
-                        Some(Arc::new(db))
+                        let writer = GroupCommitLedger::spawn(db, 32, Duration::from_micros(300))
+                            .map_err(|error| {
+                            io::Error::new(
+                                ErrorKind::InvalidInput,
+                                format!("no se pudo iniciar el escritor de compras: {error}"),
+                            )
+                        })?;
+                        Some(Arc::new(writer))
                     }
                     None => None,
                 }

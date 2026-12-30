@@ -66,7 +66,6 @@ pub fn authorize_purchase(
 /// Cada compra se ejecuta bajo un `SAVEPOINT`: si una falla, se revierte solo
 /// ella y las demás siguen. Si SQLite aborta toda la transacción
 /// (`is_autocommit()`), el lote completo falla.
-#[expect(dead_code)]
 pub(crate) fn authorize_purchase_batch(
     db: &Database,
     batch: &[(PurchaseRequest, i64)],
